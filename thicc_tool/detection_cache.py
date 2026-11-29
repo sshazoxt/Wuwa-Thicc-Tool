@@ -12,10 +12,11 @@ import tempfile
 import time
 import numpy as np
 import scipy
+from analysis_context import AnalysisOptions
 
 ROOT = Path(__file__).resolve().parent
-SCHEMA = 1
-VERSION = '1.0.0'
+SCHEMA = 3
+VERSION = '1.2.0'
 FORCE = False
 LAST_SOURCE = 'real'
 CACHEABLE = True
@@ -49,11 +50,12 @@ def digest(items):
     return h.hexdigest()
 
 
-def hashes(mod,ini):
+def hashes(mod,ini,options=None):
+    options=options or AnalysisOptions()
+    mode=options.effective_detection_mode
     mod=Path(mod); mesh=mod/'Meshes'; pos=mesh/'Position.buf.orig'
     if not pos.is_file(): pos=mesh/'Position.buf'
     env=(SCHEMA,sys.version,np.__version__,scipy.__version__)
-    # AST separation: changing weights/classify_part alone need not rerun detectors.
     fusion=ast.parse((ROOT/'detection002/fusion.py').read_text(encoding='utf-8'))
     cls=[]; det=[]
     for node in fusion.body:
@@ -61,11 +63,12 @@ def hashes(mod,ini):
         (cls if is_cls else det).append(ast.dump(node,include_attributes=False))
     main=ast.parse((ROOT/'thicc_edit.py').read_text(encoding='utf-8'))
     loader=[ast.dump(n,include_attributes=False) for n in ast.walk(main) if isinstance(n,ast.FunctionDef) and n.name in ('find_ini','parse_draws','load_bones','verts','tris') or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='DRAW_RE' for t in n.targets)]
-    detectors=[('env',env),('fusion',det),('loader',loader)]
+    detectors=[('env',env),('fusion',det),('loader',loader),('mode',mode),('debug',options.debug)]
+    # Fast mode decisions depend on weights and thresholds; rebuild if they change.
+    if mode=='fast': detectors.append(('classifier',cls))
     detectors += [(p.name,p) for p in sorted((ROOT/'detection002').glob('*.py')) if p.name!='fusion.py']
     detectors += [(n,ROOT/n) for n in ('wwmi_role_evidence.py','wwmi_structure.py','detection_cache.py','analysis_context.py')]
-    # Full snapshot includes all engine modules, not UI or viewer.
-    engine=[('env',env)]+[(p.name,p) for p in sorted(ROOT.glob('*.py')) if p.name!='viewer3d.py']
+    engine=[('env',env),('mode',mode),('debug',options.debug)]+[(p.name,p) for p in sorted(ROOT.glob('*.py')) if p.name!='viewer3d.py']
     engine += [(str(p.relative_to(ROOT)),p) for p in sorted((ROOT/'morphology').rglob('*.py'))]
     return dict(detectors_hash=digest(detectors),classifier_hash=digest([('classifier',cls)]),
                 mesh_hash=digest([('ini',Path(ini)),('ini_name',Path(ini).name),('position',pos)]+[(n,mesh/n) for n in ('Index.buf','Blend.buf','BlendRemapVertexVG.buf')]),
@@ -106,21 +109,28 @@ class Tee:
 
 def detection(P,faces,comp,ini,meta,bones_path,load_bones,context=None):
     global LAST_SOURCE,CACHEABLE
-    from detection002.fusion import evaluate,classify_part
+    from detection002.fusion import evaluate,classify_part,attach_arf_evidence
+    from analysis_context import AnalysisContext
+    context=context or AnalysisContext(P,faces)
+    def deferred_error(name,ex):
+        global CACHEABLE
+        CACHEABLE=False
+        print('[ARF] Deferred veto error:',name,repr(ex),flush=True)
+    options=context.options if context is not None else AnalysisOptions()
+    mode=options.effective_detection_mode
     mod=Path(ini).parent; path=mod/'thicc_detection_cache.json'; start=time.perf_counter()
-    keys=hashes(mod,ini); old=read(path) if not FORCE else {}
+    keys=hashes(mod,ini,options); old=read(path) if not FORCE else {}
     valid=all(old.get(k)==keys[k] for k in ('detectors_hash','mesh_hash')) and set(old.get('parts',{}))==set(faces)
+    if mode=='fast' and old.get('classifier_hash')!=keys['classifier_hash']: valid=False
     if valid:
         parts=old['parts']; same=old.get('classifier_hash')==keys['classifier_hash']
         if not same:
             for n,part in parts.items():
                 part.update(classify_part(comp[n],part.get('normalized_evidence',{})))
             print('[Cache] Detector evidence HIT; classifier changed. Recomputed weights.')
-            # Replay raw report with explicit superseding scores, not stale scores silently.
             buf=io.StringIO()
             buf.write('===== UPDATED WEIGHTED CLASSIFICATION =====\n')
             for n,p in parts.items(): print(n,p['role'],p['score'],p['contributions'],file=buf)
-            # Keep original detector diagnostics, explicitly identify old score lines.
             raw=old.get('raw_console',old.get('console',''))
             report='[Cache] Original detector report (historical weighted scores below; see updated classification at end).\n'+raw+buf.getvalue()
             print(report,end='')
@@ -130,7 +140,7 @@ def detection(P,faces,comp,ini,meta,bones_path,load_bones,context=None):
             print('[Cache] Detection HIT — use Analyze > Force analyze to rebuild.')
             print(old.get('console',''),end=''); LAST_SOURCE='detection_cache'
         print('[Cache] Detection load %.3fs; original %.3fs'%(time.perf_counter()-start,old.get('seconds',0)))
-        return parts
+        return attach_arf_evidence(parts,P,context,deferred_error) if mode=='fast' else parts
     print('[Cache] Detection MISS:', 'forced' if FORCE else 'missing, changed or invalid')
     tee=Tee(sys.stdout)
     with contextlib.redirect_stdout(tee): parts=evaluate(P,faces,comp,ini,meta,bones_path,load_bones,context=context)
@@ -140,12 +150,12 @@ def detection(P,faces,comp,ini,meta,bones_path,load_bones,context=None):
     CACHEABLE=not unexpected
     if unexpected:
         print('[Cache] Detector errors reported; incomplete evidence will not be saved as a reusable snapshot.')
-    elif hashes(mod,ini)==keys:
+    elif hashes(mod,ini,options)==keys:
         write(path,dict(**keys,parts=parts,console=console,seconds=seconds,created_at=time.time(),detection_version=VERSION))
     else:
         CACHEABLE=False
         print('[Cache] Inputs changed during detection; snapshot not saved.')
-    return parts
+    return attach_arf_evidence(parts,P,context,deferred_error) if mode=='fast' else parts
 
 
 def diagnose(mod,run,find_ini,force=False):
@@ -167,6 +177,15 @@ def diagnose(mod,run,find_ini,force=False):
     with contextlib.redirect_stdout(tee), contextlib.redirect_stderr(tee): result=run(str(mod),'diagnose',automatic_proposal=True) if force else run(str(mod),'diagnose')
     seconds=time.perf_counter()-start
     if isinstance(result,dict):
+        # ARF has finished. Export passive evidence only; the per-run resolver
+        # captures geometry and cannot cross the worker/GUI pickle boundary.
+        from detection002.fusion import DeferredARFEvidence
+        evidence = result.get('role_evidence')
+        if isinstance(evidence, dict):
+            result['role_evidence'] = {
+                name: dict(record.items()) if isinstance(record, DeferredARFEvidence) else record
+                for name, record in evidence.items()
+            }
         if force:
             result['_proposal'] = dict(keys=keys, console=tee.buffer.getvalue(), seconds=seconds, cacheable=CACHEABLE and key()==keys)
             print('[Cache] Automatic proposal: effective snapshot not replaced.')

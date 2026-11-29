@@ -1316,11 +1316,16 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         if n in SKIN or n in explicit_roles:
             continue
         zmin, zmax, _ = info[n]
+        
+        # Restrict automatic freezing to head-related elements.
+        # Upper-body clothing and arm accessories remain classified as garments.
+        # Arm deformation protection is handled separately by the anatomical masks.
+        # Manual Frozen assignments remain unchanged.
+        # When Stickman is unavailable, use naming and relative height as fallback.
         if rw is not None:
-            hit = head_of[n] > 0.6 or FREEZE_RE.search(n) or zmin > L["waist"] + 4
+            hit = head_of[n] > 0.6 or FREEZE_RE.search(n)
         else:
-            hit = (FREEZE_RE.search(n) or zmin > L["waist"] + 4
-                   or (zmax > 0.90 * H and zmin > 0.40 * H))
+            hit = bool(FREEZE_RE.search(n) or zmin > 0.90 * H)
         if hit:
             freeze.add(n)
             auto_frozen.append(n)

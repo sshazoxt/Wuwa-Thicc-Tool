@@ -7,6 +7,8 @@ from scipy.sparse.csgraph import connected_components
 from . import surface_profile as sp
 from . import surface_relations as sr
 from . import surface_classifier as sc
+from .surface_relations_fast import optimized_relations
+from collections import defaultdict
 
 
 def welded_groups(P,t,eps):
@@ -89,7 +91,10 @@ def calculate(P,draws,L,bi,bw,unified,ini=None,meta=None,independent=False, debu
                     if not side:
                         for p,h in sp.minima(c,z,span)[:2]: print(f'    virtual waist candidate Z={h:.2f}; prominence={p:.2f}')
         print('No roles, engine landmarks or vertices changed; no INI exclusivity inferred.')
-    top,pairs=sr.report(P,draws,L,bi,bw,unified,ini,meta,debug=debug,context=context)
+    # 047C: retain the exhaustive path for Full, Debug and standalone callers.
+    if not debug and context is not None and context.options.effective_detection_mode == 'fast':
+        top,pairs=optimized_relations(P,draws,L,bi,bw,unified,ini,meta,evidence,context,defaultdict(float))
+    else:
+        top,pairs=sr.report(P,draws,L,bi,bw,unified,ini,meta,debug=debug,context=context)
     for name,hard in top.items(): evidence[name]["hard"]=hard
     return sc.report(list(evidence.values()),pairs)
-

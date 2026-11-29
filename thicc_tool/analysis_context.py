@@ -1,14 +1,31 @@
 """Per-engine-run shared original geometry. Never reuse across buffer revisions.
 Arrays are borrowed read-only by convention; no detector may mutate them.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
+import os
 import numpy as np
+
+DETECTION_MODE = 'fast'
+
+def default_detection_mode():
+    mode = os.environ.get('THICC_DETECTION_MODE', DETECTION_MODE).strip().lower()
+    if mode not in ('fast', 'full'):
+        raise ValueError('Detection mode must be fast or full')
+    return mode
 
 @dataclass(frozen=True)
 class AnalysisOptions:
-    # Reserved for future Debug Mode; normal analysis never enables this.
     debug: bool = False
+    detection_mode: str = field(default_factory=default_detection_mode)
+
+    def __post_init__(self):
+        if self.detection_mode not in ('fast', 'full'):
+            raise ValueError('Detection mode must be fast or full')
+
+    @property
+    def effective_detection_mode(self):
+        return 'full' if self.debug else self.detection_mode
 
 class PartGeometry:
     def __init__(self, context, name):
@@ -45,7 +62,6 @@ class AnalysisContext:
     def vertex_ids(self, name):
         return self.part(name).vertex_ids
     def union(self, names):
-        # Unique vertex IDs are independent of draw order and multiplicity.
         key = tuple(sorted(set(names)))
         if key not in self._unions:
             self._unions[key] = np.unique(np.concatenate([self.vertex_ids(n) for n in key])) if key else np.empty(0, dtype=np.int64)

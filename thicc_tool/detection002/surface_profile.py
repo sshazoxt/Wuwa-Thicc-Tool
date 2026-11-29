@@ -23,9 +23,10 @@ def profile(P,t,z,span,side=0):
     out=np.full((len(z),4),np.nan)
     if side: t=t[(side*P[t,0]>0).all(1)]
     if not len(t): return out
-    # Per-cut recentering for unilateral contours; source coordinates untouched.
-    ids, inv=np.unique(t,return_inverse=True); Q=P[ids].copy(); tt=inv.reshape(-1,3)
-    q=Q[tt]; low=q[:,:,2].min(1); high=q[:,:,2].max(1)
+    # 047B: gather triangles and vertical bounds once per profile.
+    # Recenter only the intersecting triangles, keeping the original arithmetic,
+    # order, and contour reconstruction (including the virtual weld tolerance).
+    q=P[t]; low=q[:,:,2].min(1); high=q[:,:,2].max(1)
     for i,h in enumerate(z):
         hit=q[(low<=h)&(high>h)]
         if not len(hit): continue
@@ -36,7 +37,11 @@ def profile(P,t,z,span,side=0):
         c=np.concatenate(pts)
         if not len(c): continue
         center=(c[:,0].min()+c[:,0].max())/2 if side else 0.
-        R=Q.copy(); R[:,0]-=center
+        # Fancy indexing above already made a private copy. Using triangle-local
+        # indices is exact here: sections welds geometric endpoints, not IDs.
+        hit[:,:,0]-=center
+        R=hit.reshape(-1,3)
+        tt=np.arange(len(R),dtype=np.int64).reshape(-1,3)
         v=sections(R,tt,[h],span)[0]
         if v and v[0][0] and v[1]==1:
             out[i]=v[0][2],v[0][3],center,(c[:,1].min()+c[:,1].max())/2
@@ -104,7 +109,6 @@ def report(P,draws,L,independent=False):
                 state,overlap,err=compare(a,b,span)
                 if state=='compatible profile': print(f'  {region}: {n} <> {m}; overlap={overlap:.0%}; normalized RMS={err:.4f}')
     print('--- COMPLEMENTARY DRAW TEST (virtual union; '+('closed-profile candidates' if independent else 'selected skin only')+') ---')
-    # Test pairs with adjacent/partially overlapping vertical extents. Never merge variants globally.
     eligible={n for n,r,profiles,g in records if ' / island ' not in n and max(int(valid(a).sum()) for a in profiles)>=8}
     skin=[(n,t) for n,t,r in draws if len(t) and (n in eligible if independent else r=='skin')]
     for i,(n,t) in enumerate(skin):

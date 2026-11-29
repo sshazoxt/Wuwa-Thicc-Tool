@@ -98,6 +98,37 @@ class Table(QTableWidget):
         return i.text()
 ROLES = {"skin": "Skin", "garment": "Clothing", "frozen": "Frozen"}
 ROLE_KEYS = {v: k for k, v in ROLES.items()}
+
+
+def detection_score_text(ev):
+    """Display partial evidence without inventing an exact final score."""
+    coverage=ev.get('coverage')
+    suffix=f' | Coverage: {100*coverage:.0f}%' if coverage is not None else ''
+    if ev.get('early_exit'):
+        partial=ev.get('partial_score'); bounds=ev.get('score_bounds')
+        score=f'{partial:+.1f} / 100' if partial is not None else 'N/D'
+        interval=f'{bounds[0]:+.1f} to {bounds[1]:+.1f}' if bounds and len(bounds)==2 else 'N/D'
+        return f'Early Exit | Accumulated: {score} | Final range: {interval}'+suffix
+    if ev.get('score') is not None:
+        return f'Score: {ev["score"]:+.1f} / 100'+suffix
+    if ev.get('fixed'):
+        return 'Fixed component rule'
+    return 'Score unavailable'+suffix
+
+
+def detection_proposal_rows(changes,res):
+    """Review actual changes and all proposed Skin parts, including unchanged ones."""
+    changed={row[0] for row in changes}; anatomy=set(res['cfg']['anatomy'])
+    rows=list(changes)
+    for n,role,*_ in res['parts']:
+        if role=='skin' and n not in changed:
+            flag='Yes' if n in anatomy else 'No'
+            source='ARF' if n in res.get('arf_recovered',[]) else 'Weighted / automatic'
+            rows.append((n,'skin','skin',flag,flag,source))
+    # Show Skin first, preserving the original order within each group.
+    rows.sort(key=lambda row: row[2]!='skin')
+    return [(*row,'Changed' if row[0] in changed else 'Unchanged') for row in rows]
+
 SLIDERS = [("butt", "Glutes"), ("hips", "Hips"), ("thighs", "Thighs"), ("calves", "Calves")]
 LANDMARKS = [("ankle", "Ankle"), ("knee", "Knee"), ("crotch", "Crotch"),
              ("apex", "Glute apex"), ("waist", "Waist"), ("hip_half", "Hip half-width"),
@@ -437,20 +468,24 @@ class App(QMainWindow):
         effective=ROLE_KEYS.get(self.tree.set(row,'role'),self.tree.set(row,'role'))
         parts=[f'<b>{escape(name)}</b>', f'Auto: {escape(str(ev.get("role")))} &nbsp; | &nbsp; Effective: {escape(effective)}']
         if name in self.analysis.get('arf_recovered', []):
-            parts.append('ARF: lower-body recovery (original weighted score unchanged).')
-        score=ev.get('score')
-        if score is not None:
-            parts.append(f'<b>Score: {score:+.1f} / 100</b> &nbsp; | &nbsp; Coverage: {100*ev.get("coverage",0):.0f}%')
+            parts.append('ARF: anatomical recovery (original weighted evidence unchanged).')
+        if ev.get('fixed'):
+            parts.append('Fixed component rule (manual role still overrides).')
+        else:
+            strength=ev.get('strength')
+            if strength: parts.append(f'<b>Strength: {escape(str(strength))}</b>')
+            parts.append(escape(detection_score_text(ev)))
+            if ev.get('early_exit'):
+                parts.append('Role and strength guaranteed by remaining vote bounds. Final score not computed.')
             rows=[]
             labels={'surface':'Surface','stickman':'Stickman','welded':'Welded','shape':'Shape','height':'Height','naming':'Naming','topology':'Topology','vertices':'Vertices'}
+            skipped=set(ev.get('skipped_detectors',[]))
             for k,v in ev.get('contributions',{}).items():
                 color=muted if v is None or v==0 else good if v>0 else bad
-                value='N/D' if v is None else f'{v:+.1f}'
+                value=('Skipped' if k in skipped else 'N/D') if v is None else f'{v:+.1f}'
                 rows.append(f'<tr><td width="155" style="color:{muted}">{escape(labels.get(k,k))}</td><td align="right" width="65" style="color:{color}">{value}</td></tr>')
             parts.append('<hr><table cellspacing="4" cellpadding="1">'+''.join(rows)+'</table>')
             parts.append(f'<span style="color:{muted}">Surface reference: {escape(str(ev.get("surface_source")))}</span>')
-        elif ev.get('fixed'):
-            parts.append('Fixed component rule (manual role still overrides).')
         self.tree.item(row,3).setToolTip(f'<div style="color:{fg};white-space:pre-wrap">'+ '<br>'.join(parts)+'</div>')
 
     def part_double_clicked(self,row,col):
@@ -706,6 +741,7 @@ class App(QMainWindow):
         self.completion_box=box
 
     def analysis_completed(self,res,mod):
+        self.workspace_tabs.setCurrentIndex(0)  # Show Wardrobe after accepted analysis.
         c=res.get('_cache',{}); source=c.get('source','real'); seconds=c.get('seconds',0)
         labels={'real':'Real analysis','full_cache':'FULL CACHE','detection_cache':'DETECTION CACHE + new morphology','reclassified':'CACHED DETECTORS + new classification'}
         label=labels.get(source,source); cached=source!='real'; color='#2e9d70' if cached else '#748ec7'
@@ -811,14 +847,14 @@ class App(QMainWindow):
             if s.get("vertical_sizes"): self.vertical_split.setSizes(s["vertical_sizes"])
             self.console_toggle.setChecked(bool(s.get("console_collapsed",False)))
             self.set_theme(s.get("theme","Dark"))
-            self.workspace_tabs.setCurrentIndex(max(0,min(self.workspace_tabs.count()-1,int(s.get("workspace_tab",0)))))
         except Exception:
             pass
+        self.workspace_tabs.setCurrentIndex(0)  # Wardrobe is always the startup page.
         self.apply_preset()
 
     def _save_settings(self):
         try:
-            json.dump({"last_mod": self.mod.get(), "library": self.library, "library_last_dir": self.library_last_dir, "workspace_sizes": self.workspace_split.sizes(), "vertical_sizes": self.vertical_split.sizes(), "console_collapsed": self.console_toggle.isChecked(), "theme": self.theme_mode, "workspace_tab": self.workspace_tabs.currentIndex()}, open(SETTINGS, "w", encoding="utf-8"))
+            json.dump({"last_mod": self.mod.get(), "library": self.library, "library_last_dir": self.library_last_dir, "workspace_sizes": self.workspace_split.sizes(), "vertical_sizes": self.vertical_split.sizes(), "console_collapsed": self.console_toggle.isChecked(), "theme": self.theme_mode}, open(SETTINGS, "w", encoding="utf-8"))
         except Exception:
             pass
 
@@ -1003,6 +1039,8 @@ class App(QMainWindow):
                 current_names={row[0] for row in res['parts']}
                 for n in sorted((set(old_roles)|old_anatomy)-current_names):
                     changes.append((n,old_roles.get(n,'automatic'),'Removed','Yes' if n in old_anatomy else 'No','No','Missing draw'))
+                skin_names=[n for n,role,*_ in res['parts'] if role=='skin']
+                self.say('\n[Force analyze] Proposed Skin (%d): %s\n' % (len(skin_names), ', '.join(skin_names) or 'None'))
                 if not res.get('ready'):
                     self.say('\n[Force analyze] Proposed anatomy is incomplete: '+ '; '.join(res.get('warnings',[]))+'\n')
                 if os.path.isfile(self.cfg_path(m)) and changes and not self.confirm_detection_changes(changes,res):
@@ -1051,14 +1089,22 @@ class App(QMainWindow):
 
     def confirm_detection_changes(self,changes,res):
         dlg=QDialog(self); dlg.setWindowTitle('Automatic detection changes'); layout=QVBoxLayout(dlg)
-        label=QLabel('Force analyze found %d changed parts. Replace saved classification and Anatomy?' % len(changes)); label.setWordWrap(True); layout.addWidget(label)
+        skin_names=[n for n,role,*_ in res['parts'] if role=='skin']
+        evs=res.get('role_evidence',{})
+        auto_skin=sum(ev.get('role')=='skin' for ev in evs.values())
+        label=QLabel('Force analyze found %d changed parts. Automatic Skin: %d. Proposed effective Skin: %d. Replace saved classification and Anatomy?' % (len(changes),auto_skin,len(skin_names))); label.setWordWrap(True); layout.addWidget(label)
+        skin_summary=QLabel('Proposed Skin (including unchanged): '+(', '.join(skin_names) or 'None')); skin_summary.setTextFormat(Qt.TextFormat.PlainText); skin_summary.setWordWrap(True); layout.addWidget(skin_summary)
         if not res.get('ready'):
             warning=QLabel('New analysis is incomplete: '+ '; '.join(res.get('warnings',[]))); warning.setWordWrap(True); layout.addWidget(warning)
-        table=QTableWidget(len(changes),6); table.setHorizontalHeaderLabels(['Part','Saved role','Detected role','Saved anatomy','Detected anatomy','Source']); table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        for i,row in enumerate(changes):
-            for j,value in enumerate(row): table.setItem(i,j,QTableWidgetItem(str(value)))
-        table.resizeColumnsToContents(); table.horizontalHeader().setStretchLastSection(True); layout.addWidget(table)
-        buttons=QDialogButtonBox(); accept=buttons.addButton('Accept changes',QDialogButtonBox.ButtonRole.AcceptRole); reject=buttons.addButton('Keep saved',QDialogButtonBox.ButtonRole.RejectRole); reject.setDefault(True); buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject); layout.addWidget(buttons); dlg.resize(880,420)
+        rows=detection_proposal_rows(changes,res)
+        table=QTableWidget(len(rows),9); table.setHorizontalHeaderLabels(['Part','Saved role','Proposed role','Saved anatomy','Proposed anatomy','Source','Change','Weighted role','Weighted evidence']); table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        for i,row in enumerate(rows):
+            ev=evs.get(row[0],{})
+            values=(*row,ev.get('role','—'),detection_score_text(ev) if ev else '—')
+            for j,value in enumerate(values):
+                item=QTableWidgetItem(str(value)); item.setToolTip(str(value)); table.setItem(i,j,item)
+        table.resizeColumnsToContents(); table.setColumnWidth(0,min(table.columnWidth(0),280)); table.setColumnWidth(8,min(table.columnWidth(8),440)); table.horizontalHeader().setStretchLastSection(True); layout.addWidget(table)
+        buttons=QDialogButtonBox(); accept=buttons.addButton('Accept changes',QDialogButtonBox.ButtonRole.AcceptRole); reject=buttons.addButton('Keep saved',QDialogButtonBox.ButtonRole.RejectRole); reject.setDefault(True); buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject); layout.addWidget(buttons); dlg.resize(1180,520)
         return dlg.exec()==QDialog.DialogCode.Accepted
 
     def toggle_visibility(self):

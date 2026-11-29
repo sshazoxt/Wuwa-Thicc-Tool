@@ -504,23 +504,48 @@ def label_bones(P, bi, bw, H, vertex_mask=None, triangles=None):
         for b in arm_l:
             set_direct(b, "arm_l", "left_arm_branch")
 
-    # Direct head candidates: preserve the current rule.
-    arm_bones = {
-        b for b, label in region.items()
-        if label in ("arm_r", "arm_l")
-    }
+    # Classify the head using its exclusive anatomical branch.
+    # Shared limb paths belong to the torso, not the head.
+    # Height alone must not classify shoulder or chest bones as head.
 
     if "head" in paths:
-        head_candidates = [
-            int(b)
-            for b in bones
-            if int(b) in dist
-            and C[int(b), 2] > 0.78 * H
-            and int(b) not in arm_bones
+        head_path = paths["head"]
+
+        other_paths = [
+            paths[k]
+            for k in ("hand_r", "hand_l", "foot_r", "foot_l")
+            if k in paths
         ]
 
-        for b in head_candidates:
-            set_direct(b, "head", "reachable_height_candidate")
+        shared = set()
+        for p in other_paths:
+            shared.update(p)
+
+        head_branch = [
+            int(b) for b in head_path
+            if b not in shared
+        ]
+
+        # Conservative fallback when arm paths are incomplete.
+        if "hand_r" not in paths or "hand_l" not in paths:
+            head_branch = [
+                int(head) for _ in (0,)
+                if head is not None and head not in shared
+            ]
+
+        # Preserve shared anatomical junctions as torso.
+        for b in head_path:
+            if b in shared and b not in region:
+                set_direct(b, "torso", "shared_anatomical_path")
+
+        for b in head_branch:
+            if b not in region:
+                set_direct(b, "head", "exclusive_head_branch")
+
+        print("[Stickman] Exclusive head branch:", head_branch)
+        print("[Stickman] Shared head path:", [
+            b for b in head_path if b in shared
+        ])
 
     # Inherit the nearest labelled ancestor in the pelvis tree.
     for b in bones:

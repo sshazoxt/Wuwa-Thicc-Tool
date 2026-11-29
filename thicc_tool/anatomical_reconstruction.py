@@ -39,7 +39,7 @@ def expression(text, env):
             if isinstance(n.op,ast.And):return False if False in known else UNKNOWN if UNKNOWN in a else True
             return True if True in known else UNKNOWN if UNKNOWN in a else False
         if isinstance(n,ast.BinOp) and type(n.op) in OPS:
-            a,b=walk(n.left),walk(n.right);return UNKNOWN if a is UNKNOWN or b is UNKNOWN else OPS[type(n.op)](a,b)
+            a,b=walk(n.left),walk(n.right); return UNKNOWN if a is UNKNOWN or b is UNKNOWN else OPS[type(n.op)](a,b)
         if isinstance(n,ast.Compare):
             a=walk(n.left); unknown=False
             for op,child in zip(n.ops,n.comparators):
@@ -66,17 +66,10 @@ def sections(ini):
     return out
 
 def standalone_guards(sec):
-    """Only bypass unknown external, whole-component gates in offline reconstruction.
-    A local declaration or key binding always takes precedence. Never bypass a
-    branch with alternatives or a predicate that mixes local and external state.
+    """Identify a single outer IF enclosing every live draw in a component.
+    Variable origin, Key bindings and predicate value do not affect eligibility.
+    Keep branches with outer ELSE/ELIF intact; nested conditions remain intact.
     """
-    local=set()
-    for name,lines in sec:
-        if name=='constants' or name.startswith('key'):
-            for _,line in lines:
-                a=ASSIGN.match(line)
-                if a: local.add(a.group(1).lower())
-                if name.startswith('key'): local.update(v.lower() for v in VAR.findall(line))
     result={}
     for name,lines in sec:
         if not re.fullmatch(r'textureoverridecomponent\d+',name): continue
@@ -95,12 +88,7 @@ def standalone_guards(sec):
                 draws.append(stack[0] if stack else None)
         if not valid or stack or not draws or len(set(draws))!=1 or draws[0] is None: continue
         line=draws[0]; cond,alternatives=blocks[line]
-        variables={v.lower() for v in VAR.findall(cond)}
-        # Simple external scalar predicate only; no mixed expressions or calls.
-        if alternatives or len(variables)!=1 or variables & local: continue
-        v=next(iter(variables))
-        if not v.startswith('$\\'): continue
-        if not re.fullmatch(r'!?\s*'+re.escape(v)+r'(?:\s*(?:==|!=|<=|>=|<|>)\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+))?',cond.strip(),re.I): continue
+        if alternatives: continue
         result[line]=cond
     return result
 
@@ -121,9 +109,11 @@ def reconstruct(ini,meta):
             if m:
                 cmd,cond=m.group(1).lower(),m.group(2)
                 if cmd=='if':
-                    v=tri(expression(cond,env)) if state is not False else False
-                    if v is UNKNOWN and lineno in guards:
-                        v=True; notes.add('Standalone external component guard assumed active: '+guards[lineno])
+                    if lineno in guards and state is not False:
+                        v=True
+                        notes.add('Whole-component parent guard assumed active: '+guards[lineno])
+                    else:
+                        v=tri(expression(cond,env)) if state is not False else False
                     stack.append([state,v]);state=both(state,v)
                 elif not stack:notes.add('Unbalanced condition at line '+str(lineno))
                 elif cmd=='endif':state=stack.pop()[0]
@@ -147,7 +137,6 @@ def reconstruct(ini,meta):
             r=re.match(r'run\s*=\s*(\S+)',s,re.I)
             if r:
                 target=r.group(1).lower()
-                # Only local CommandLists; external WWMI calls are not executed.
                 if target.startswith('commandlist') and target in by:
                     if len(by[target])!=1:notes.add('Ambiguous CommandList: '+target);continue
                     execute(by[target][0],state,depth+1)
@@ -155,16 +144,13 @@ def reconstruct(ini,meta):
                     if any(re.match(r'drawindexed\s*=',line,re.I) for block in by[target] for _,line in block):notes.add('CustomShader draw not represented: '+target)
         if stack:notes.add('Unclosed conditional block')
     for lines in by.get('constants',[]):execute(lines)
-    # Offline model is assumed registered and visible, not at game boot time.
     env.update({'$mod_enabled':1,'$object_detected':1,'$active':1})
     for k in list(env):
         if re.fullmatch(r'\$merge_status_id(?:_\d+)?',k):env[k]=2
     for lines in by.get('present',[]):execute(lines)
-    # Present may reset detection flags; next render is assumed active.
     env.update({'$mod_enabled':1,'$object_detected':1,'$active':1})
     for name,lines in sec:
         if re.fullmatch(r'textureoverridecomponent\d+',name):execute(lines)
-    # Commented draws are intentionally not rendered. Unresolved branches are excluded.
     active={n for n in active if meta[n].get('visible',True)}
     uncertain={n for n in uncertain-active if meta[n].get('visible',True)}
     if uncertain:notes.add('Unknown draw guards: %d'%len(uncertain))
@@ -177,6 +163,28 @@ def coverage(P,ids,lo,hi):
         pts=P[ids]; q=pts[(pts[:,2]>=lo+a*h)&(pts[:,2]<lo+b*h)] if h>0 else pts[:0]
         out[name]=bool(len(q)>=20 and (name not in ('feet','calves','thighs') or ((q[:,0]<0).sum()>=10 and (q[:,0]>0).sum()>=10)))
     return out
+
+
+def upper_material_gate(record):
+    """047B2: allow an indexed fragmentation veto only with corroboration.
+    Never relax a veto caused by a failed deferred detector. No weighted vote is
+    changed. This gate alone never authorizes recovery.
+    """
+    veto=bool(record.get('veto_auto_skin',False))
+    if 'error' in record.get('arf_deferred_detectors',[]): return False, 'detector error'
+    surface=record.get('surface_all') or record.get('surface_raw')
+    welded=record.get('welded_dominant_fraction')
+    if surface is not None and (surface[0]=='non-anatomical candidate' or surface[2]>=2):
+        return False, 'conflicting surface material evidence'
+    if not veto: return True, 'no veto'
+    if surface is None or welded is None or not np.isfinite(welded) or welded<.70:
+        return False, 'fragmentation with insufficient corroboration'
+    return True, 'fragmentation veto overridden provisionally by welded/surface evidence'
+
+
+def restored_branches(before,after):
+    return [k for k,v in before.items() if not v and after.get(k,False)]
+
 
 def diagnose(P,faces,comp,ini,meta,evidence,bones_path,load_bones,reference,blocked=(), anatomy=(), effective_skin=None,context=None):
     """One conditional invocation; returns conservative anatomical recovery candidates."""
@@ -191,8 +199,6 @@ def diagnose(P,faces,comp,ini,meta,evidence,bones_path,load_bones,reference,bloc
     baseline=union([n for n in reference['active'] if comp[n]>=3]); baseline=baseline if len(baseline) else body
     lo=float(P[baseline,2].min()); hi=float(P[face,2].max()) if len(face) else float(P[baseline,2].max())
     cov=coverage(P,skin,lo,hi)
-    # Use the same unified skeleton implementation as the deformation engine.
-    # A missing hand cannot be detected by projecting onto a reference without arms.
     import os
     import skeleton as engine_skeleton
     bi=bw=None
@@ -200,8 +206,9 @@ def diagnose(P,faces,comp,ini,meta,evidence,bones_path,load_bones,reference,bloc
         bi,bw=context.bones(bones_path,len(P),load_bones); vg=os.path.join(bones_path,'BlendRemapVertexVG.buf')
         if not (os.path.isfile(vg) and os.path.getsize(vg)==len(P)*bi.shape[1]*2): bi=bw=None
     except Exception: bi=bw=None
+    unified=bi is not None
     def bone_map(names):
-        if bi is None or not names: return None,None
+        if not unified or not names: return None,None
         try:
             mask=np.zeros(len(P),bool); mask[union(names)]=True
             with contextlib.redirect_stdout(io.StringIO()):
@@ -212,13 +219,13 @@ def diagnose(P,faces,comp,ini,meta,evidence,bones_path,load_bones,reference,bloc
     base_anatomy=list(anatomy) if anatomy else list(dict.fromkeys(skin_names+[n for n in V if comp[n]==2]))
     def upper_coverage(weights,info,ids):
         if info is None: return {}
-        seeds=info['seeds']; C=info['centroid']
+        seeds=info['seeds']; C=info['centroid']; paths=info.get('paths',{})
         out={}
         for side in ('r','l'):
             hand=seeds.get('hand_'+side)
-            good=hand is not None and abs(C[hand,0])>.08*hi and weights['arm_'+side][ids].sum()>100
+            good=hand is not None and bool(paths.get('hand_'+side)) and abs(C[hand,0])>.08*hi and weights['arm_'+side][ids].sum()>100
             out['arm_'+side]=bool(good); out['hand_'+side]=bool(good)
-        out['head']=bool(seeds.get('head') is not None and C[seeds['head'],2]>.75*hi)
+        out['head']=bool(seeds.get('head') is not None and paths.get('head') and C[seeds['head'],2]>.75*hi)
         return out
     base_rw,base_info=bone_map(base_anatomy)
     upper=upper_coverage(base_rw,base_info,union(base_anatomy))
@@ -231,8 +238,6 @@ def diagnose(P,faces,comp,ini,meta,evidence,bones_path,load_bones,reference,bloc
     if not len(ids):print('[ARF] No resolved reference; no suggestions.');return
     zlo=float(P[ids,2].min()); zhi=float(P[face,2].max()) if len(face) else float(P[ids,2].max()); h=zhi-zlo
     if h<=0:print('[ARF] Invalid reference extent.');return
-    # Prefer known skin/name-positive active parts for reference; retain other active
-    # geometry if it is needed to cover a missing region. This is only a spatial map.
     preferred=[n for n in names if comp[n]==2 or (evidence[n].get('contributions',{}).get('naming') or 0)>0 or evidence[n]['role']=='skin']
     refids=union(preferred); pc=coverage(P,refids,zlo,zhi)
     refnames=preferred
@@ -243,9 +248,7 @@ def diagnose(P,faces,comp,ini,meta,evidence,bones_path,load_bones,reference,bloc
     print('[ARF] Reference coverage:',coverage(P,refids,zlo,zhi))
     z=(P[refids,2]-zlo)/h; labels=np.select([z<.14,z<.32,z<.49,z<.60,z<.72,z<.88],['feet','calves','thighs','pelvis','waist','torso'],default='head_neck')
     try:
-        import os
-        bi,bw=context.bones(bones_path,len(P),load_bones); vg=os.path.join(bones_path,'BlendRemapVertexVG.buf')
-        if not (os.path.isfile(vg) and os.path.getsize(vg)==len(P)*bi.shape[1]*2):raise ValueError('Local/unknown bone namespace; spatial fallback only')
+        if not unified:raise ValueError('Local/unknown bone namespace; spatial fallback only')
         mask=np.zeros(len(P),bool);mask[refids]=True; fm=np.zeros(len(P),bool);fm[np.intersect1d(face,refids)]=True
         with contextlib.redirect_stdout(io.StringIO()):
             r,s=skeleton.label_bones(P,bi,bw,zhi,vertex_mask=mask,triangles=np.concatenate([faces[n] for n in refnames]),face_mask=fm)
@@ -255,48 +258,59 @@ def diagnose(P,faces,comp,ini,meta,evidence,bones_path,load_bones,reference,bloc
     except Exception as e:print('[ARF] Bone segmentation unavailable:',e)
     tree=cKDTree(P[refids]); print('[ARF] Region map is provisional; nearest-vertex distances are not proof of skin.')
     recovered=[]
-    # Expand the anatomical hypothesis with eligible inactive alternatives too.
-    # Do not add clothing just because its mesh occupies the same area.
     eligible=[n for n in V if comp[n]>=3 and n not in blocked and n not in reference['uncertain']
               and evidence[n]['role'] in ('ambiguous','unresolved')
-              and (evidence[n].get('contributions',{}).get('naming') or 0)>0
-              and not evidence[n].get('veto_auto_skin',False) and len(V[n])>=20]
-    expanded=list(dict.fromkeys(base_anatomy+preferred+eligible))
-    expanded_rw,expanded_info=bone_map(expanded) if upper and not all(upper.values()) else (None,None)
-    print('[ARF] Expanded skeleton seeds:',expanded_info['seeds'] if expanded_info else 'not available / not needed')
+              and (evidence[n].get('contributions',{}).get('naming') or 0)>0 and len(V[n])>=20]
+    missing_upper=bool(upper and not all(upper.values()))
+    missing_lower=not all(cov[k] for k in ('feet','calves','thighs','pelvis','waist'))
     upper_candidates=[]
     for n in V:
         if comp[n]<3:continue
         q=V[n]; d,j=tree.query(P[q]); near=labels[j]; u,c=np.unique(near,return_counts=True); fractions={k:round(100*int(v)/len(q),1) for k,v in zip(u,c)}
-        # Active geometry may match itself. Report this explicitly rather than calling it validation.
         selfmatch=bool(np.intersect1d(q,refids).size); naming=evidence[n].get('contributions',{}).get('naming')
         close=float(np.mean(d<=.015*h)); lower=sum(fractions.get(k,0) for k in ('feet','calves','thighs','pelvis','waist'))
         candidate=('review lower-body anatomical candidate' if lower>=60 and close>=.75 and (naming or 0)>0 else 'review material' if close>=.75 else 'weak spatial match')
-        if (preferred_complete and lower>=60 and close>=.75 and (naming or 0)>0
-                and evidence[n]['role'] in ('ambiguous','unresolved')
-                and n not in reference['uncertain'] and n not in blocked and len(q)>=20
+        # Preserve the original lower-body veto, including deferred resolution.
+        if (missing_lower and n in eligible and preferred_complete and lower>=60 and close>=.75
                 and not evidence[n].get('veto_auto_skin',False)):
             recovered.append(n)
-        # Upper limbs can be absent from the default outfit. Use their own
-        # weights in the expanded skeleton, not nearest pelvis vertices.
-        if n in eligible and expanded_rw is not None:
-            arm_r=float(expanded_rw['arm_r'][q].mean()); arm_l=float(expanded_rw['arm_l'][q].mean())
-            if arm_r+arm_l>=.60 and ((not upper.get('arm_r',True) and arm_r>=.20) or (not upper.get('arm_l',True) and arm_l>=.20)):
-                upper_candidates.append(n); candidate='upper-limb bone candidate'
-            # Neck/head bridge: positive name, high central location and close reference.
-            elif not all(upper.values()) and fractions.get('head_neck',0)>=60 and close>=.75 and float(np.abs(P[q,0]).max())<.14*h and float(P[q,2].min())>zlo+.75*h:
-                upper_candidates.append(n); candidate='head/neck bridge candidate'
+        # A complete torso can contain substantial trunk/neck area and less than
+        # 60% arm weight. Test it independently rather than requiring that fraction.
+        if missing_upper and n in eligible:
+            upper_extent=float(np.mean(P[q,2]>zlo+.55*h))
+            if upper_extent>=.50:
+                allowed,reason=upper_material_gate(evidence[n])
+                print('[ARF] Upper screening: %s | upper extent=%.1f%% | %s'%(n,100*upper_extent,reason))
+                if allowed:
+                    upper_candidates.append(n); candidate='independent upper skeleton trial'
         if selfmatch: candidate+='; reference member, not independent validation'
         print('[ARF] %s | %s | regions=%s | distance median=%.5f H p90=%.5f H | near=%.1f%% | naming=%s | self-reference=%s | original=%s | suggestion=%s'%(n,'active' if n in active else 'inactive/unknown',fractions,np.median(d)/h,np.percentile(d,90)/h,100*close,naming,selfmatch,evidence[n]['role'],candidate))
-    # Validate the proposed upper recovery against the engine skeleton, not
-    # merely the provisional nearest-vertex region map.
+    # Each variant is evaluated against the same original anatomy. An already
+    # accepted variant must not hide a missing branch for the next variant.
     lower_recovered=list(recovered)
-    proposed=list(dict.fromkeys(base_anatomy+lower_recovered+upper_candidates))
-    if upper_candidates:
+    trial_base=list(dict.fromkeys(base_anatomy+lower_recovered))
+    accepted_upper=[]
+    expected_upper_gains=set()
+    for n in upper_candidates:
+        proposed=list(dict.fromkeys(trial_base+[n])); q=V[n]; t0=time.perf_counter()
         r2,i2=bone_map(proposed); u2=upper_coverage(r2,i2,union(proposed))
-        if any(u2.get(k,False) and not v for k,v in upper.items()): recovered.extend(upper_candidates)
-        else: print('[ARF] Upper candidates did not restore a missing skeleton branch:',upper_candidates)
-    recovered=list(dict.fromkeys(recovered))
+        gains=restored_branches(upper,u2)
+        # Require candidate's own bone-weight support for newly restored arms.
+        # The head path can be restored by a torso bridge without head vertices.
+        if r2 is not None and gains:
+            arm_support={side:float(r2['arm_'+side][q].sum()) for side in ('r','l')}
+            restored_arms=[side for side in ('r','l') if 'arm_'+side in gains and arm_support[side]>100]
+            # For a head-only bridge retain the existing central, high neck rule.
+            neck_bridge=('head' in gains and float(np.abs(P[q,0]).max())<.14*h and float(P[q,2].min())>zlo+.75*h)
+            preserves=all(not v or u2.get(k,False) for k,v in upper.items())
+            accepted=bool(preserves and (restored_arms or neck_bridge))
+        else:
+            arm_support={}; accepted=False
+        print('[ARF] Independent trial: %s | restored=%s | own arm weight=%s | accepted=%s | %.3fs'%(n,gains,arm_support,accepted,time.perf_counter()-t0))
+        if accepted:
+            accepted_upper.append(n)
+            expected_upper_gains.update(gains)
+    recovered=list(dict.fromkeys(recovered+accepted_upper))
     def candidate_coverage(names):
         out=coverage(P,union(skin_names+names),lo,hi)
         if upper:
@@ -304,7 +318,12 @@ def diagnose(P,faces,comp,ini,meta,evidence,bones_path,load_bones,reference,bloc
             out.update(upper_coverage(r2,i2,union(anat)) or {k:False for k in upper})
         return out
     improved=candidate_coverage(recovered)
-    if not any(improved.get(k,False) and not v for k,v in cov.items()):
+    if (not restored_branches(cov,improved)
+            or any(v and not improved.get(k,False) for k,v in cov.items())
+            or any(not improved.get(k,False) for k in expected_upper_gains)):
+        # A union of alternative meshes can change the skeleton. Fail closed for
+        # the combined recovery; do not publish a regression in prior coverage.
+        print('[ARF] Combined recovery failed coverage validation.')
         recovered=[]; improved=dict(cov)
     print('[ARF] Recovery candidates:',recovered)
     print('[ARF] Candidate coverage:',improved)
