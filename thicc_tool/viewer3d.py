@@ -1,4 +1,4 @@
-"""Read-only WWMI geometry viewer, including displacement diagnostics."""
+"""Read-only WWMI geometry viewer, including virtual subparts."""
 import os
 import numpy as np
 
@@ -10,24 +10,36 @@ def load_positions(path):
 
 def geometry(mod,ini,names,original=False,mode=None,preview_positions=None,include_ids=False):
     import thicc_edit as te
+    from virtual_subparts import PREFIX, islands, identity, tolerance
     meta={}; draws=te.parse_draws(ini,metadata=meta)
     folder=os.path.join(mod,'Meshes'); path=os.path.join(folder,'Position.buf')
     p=load_positions(path); o=None
+    # Membership is always evaluated on the original, not the deformed mesh.
+    original_path=path+'.orig'
+    source=load_positions(original_path) if os.path.isfile(original_path) else p
+    if source.shape!=p.shape: raise ValueError('Original and current buffers differ in size.')
     if preview_positions is not None:
         preview_positions=np.asarray(preview_positions)
         if preview_positions.shape!=p.shape or not np.isfinite(preview_positions).all(): raise ValueError('Invalid preview geometry.')
         p=preview_positions
     mode=mode or ('Original' if original else 'Current')
     if mode in ('Original','Comparison','Displacement'):
-        if not os.path.isfile(path+'.orig'): raise ValueError('Position.buf.orig is missing; original geometry cannot be verified.')
-        o=load_positions(path+'.orig')
-        if o.shape!=p.shape: raise ValueError('Original and current buffers differ in size.')
-    idx=np.fromfile(os.path.join(folder,'Index.buf'),dtype='<u4'); out=[]
+        if not os.path.isfile(original_path): raise ValueError('Position.buf.orig is missing; original geometry cannot be verified.')
+        o=source
+    idx=np.fromfile(os.path.join(folder,'Index.buf'),dtype='<u4'); out=[]; groups={}
     for name in names:
-        s,c=draws[name]; fields=meta[name]['draw'].split(','); base=int(fields[2]) if len(fields)>2 else 0
-        if s<0 or c<=0 or c%3 or s+c>len(idx): raise ValueError('Invalid index range: '+name)
+        parent=name if name in draws else name.rsplit(PREFIX,1)[0]
+        if parent not in draws: raise ValueError('Unknown part: '+name)
+        s,c=draws[parent]; fields=meta[parent]['draw'].split(','); base=int(fields[2]) if len(fields)>2 else 0
+        if s<0 or c<=0 or c%3 or s+c>len(idx): raise ValueError('Invalid index range: '+parent)
         t=idx[s:s+c].astype(np.int64)+base
-        if t.min()<0 or t.max()>=len(p): raise ValueError('Index outside Position.buf: '+name)
+        if t.min()<0 or t.max()>=len(p): raise ValueError('Index outside Position.buf: '+parent)
+        if name!=parent:
+            if parent not in groups:
+                orig=source.astype(np.float64)
+                groups[parent]={identity(parent,i,orig,tri):tri for i,tri in enumerate(islands(orig,t.reshape(-1,3),tolerance(orig)),1)}
+            if name not in groups[parent]: raise ValueError('Virtual subpart changed; analyze the mod again: '+name)
+            t=groups[parent][name].ravel()
         ids,local=np.unique(t,return_inverse=True)
         item=(name,p[ids],local.reshape(-1,3),None if o is None else o[ids])
         out.append(item+(ids,) if include_ids else item)

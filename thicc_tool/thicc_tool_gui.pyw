@@ -53,7 +53,7 @@ class Label(QLabel):
 class Table(QTableWidget):
     keys=['name','label','visibility','role','anatomy','region','zmin','zmax','verts']
     def __init__(self):
-        super().__init__(0,9); self.setHorizontalHeaderLabels(['Part','Label','Status','Role','Anatomy','Region','Z min','Z max','Vertices']); self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection); self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.verticalHeader().hide(); self.setAlternatingRowColors(True); self.setShowGrid(False); self.verticalHeader().setDefaultSectionSize(34); self.setColumnWidth(0,230); self.setColumnWidth(1,130); self.setColumnWidth(2,86); self.setColumnWidth(3,92); self.setColumnWidth(4,78); self.dark=True; self.setMouseTracking(True)
+        super().__init__(0,10); self.setHorizontalHeaderLabels(['Part','Label','Status','Role','Anatomy','Region','Z min','Z max','Vertices','']); self.setColumnWidth(9,42); self.horizontalHeader().moveSection(9,1); self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection); self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.verticalHeader().hide(); self.setAlternatingRowColors(True); self.setShowGrid(False); self.verticalHeader().setDefaultSectionSize(34); self.setColumnWidth(0,230); self.setColumnWidth(1,130); self.setColumnWidth(2,86); self.setColumnWidth(3,92); self.setColumnWidth(4,78); self.dark=True; self.setMouseTracking(True)
     def mousePressEvent(self, event):
         # Explicit Ctrl+click toggle; leave Shift and ordinary selection to Qt.
         if (event.button() == Qt.MouseButton.LeftButton
@@ -80,7 +80,7 @@ class Table(QTableWidget):
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
-    def selection(self): return sorted({i.row() for i in self.selectedIndexes()})
+    def selection(self): return sorted({i.row() for i in self.selectedIndexes() if not self.isRowHidden(i.row())})
     def get_children(self): return list(range(self.rowCount()))
     def delete(self,*a): self.setRowCount(0)
     def insert(self,*a,text,values,tags):
@@ -88,7 +88,9 @@ class Table(QTableWidget):
         for c,v in enumerate((text,*values)): self.setItem(r,c,QTableWidgetItem(str(v)))
         self.item(r,tags=tags)
     def item(self,r,which=None,tags=None):
-        if which=='text': return super().item(r,0).text()
+        if which=='text':
+            item=super().item(r,0)
+            return item.data(Qt.ItemDataRole.UserRole) or item.text()
         if tags:
             color=({'skin':'#a8d5aa','garment':'#a9c7ec','frozen':'#b1b1b8'} if self.dark else {'skin':'#237047','garment':'#315f91','frozen':'#66666f'})[tags[0]]; item=super().item(r,3); item.setForeground(QColor(color)); font=item.font(); font.setBold(True); item.setFont(font); return
         return super().item(r,which)
@@ -173,6 +175,7 @@ class App(QMainWindow):
         left=QWidget(); left.setObjectName("workspacePanel"); ll=QVBoxLayout(left); ll.setContentsMargins(12,12,12,12); ll.setSpacing(8); wardrobe_title=QLabel("Wardrobe"); wardrobe_title.setObjectName("sectionHeading"); ll.addWidget(wardrobe_title)
         warning=QLabel('Weighted automatic classification (002). Hover over Role for score and evidence; review in 3D.'); warning.setWordWrap(True); warning.setObjectName('warning'); ll.addWidget(warning)
         self.cache_note=QLabel(''); self.cache_note.setWordWrap(True); self.cache_note.hide(); ll.addWidget(self.cache_note); self.mod.w.textChanged.connect(lambda _:self.cache_note.hide())
+        self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(); self._virtual_hidden=set(); self._virtual_base_roles={}
         self.tree=Table(); ll.addWidget(self.tree,1); self.tree.cellDoubleClicked.connect(self.part_double_clicked); self.tree.horizontalHeaderItem(0).setToolTip("Double-click a Part to view its geometry"); self.tree.horizontalHeaderItem(1).setToolTip("Double-click a Label to rename it")
         row=QHBoxLayout(); ll.addLayout(row)
         for k in ROLES: button(row,ROLES[k],lambda k=k:self.set_role(k))
@@ -488,6 +491,50 @@ class App(QMainWindow):
             parts.append(f'<span style="color:{muted}">Surface reference: {escape(str(ev.get("surface_source")))}</span>')
         self.tree.item(row,3).setToolTip(f'<div style="color:{fg};white-space:pre-wrap">'+ '<br>'.join(parts)+'</div>')
 
+    def _virtual_rows(self,parent):
+        ids=set(self._virtual_groups.get(parent,()))
+        return [i for i in self.tree.get_children() if self.tree.item(i,'text') in ids]
+
+    def _virtual_parent_row(self,parent):
+        return next((i for i in self.tree.get_children() if self.tree.item(i,'text')==parent),None)
+
+    def _virtual_expand(self,parent):
+        rows=self._virtual_rows(parent)
+        if not rows:return
+        show=self.tree.isRowHidden(rows[0])
+        self.tree.clearSelection()
+        for row in rows:self.tree.setRowHidden(row,not show)
+        pr=self._virtual_parent_row(parent)
+        if pr is not None:
+            self.tree.selectRow(pr)
+            b=self.tree.cellWidget(pr,9)
+            if b is not None:b.setToolTip(('Collapse' if show else 'Expand')+' virtual subparts')
+
+    def _virtual_summary(self,parent):
+        rows=self._virtual_rows(parent); pr=self._virtual_parent_row(parent)
+        if pr is None or not rows:return
+        roles={self.tree.set(i,'role') for i in rows}
+        anatomy=[self.tree.item(i,'text') in self.anatomy for i in rows]
+        self.tree.set(pr,'role',next(iter(roles)) if len(roles)==1 else 'Mixed')
+        if len(roles)==1:
+            self._virtual_base_roles[parent]=ROLE_KEYS[next(iter(roles))]
+            self.tree.item(pr,tags=(self._virtual_base_roles[parent],))
+        self.tree.set(pr,'anatomy','Yes' if all(anatomy) else 'Partial' if any(anatomy) else 'No')
+        if any(anatomy):self.anatomy.add(parent)
+        else:self.anatomy.discard(parent)
+
+    def _virtual_view_names(self,names):
+        out=[]
+        selected=set(names)
+        for n in names:
+            if n in self._virtual_hidden:continue
+            if self._virtual_parent.get(n) in selected:continue
+            children=self._virtual_groups.get(n,[])
+            if children and any(c in self._virtual_hidden for c in children):
+                out.extend(c for c in children if c not in self._virtual_hidden)
+            else:out.append(n)
+        return list(dict.fromkeys(out))
+
     def part_double_clicked(self,row,col):
         if self.busy: return
         if col == 1:
@@ -602,7 +649,8 @@ class App(QMainWindow):
                 self.say('[Full Body] %d resolved default draws; %d unknown.\n'%(len(names),len(reference['uncertain'])))
             except Exception as e:
                 self.say('[Full Body] '+str(e)+'\n'); return
-        if not names:return messagebox.showinfo('Viewer','Select one or more parts.')
+        names=self._virtual_view_names(names)
+        if not names:return messagebox.showinfo('Viewer','No visible selected parts.')
         if not live: self.busy=True
         generation=self._live_generation
         mod=self.analyzed_mod; ini=self.analysis['ini']; wire=self.wire.get(); mode=self.viewer_mode.get(); preview=self.preview_positions if mode in ('Preview','Comparison','Displacement') else None
@@ -988,8 +1036,10 @@ class App(QMainWindow):
         cfg["engine_profiles"]=dict(self.engine_profiles)
         cfg.pop("waist_morphology",None)
         if self.analysis and self.analyzed_mod == os.path.abspath(m):
-            roles = {self.tree.item(i, "text"): ROLE_KEYS[self.tree.set(i, "role")]
-                     for i in self.tree.get_children() if self.tree.item(i,"text")!=FULL_BODY}
+            roles = {self.tree.item(i, "text"): ROLE_KEYS.get(self.tree.set(i, "role"),self._virtual_base_roles.get(self.tree.item(i,"text"),'garment'))
+                     for i in self.tree.get_children() if self.tree.item(i,"text")!=FULL_BODY and self.tree.item(i,"text") not in self._virtual_parent}
+            cfg['virtual_subparts']={n:{self.tree.item(i,'text'):dict(role=ROLE_KEYS[self.tree.set(i,'role')],anatomy=self.tree.item(i,'text') in self.anatomy)
+                                        for i in self._virtual_rows(n)} for n in self._virtual_active if n in self._virtual_groups}
             cfg["anatomy"] = [n for n in roles if n in self.anatomy]
             cfg["skin"] = [n for n, r in roles.items() if r == "skin"]
             cfg["freeze"] = [n for n, r in roles.items() if r == "frozen"]
@@ -1039,6 +1089,8 @@ class App(QMainWindow):
                 current_names={row[0] for row in res['parts']}
                 for n in sorted((set(old_roles)|old_anatomy)-current_names):
                     changes.append((n,old_roles.get(n,'automatic'),'Removed','Yes' if n in old_anatomy else 'No','No','Missing draw'))
+                if saved.get('virtual_subparts',{})!=res['cfg'].get('virtual_subparts',{}):
+                    changes.append(('Virtual subparts','—','—','—','—','New island classification'))
                 skin_names=[n for n,role,*_ in res['parts'] if role=='skin']
                 self.say('\n[Force analyze] Proposed Skin (%d): %s\n' % (len(skin_names), ', '.join(skin_names) or 'None'))
                 if not res.get('ready'):
@@ -1053,6 +1105,7 @@ class App(QMainWindow):
             self.preview_positions=None
             self.analyzed_mod = os.path.abspath(m)
             self.anatomy = set(res["cfg"].get("anatomy", []))
+            self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(res.get('split_parents',[])); self._virtual_hidden=set(); self._virtual_base_roles={}
             self.tree.delete(*self.tree.get_children())
             self.tree.insert('', 'end', text=FULL_BODY, values=('Default INI assembly','Virtual','View only','—','—','—','—','—'),tags=('frozen',))
             self.tree.item(0,0).setToolTip('Read-only assembled default configuration; not saved as a real part.')
@@ -1060,7 +1113,24 @@ class App(QMainWindow):
                 self.tree.insert("", "end", text=n,
                                  values=(res["cfg"].get("labels", {}).get(n, ""), "Visible" if res["draw_meta"][n]["visible"] else "Hidden", ROLES[role], "Yes" if n in self.anatomy else "No", reg or "-", "%.1f" % z0, "%.1f" % z1, nv),
                                  tags=(role,))
-                self.refresh_role_tooltip(self.tree.rowCount()-1)
+                parent_row=self.tree.rowCount()-1
+                self.refresh_role_tooltip(parent_row)
+                specs=res.get('subparts',{}).get(n,[])
+                if specs:
+                    self._virtual_base_roles[n]=role
+                    self._virtual_groups[n]=[c['id'] for c in specs]
+                    button=QToolButton(); button.setStyleSheet('padding: 0px;'); button.setText('⋯'); button.setToolTip('Expand virtual subparts'); button.clicked.connect(lambda checked=False,parent=n:self._virtual_expand(parent)); self.tree.setCellWidget(parent_row,9,button)
+                    for c in specs:
+                        key=c['id']; self._virtual_parent[key]=n
+                        if c['anatomy']:self.anatomy.add(key)
+                        self.tree.insert('', 'end', text='    Island %03d'%c['number'],
+                            values=(res['cfg'].get('labels',{}).get(key,''),'Visible',ROLES[c['role']], 'Yes' if c['anatomy'] else 'No',c.get('region') or '-',f"{c['zmin']:.1f}",f"{c['zmax']:.1f}",c['vertices']),tags=(c['role'],))
+                        row=self.tree.rowCount()-1
+                        self.tree.item(row,0).setData(Qt.ItemDataRole.UserRole,key)
+                        self.tree.item(row,0).setToolTip(key+' | '+c['classification']+' | Show/Hide: viewer only')
+                        self.tree.item(row,3).setToolTip('Virtual subpart: '+c['classification']+' (anatomical candidate, not a material score).')
+                        self.tree.setRowHidden(row,True)
+                    self._virtual_summary(n)
             cfg = res["cfg"]
             self._engine_loading=True
             try:
@@ -1118,6 +1188,22 @@ class App(QMainWindow):
         if not rows:
             messagebox.showinfo("Wardrobe", "Select one or more parts.")
             return
+        children=[i for i in rows if self.tree.item(i,'text') in self._virtual_parent]
+        if children:
+            names=[self.tree.item(i,'text') for i in children]
+            show=all(n in self._virtual_hidden for n in names)
+            for i,n in zip(children,names):
+                if show:self._virtual_hidden.discard(n)
+                else:self._virtual_hidden.add(n)
+                self.tree.set(i,'visibility','Visible' if show else 'Hidden')
+            self.say('[048] Virtual subparts '+('shown' if show else 'hidden')+' in 3D viewer only.\n')
+            self._viewer_has_geometry=False
+            if self.plot is not None:self.plot.clear(); self.plot.render()
+            rows=[i for i in rows if i not in children]
+            if not rows:
+                self.status.config(text='Virtual visibility changed in viewer only.')
+                QTimer.singleShot(0,self.show_full_body)
+                return
         meta = self.analysis['draw_meta']
         selected = {self.tree.item(i, 'text'): meta[self.tree.item(i, 'text')] for i in rows}
         visible = not any(v['visible'] for v in selected.values())
@@ -1128,7 +1214,7 @@ class App(QMainWindow):
         self.analysis['draw_meta'] = new
         for i in self.tree.get_children():
             n = self.tree.item(i, 'text')
-            if n==FULL_BODY:continue
+            if n==FULL_BODY or n in self._virtual_parent:continue
             self.tree.set(i, 'visibility', 'Visible' if new[n]['visible'] else 'Hidden')
         self.say('Wardrobe: '+ ('shown' if visible else 'hidden') + ': '+ ', '.join(selected) + '\n')
         self.status.config(text='Visibility saved in INI. Press F10 in game.')
@@ -1154,10 +1240,19 @@ class App(QMainWindow):
             messagebox.showinfo("Thicc Tool", "Select one or more parts in the table.")
             return
         if self.analysis: self.analysis["ready"] = False
+        affected=set()
         for i in sel:
+            n=self.tree.item(i,'text')
+            if n in self._virtual_parent:
+                parent=self._virtual_parent[n]; self._virtual_active.add(parent); affected.add(parent)
+            elif n in self._virtual_groups:
+                self._virtual_base_roles[n]=role; affected.add(n)
+                for j in self._virtual_rows(n):
+                    self.tree.set(j,'role',ROLES[role]);self.tree.item(j,tags=(role,))
             self.tree.set(i, "role", ROLES[role])
             self.tree.item(i, tags=(role,))
             self.refresh_role_tooltip(i)
+        for parent in affected:self._virtual_summary(parent)
 
     def set_anatomy(self, include):
         self._stop_live()
@@ -1166,13 +1261,22 @@ class App(QMainWindow):
         rows=[i for i in self.tree.selection() if self.tree.item(i,"text")!=FULL_BODY]
         if not rows:return
         if self.analysis: self.analysis["ready"] = False
+        affected=set()
         for i in rows:
             n = self.tree.item(i, "text")
-            if include:
-                self.anatomy.add(n)
-            else:
-                self.anatomy.discard(n)
+            if n in self._virtual_parent:
+                parent=self._virtual_parent[n];self._virtual_active.add(parent);affected.add(parent)
+            elif n in self._virtual_groups:
+                affected.add(n)
+                for j in self._virtual_rows(n):
+                    key=self.tree.item(j,'text')
+                    if include:self.anatomy.add(key)
+                    else:self.anatomy.discard(key)
+                    self.tree.set(j,'anatomy','Yes' if include else 'No')
+            if include:self.anatomy.add(n)
+            else:self.anatomy.discard(n)
             self.tree.set(i, "anatomy", "Yes" if include else "No")
+        for parent in affected:self._virtual_summary(parent)
 
     def save_anatomy(self):
         self._stop_live()
@@ -1207,6 +1311,7 @@ class App(QMainWindow):
         cfg = self.read_cfg(m)
         for k in ("skin", "freeze", "move", "anatomy"):
             cfg[k] = []
+        cfg.pop('virtual_subparts',None)
         cfg["landmarks"] = {}
         json.dump(cfg, open(self.cfg_path(m), "w", encoding="utf-8"), ensure_ascii=False, indent=2)
         self.analyze_saved()

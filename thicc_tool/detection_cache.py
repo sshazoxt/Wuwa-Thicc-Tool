@@ -208,6 +208,7 @@ def accept_proposal(mod,result,find_ini):
     cfg=dict(old); roles={row[0]:row[1] for row in result['parts']}
     for key,role in [('skin','skin'),('freeze','frozen'),('move','garment')]: cfg[key]=[n for n,r in roles.items() if r==role]
     cfg['anatomy']=list(result['cfg']['anatomy'])
+    cfg['virtual_subparts']=result['cfg'].get('virtual_subparts',{})
     tmp=None
     try:
         with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=mod,delete=False) as f:

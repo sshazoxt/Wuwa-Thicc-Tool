@@ -860,6 +860,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         cfg.update(copy.deepcopy(config_override))
     if automatic_proposal:
         for k in ("skin", "freeze", "move", "anatomy"): cfg[k] = []
+        cfg.pop("virtual_subparts", None)
     if bounce is not None:
         cfg["bounce"] = bounce
     level = cfg.get("bounce", "normal")
@@ -1006,25 +1007,84 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     anatomy_names = list(saved_anatomy) if saved_anatomy else [n for n in DRAWS if role_for(n)=='skin' or COMP[n]==2]
     unknown = [n for n in anatomy_names if n not in DRAWS]
     anatomy_names = [n for n in dict.fromkeys(anatomy_names) if n in DRAWS]
-    cfg['anatomy'] = anatomy_names
-    state = 'pending'
+    # 048: parent-level Weighted Detection / ARF remain intact. Partition only
+    # after their proposal, before anatomy, measurements or deformation.
+    physical_draws = dict(DRAWS)
+    physical_faces = dict(faces)
+    physical_info = dict(info)
+    physical_reference = dict(reference)
+    parent_roles = {n: role_for(n) for n in physical_draws}
+    parent_anatomy = set(anatomy_names)
+    from virtual_subparts import plan as subpart_plan
+    try:
+        sub_bi, sub_bw = context.bones(M, N, load_bones)
+        vg = os.path.join(M, 'BlendRemapVertexVG.buf')
+        sub_unified = os.path.isfile(vg) and os.path.getsize(vg) == sub_bi.size * 2
+    except (OSError, ValueError, IndexError):
+        sub_bi = sub_bw = None
+        sub_unified = False
+    subparts = subpart_plan(P0, physical_faces, COMP, parent_roles, anatomy_names,
+                            reference['active'], cfg, sub_bi, sub_bw, sub_unified, measure)
+    child_parent = subparts['parent']
+    split_parents = set(subparts['policies'])
+    cfg['virtual_subparts'] = subparts['policies']
+    # Persist parent names only in the existing configuration lists. Children
+    # have their own independent policy map and never enter the real INI parser.
+    anatomy_names = subparts['anatomy']
+    cfg['anatomy'] = list(dict.fromkeys(child_parent[n] for n in anatomy_names))
+    morphology_refs = subparts['reference']
+    virtual_arms = subparts['arms']
+    if split_parents:
+        physical_comp = dict(COMP)
+        DRAWS = {n: physical_draws[parent] for n,parent in child_parent.items()}
+        COMP = {n: physical_comp[parent] for n,parent in child_parent.items()}
+        # Borrow the original positions; never alter original index ranges.
+        context = AnalysisContext(P0, subparts['faces'], options=options)
+        verts, tris = context.vertex_ids, context.triangles
+        info = {n: context.part(n).z_info for n in DRAWS}
+        reference = dict(physical_reference)
+        for key in ('active','uncertain'):
+            parents = set(physical_reference.get(key,[]))
+            reference[key] = [n for n,parent in child_parent.items() if parent in parents]
+        # The leaf policy is authoritative, even if the parent was Skin.
+        original_role_for = role_for
+        def role_for(n):
+            return subparts['roles'][n] if child_parent[n] in split_parents else original_role_for(n)
+        explicit_roles = {n for n,parent in child_parent.items() if parent in explicit_roles or parent in split_parents}
+        explicit_skin = {n for n in explicit_roles if role_for(n)=='skin'}
+    state = 'pending' 
     partial_regions = {}
     skeleton_warnings = []
     H = None
     rw = None
     print('\n===== WEIGHTED AUTO VS EFFECTIVE ROLES =====')
     for n in DRAWS:
-        f = automatic_evidence[n]
+        f = automatic_evidence[child_parent[n]]
         print('%s | auto=%s score=%s | effective=%s | manual=%s | anatomy=%s' %
               (n,f['role'],f['score'],role_for(n),n in explicit_roles,n in anatomy_names))
     print('===== END WEIGHTED AUTO VS EFFECTIVE ROLES =====\n')
     def result(warnings, landmarks=None, roles=None, regions=None, ready=False, natural=None):
         warnings = list(dict.fromkeys(skeleton_warnings + warnings))
         for w in warnings: print('WARNING: '+w)
-        return dict(parts=[(n, (roles or {}).get(n, role_for(n)), *info[n], (regions if regions is not None else partial_regions).get(n,'')) for n in DRAWS],
+        effective = roles or {n:role_for(n) for n in DRAWS}
+        reg = regions if regions is not None else partial_regions
+        virtual = subparts['children']
+        parent_rows = []
+        for parent in physical_draws:
+            children = virtual.get(parent, [])
+            split = parent in split_parents
+            for child in children:
+                k = child['id'] if split else parent
+                child.update(role=effective[k], anatomy=k in anatomy_names, region=reg.get(k,''))
+            parent_role = parent_roles[parent] if split else effective[parent]
+            if split and len({c['role'] for c in children}) == 1:
+                parent_role = children[0]['role']
+            parent_rows.append((parent,parent_role,*physical_info[parent],reg.get(parent,'')))
+        # Export only plain JSON-compatible metadata; no triangle arrays in cache.
+        return dict(parts=parent_rows, subparts=virtual, split_parents=sorted(split_parents),
                     landmarks=landmarks or {}, natural=natural or {}, warnings=warnings, cfg=cfg, height=H,
                     stickman=rw is not None, skeleton_status=state, ready=ready, ini=ini, draw_meta=draw_meta,
-                    wwmi_structure=wwmi_structure_summary, role_evidence=automatic_evidence, full_body=reference, arf_recovered=recovered)
+                    wwmi_structure=wwmi_structure_summary, role_evidence=automatic_evidence, full_body=physical_reference, arf_recovered=recovered)
     if unknown or not anatomy_names:
         msg = 'Unknown anatomical parts: '+', '.join(unknown) if unknown else 'No anatomical parts were identified. Select them and save the anatomy.'
         if mode == 'diagnose': return result([msg])
@@ -1072,7 +1132,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
                 bw,
                 H,
                 vertex_mask=anatomy_mask,
-                triangles=T
+                triangles=np.concatenate([tris(n) for n in anatomy_names]) if split_parents else T
             )
             rw = skeleton.region_weights(bi, bw, region)
             for n in DRAWS:
@@ -1172,11 +1232,11 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     info = {n: context.part(n).z_info for n in DRAWS}
     head_of = {n: float(headw[verts(n)].mean()) for n in DRAWS}
     SKIN = [n for n in DRAWS if role_for(n) == 'skin']
-    if not SKIN:
+    if not SKIN or not morphology_refs:
         msg = 'No skin parts found. Manually mark the body parts.'
         if mode == 'diagnose': return result([msg])
         raise ValueError(msg)
-    skin_v = context.union(SKIN)
+    skin_v = context.union(morphology_refs)
     print("\n--- COMPONENT DIAGNOSTIC ---")
 
     for name in DRAWS:
@@ -1230,6 +1290,10 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
             armw += np.where(arm_bone[bi[:, k]], bw[:, k], 0.0)
         arm_note = "%d arm bones (skin weight mostly at |x| > %.1f cm)" % (arm_bone.sum(), 1.05 * thigh_half)
 
+    # A verified arm island is a protected limb, not a torso section,
+    # independently of the bone-region fallback.
+    if virtual_arms:
+        armw[context.union(virtual_arms)] = 1.0
     skin_core = skin_v[armw[skin_v] < 0.01]
     print("\n--- FILTER DIAGNOSTIC ---")
     print("SKIN parts:", SKIN)
@@ -1254,7 +1318,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
             print("Vertices with |X| < 3:", np.sum(x < 3))
             print("Vertices with |X| < 5:", np.sum(x < 5))
             print("Vertices with |X| < 11:", np.sum(x < 11))
-    skin_tri = np.concatenate([tris(n) for n in SKIN])
+    skin_tri = np.concatenate([tris(n) for n in morphology_refs])
     skin_tri = skin_tri[(armw[skin_tri] < 0.01).all(1)]
     if len(skin_core) < 500:
         if mode == "diagnose": return result(["Insufficient skin after filtering out the arms."])
@@ -1295,7 +1359,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     if mode == "diagnose" and DEBUG_LEGACY_REPORTS:
         try:
             import surface_evidence
-            surface_evidence.report(P0, [(n, tris(n), role_for(n)) for n in DRAWS], natural, bi, bw, unified, mod, ini, draw_meta)
+            surface_evidence.report(P0, [(n, physical_faces[n], parent_roles[n]) for n in physical_draws], natural, bi, bw, unified, mod, ini, draw_meta)
         except Exception as e:
             print("Independent surfaces unavailable (diagnostic only):", e)
     L.update(cfg.get("landmarks", {}))
@@ -1310,7 +1374,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         warn.append('Incompatible measurements: waist %.2f, hip Z %.2f, crotch %.2f, gluteal apex %.2f, skin limit %.2f cm. Check the Skin selection or correct the displayed measurements.' % (L['waist'],L['hip_z'],L['crotch'],L['apex'],skin_top))
     if state in ('incomplete','failed'):
         warn.append('Unified skeleton incomplete or not reconstructed; include the head, arms and legs in anatomy.')
-    freeze = set(cfg["freeze"]) | {n for n in DRAWS if COMP[n] in (0,1,2) and n not in explicit_roles}
+    freeze = {n for n in DRAWS if (n in explicit_roles and role_for(n)=='frozen') or (COMP[n] in (0,1,2) and n not in explicit_roles)}
     auto_frozen = []
     for n in DRAWS:
         if n in SKIN or n in explicit_roles:
@@ -1355,8 +1419,10 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         raise ValueError('Apply blocked: '+ '; '.join(warn))
     if not os.path.exists(cfg_path):
         out = dict(DEFAULT_CFG)
-        out["_auto_skin"] = SKIN
-        out["_auto_frozen"] = auto_frozen
+        out["_auto_skin"] = list(dict.fromkeys(child_parent[n] for n in SKIN))
+        out["_auto_frozen"] = list(dict.fromkeys(child_parent[n] for n in auto_frozen))
+        out["virtual_subparts"] = cfg['virtual_subparts']
+        out["anatomy"] = cfg['anatomy']
         out["_landmarks"] = {k: round(v, 2) for k, v in L.items()}
         json.dump(out, open(cfg_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
         print("wrote %s (edit it to override the automatic choices)" % cfg_path)
@@ -1532,7 +1598,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         if cfg.get("coupled_hips") or cfg.get("relative_silhouette"):
             print("[Direct Section] Legacy hip calibration options ignored; saved settings preserved.")
         if (hip_active and not disable_hip and not zero_calibration) or thigh_active:
-            names = [n for n in SKIN if n in reference["active"]]
+            names = [n for n in morphology_refs if n in reference["active"]]
             if not names:
                 raise ValueError("Direct Section requires active Skin draws; review Wardrobe.")
             active_tri = np.concatenate([tris(n) for n in names])
@@ -1598,7 +1664,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         layer = np.zeros(N, np.int8)
         for n in GARMENTS:
             layer[verts(n)] = 2
-        layer[skin_v] = 1
+        layer[context.union(SKIN)] = 1
         lo, hi = L["knee"] - 10, L["crotch"] + 0.3
         cand = np.nonzero((layer > 0) & (P0[:, 2] > lo) & (P0[:, 2] < hi) & (allow > 0))[0]
         side = np.sign(P0[cand, 0])
@@ -1634,12 +1700,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         if cfg.get("surface_shading", "Original") == "Legacy":
             raise ValueError("Taubin requires Original, Adaptive or Geometric shading; Legacy derivatives exclude smoothing.")
         from displacement_smoothing import smooth_displacement
-        faces = []
-        for name, (start, count) in DRAWS.items():
-            fields = draw_meta[name]["draw"].split(",")
-            base_vertex = int(fields[2]) if len(fields)>2 else 0
-            raw = idx[start:start+count].astype(np.int64)+base_vertex
-            faces.append(raw[:len(raw)//3*3].reshape(-1,3))
+        faces = list(physical_faces.values())
         new = smooth_displacement(P0, new, np.concatenate(faces), allow, guard)
         dx, dy = (new-P0)[:,0], (new-P0)[:,1]
     if cfg.get("advanced_clothing", False):
@@ -1667,12 +1728,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         if cfg.get("surface_shading", "Original") == "Legacy":
             raise ValueError("Final regularization requires Original, Adaptive or Geometric shading.")
         from final_regularization import regularize
-        faces = []
-        for name, (start, count) in DRAWS.items():
-            fields = draw_meta[name]["draw"].split(",")
-            base_vertex = int(fields[2]) if len(fields) > 2 else 0
-            raw = idx[start:start+count].astype(np.int64) + base_vertex
-            faces.append(raw[:len(raw)//3*3].reshape(-1,3))
+        faces = list(physical_faces.values())
         print("\n===== FINAL MORPHOLOGICAL REGULARIZATION =====")
         # Regularization is a lower-body operation, not a whole-character
         # smoother.  Restrict it below the inferred waist and exclude arms.
@@ -1853,12 +1909,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         moved = np.zeros(N, dtype=bool)
     else:
         from adaptive_normals import surface_frames
-        faces = []
-        for name, (start, count) in DRAWS.items():
-            fields = draw_meta[name]["draw"].split(",")
-            base = int(fields[2]) if len(fields) > 2 else 0
-            raw = idx[start:start+count].astype(np.int64) + base
-            faces.append(raw[:len(raw)//3*3].reshape(-1,3))
+        faces = list(physical_faces.values())
         t_b, n_b, moved = surface_frames(P0, shading_geometry.astype(np.float32).astype(np.float64), np.concatenate(faces), t_old, n_old, moved, shading)
 
     def pack(V):
