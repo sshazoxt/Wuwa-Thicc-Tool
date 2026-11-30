@@ -27,6 +27,8 @@ def geometry(mod,ini,names,original=False,mode=None,preview_positions=None,inclu
         if not os.path.isfile(original_path): raise ValueError('Position.buf.orig is missing; original geometry cannot be verified.')
         o=source
     idx=np.fromfile(os.path.join(folder,'Index.buf'),dtype='<u4'); out=[]; groups={}
+    from morphology_context import viewer_faces
+    cached_faces=viewer_faces(mod,ini,[n for n in names if n not in draws],len(p))
     for name in names:
         parent=name if name in draws else name.rsplit(PREFIX,1)[0]
         if parent not in draws: raise ValueError('Unknown part: '+name)
@@ -34,7 +36,9 @@ def geometry(mod,ini,names,original=False,mode=None,preview_positions=None,inclu
         if s<0 or c<=0 or c%3 or s+c>len(idx): raise ValueError('Invalid index range: '+parent)
         t=idx[s:s+c].astype(np.int64)+base
         if t.min()<0 or t.max()>=len(p): raise ValueError('Index outside Position.buf: '+parent)
-        if name!=parent:
+        if name in cached_faces:
+            t=cached_faces[name].ravel()
+        elif name!=parent:
             if parent not in groups:
                 orig=source.astype(np.float64)
                 groups[parent]={identity(parent,i,orig,tri):tri for i,tri in enumerate(islands(orig,t.reshape(-1,3),tolerance(orig)),1)}

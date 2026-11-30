@@ -15,6 +15,8 @@ thicc_shape_cache.json
 .thicc_surface_cache.json
 logs/
 *.log
+/cache/
+.thicc-private-snapshot
 
 # Local mod data and backups
 *.buf

@@ -5,7 +5,7 @@ Generalisation of rover_thicc_edit.py:
   * the mod's parts are read from the '; Draw <name>' blocks of its ini;
   * skin / frozen (hair, face, head pieces) / garment parts are classified
     automatically (names in English or Chinese + geometry) and can be
-    overridden in <mod>/thicc.json;
+    overridden in the centralized per-mod thicc.json;
   * arms are masked from the bone weights (Blend.buf, or the global ids of
     BlendRemapVertexVG.buf when the mod uses blend remapping);
   * anatomical landmarks (ankle, knee, crotch, butt apex, waist, hip width,
@@ -841,20 +841,24 @@ def normalize_legacy_part_names(cfg, draws):
 
 
 # ================================================================ main
-def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=None, observer=None, prepared_geometry=None, disable_hip=False, outline_factory=None, zero_calibration=False, field_observer=None, positions_only=False):
-    if (positions_only or config_override is not None or observer is not None or prepared_geometry is not None or disable_hip or outline_factory is not None or zero_calibration or field_observer is not None) and mode != "dry":
+def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=None, observer=None, prepared_geometry=None, disable_hip=False, outline_factory=None, zero_calibration=False, field_observer=None, positions_only=False, persistent_context_source=None):
+    if (positions_only or config_override is not None or observer is not None or prepared_geometry is not None or disable_hip or outline_factory is not None or zero_calibration or field_observer is not None or persistent_context_source is not None) and mode != "dry":
         raise ValueError("Experimental inputs are supported only in dry mode")
+    from cache_storage import read_section, write_section, backup_originals, is_private
+    from source_versions import session, assert_unchanged
+    session(publish=not is_private(mod))
     M = os.path.join(mod, "Meshes")
     POS, VEC = os.path.join(M, "Position.buf"), os.path.join(M, "Vector.buf")
+    backup_originals(mod, required=mode in ("dry", "write"))
     if mode == "restore":
         shutil.copy2(POS + ".orig", POS)
         shutil.copy2(VEC + ".orig", VEC)
         print("restored Position.buf / Vector.buf from .orig")
         return
-    cfg_path = os.path.join(mod, "thicc.json")
+    saved_cfg = read_section(mod, "thicc.json")
     cfg = json.loads(json.dumps(DEFAULT_CFG))
-    if os.path.exists(cfg_path):
-        cfg.update(json.load(open(cfg_path, encoding="utf-8")))
+    if saved_cfg is not None:
+        cfg.update(saved_cfg)
     if config_override is not None:
         import copy
         cfg.update(copy.deepcopy(config_override))
@@ -881,12 +885,21 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     draw_meta = {}
     DRAWS = parse_draws(ini, COMP, draw_meta)
     normalize_legacy_part_names(cfg, DRAWS)
+    from morphology_context import key as morphology_context_key, load as load_morphology_context, save as save_morphology_context
+    import copy
+    context_input_cfg = copy.deepcopy(cfg)
+    context_owner = persistent_context_source if persistent_context_source is not None else mod
+    use_persistent_context = (prepared_geometry is None and not automatic_proposal and
+                              (not is_private(mod) or persistent_context_source is not None))
+    # The source key is calculated from the actual input geometry (including a
+    # Live snapshot), never from a possibly unrelated production folder.
     # Phase 1.9B: internal, read-only structural evidence. The user does not
     # launch a second script. Never change Wardrobe roles or morph masks here.
     wwmi_structure_summary = None
     # DEBUG_ONLY: reserved for future Debug Mode; structural report is not consumed.
     from analysis_context import AnalysisOptions
     options = AnalysisOptions()
+    persistent_key = morphology_context_key(mod, ini, context_input_cfg, options) if use_persistent_context else None
     if mode == "diagnose" and options.debug:
         try:
             from wwmi_structure import analyze as analyze_wwmi_structure
@@ -971,461 +984,489 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     faces = {n: tris(n) for n in DRAWS}
     # 002: independent read-only evidence, before effective roles or anatomy.
     info = {n: context.part(n).z_info for n in DRAWS}
-    from detection_cache import detection
-    automatic_evidence = detection(P0, faces, COMP,
-                                  ini, draw_meta, M, load_bones, context=context)
-    suggested = [n for n in DRAWS if automatic_evidence[n]['role'] == 'skin']
-    explicit_skin = set(cfg.get('skin', []))
-    explicit_roles = explicit_skin | set(cfg.get('freeze', [])) | set(cfg.get('move', []))
-    reference = dict(active=[], uncertain=[], notes=[])
-    recovered = []
-    try:
-        from anatomical_reconstruction import reconstruct, diagnose as arf_diagnose
-        reference = reconstruct(ini, draw_meta)
-        if mode == 'diagnose':
-            print('[Full Body] Default reference: %d active, %d unresolved draws' % (len(reference['active']), len(reference['uncertain'])))
-            for note in reference['notes']: print('[Full Body]', note)
-        effective_skin = [n for n in DRAWS if n in explicit_skin or (n not in explicit_roles and n in suggested)]
-        base_anatomy = [n for n in cfg.get('anatomy',[]) if n in DRAWS] or effective_skin + [n for n in DRAWS if COMP[n]==2]
-        candidates = arf_diagnose(P0, faces, COMP, ini, draw_meta, automatic_evidence, M, load_bones, reference, blocked=explicit_roles | {n for n in DRAWS if FREEZE_RE.search(n)}, anatomy=base_anatomy, effective_skin=effective_skin, context=context) or []
-        recovered = [n for n in candidates if n not in explicit_roles and not FREEZE_RE.search(n)]
-        suggested.extend(recovered)
-        print('[ARF] Effective Skin recovery:', recovered)
-        if set(candidates)-set(recovered): print('[ARF] Protected by saved roles or Frozen rule:', sorted(set(candidates)-set(recovered)))
-    except Exception as exc:
-        print('[ARF] Recovery unavailable (original classification retained):', repr(exc))
-    def role_for(n):
-        if n in explicit_skin: return 'skin'
-        if n in cfg.get('freeze', []): return 'frozen'
-        if n in cfg.get('move', []): return 'garment'
-        if COMP[n] in (0,1,2): return 'frozen'
-        if n in suggested: return 'skin'
-        return 'frozen' if FREEZE_RE.search(n) else 'garment'
-    # A saved anatomy selection is authoritative. Otherwise use effective skin
-    # (manual overrides included) plus known face; no topology veto.
-    saved_anatomy = cfg.get('anatomy', [])
-    anatomy_names = list(saved_anatomy) if saved_anatomy else [n for n in DRAWS if role_for(n)=='skin' or COMP[n]==2]
-    unknown = [n for n in anatomy_names if n not in DRAWS]
-    anatomy_names = [n for n in dict.fromkeys(anatomy_names) if n in DRAWS]
-    # 048: parent-level Weighted Detection / ARF remain intact. Partition only
-    # after their proposal, before anatomy, measurements or deformation.
-    physical_draws = dict(DRAWS)
-    physical_faces = dict(faces)
-    physical_info = dict(info)
-    physical_reference = dict(reference)
-    parent_roles = {n: role_for(n) for n in physical_draws}
-    parent_anatomy = set(anatomy_names)
-    from virtual_subparts import plan as subpart_plan
-    try:
-        sub_bi, sub_bw = context.bones(M, N, load_bones)
-        vg = os.path.join(M, 'BlendRemapVertexVG.buf')
-        sub_unified = os.path.isfile(vg) and os.path.getsize(vg) == sub_bi.size * 2
-    except (OSError, ValueError, IndexError):
-        sub_bi = sub_bw = None
-        sub_unified = False
-    subparts = subpart_plan(P0, physical_faces, COMP, parent_roles, anatomy_names,
-                            reference['active'], cfg, sub_bi, sub_bw, sub_unified, measure)
-    child_parent = subparts['parent']
-    split_parents = set(subparts['policies'])
-    cfg['virtual_subparts'] = subparts['policies']
-    # Persist parent names only in the existing configuration lists. Children
-    # have their own independent policy map and never enter the real INI parser.
-    anatomy_names = subparts['anatomy']
-    cfg['anatomy'] = list(dict.fromkeys(child_parent[n] for n in anatomy_names))
-    morphology_refs = subparts['reference']
-    virtual_arms = subparts['arms']
-    if split_parents:
-        physical_comp = dict(COMP)
-        DRAWS = {n: physical_draws[parent] for n,parent in child_parent.items()}
-        COMP = {n: physical_comp[parent] for n,parent in child_parent.items()}
-        # Borrow the original positions; never alter original index ranges.
-        context = AnalysisContext(P0, subparts['faces'], options=options)
+    cached_context = (load_morphology_context(context_owner, persistent_key, N)
+                      if persistent_key is not None and mode != 'diagnose' else None)
+    if cached_context is not None:
+        physical_faces = dict(faces)
+        DRAWS = {n:tuple(cached_context['draws'][n]) for n in cached_context['names']}
+        context = AnalysisContext(P0, cached_context['faces'], options=options)
         verts, tris = context.vertex_ids, context.triangles
-        info = {n: context.part(n).z_info for n in DRAWS}
-        reference = dict(physical_reference)
-        for key in ('active','uncertain'):
-            parents = set(physical_reference.get(key,[]))
-            reference[key] = [n for n,parent in child_parent.items() if parent in parents]
-        # The leaf policy is authoritative, even if the parent was Skin.
-        original_role_for = role_for
-        def role_for(n):
-            return subparts['roles'][n] if child_parent[n] in split_parents else original_role_for(n)
-        explicit_roles = {n for n,parent in child_parent.items() if parent in explicit_roles or parent in split_parents}
-        explicit_skin = {n for n in explicit_roles if role_for(n)=='skin'}
-    state = 'pending' 
-    partial_regions = {}
-    skeleton_warnings = []
-    H = None
-    rw = None
-    print('\n===== WEIGHTED AUTO VS EFFECTIVE ROLES =====')
-    for n in DRAWS:
-        f = automatic_evidence[child_parent[n]]
-        print('%s | auto=%s score=%s | effective=%s | manual=%s | anatomy=%s' %
-              (n,f['role'],f['score'],role_for(n),n in explicit_roles,n in anatomy_names))
-    print('===== END WEIGHTED AUTO VS EFFECTIVE ROLES =====\n')
-    def result(warnings, landmarks=None, roles=None, regions=None, ready=False, natural=None):
-        warnings = list(dict.fromkeys(skeleton_warnings + warnings))
-        for w in warnings: print('WARNING: '+w)
-        effective = roles or {n:role_for(n) for n in DRAWS}
-        reg = regions if regions is not None else partial_regions
-        virtual = subparts['children']
-        parent_rows = []
-        for parent in physical_draws:
-            children = virtual.get(parent, [])
-            split = parent in split_parents
-            for child in children:
-                k = child['id'] if split else parent
-                child.update(role=effective[k], anatomy=k in anatomy_names, region=reg.get(k,''))
-            parent_role = parent_roles[parent] if split else effective[parent]
-            if split and len({c['role'] for c in children}) == 1:
-                parent_role = children[0]['role']
-            parent_rows.append((parent,parent_role,*physical_info[parent],reg.get(parent,'')))
-        # Export only plain JSON-compatible metadata; no triangle arrays in cache.
-        return dict(parts=parent_rows, subparts=virtual, split_parents=sorted(split_parents),
-                    landmarks=landmarks or {}, natural=natural or {}, warnings=warnings, cfg=cfg, height=H,
-                    stickman=rw is not None, skeleton_status=state, ready=ready, ini=ini, draw_meta=draw_meta,
-                    wwmi_structure=wwmi_structure_summary, role_evidence=automatic_evidence, full_body=physical_reference, arf_recovered=recovered)
-    if unknown or not anatomy_names:
-        msg = 'Unknown anatomical parts: '+', '.join(unknown) if unknown else 'No anatomical parts were identified. Select them and save the anatomy.'
-        if mode == 'diagnose': return result([msg])
-        raise ValueError(msg)
-    if not explicit_skin and not cfg.get('skin'):
-        print('Automatic anatomy/roles are suggestions; check all body parts.')
-
-    anatomy_v = context.union(anatomy_names)
-
-    anatomy_mask = np.zeros(N, dtype=bool)
-    anatomy_mask[anatomy_v] = True
-
-    H = float(P0[anatomy_v, 2].max())
-
-    print("\n--- ANATOMICAL GEOMETRY ---")
-    print("Parts:", anatomy_names)
-    print("Anatomical vertices:", len(anatomy_v))
-    print("Anatomical height:", round(H, 3), "cm")
-
-    # ---- bones: unified skeleton or per-component ids ------------------------
-    try:
-        bi, bw = context.bones(M, N, load_bones)
-    except (OSError, ValueError, IndexError) as exc:
-        if mode == 'diagnose':
-            return result(['Could not read bones for deformation: '+str(exc)])
-        raise
-    ini_txt = open(ini, encoding="utf-8", errors="replace").read()
-    unified = os.path.exists(os.path.join(M, "BlendRemapVertexVG.buf")) or "vg_offset" in ini_txt
-    if not unified:
-        # old WWMI format: every component numbers its own bones from 0
-        vcomp = np.full(N, -1, np.int64)
-        for n in DRAWS:
-            vcomp[verts(n)] = COMP[n]
-        bi = (vcomp[:, None] + 1) * 1024 + bi
-        print("bones: per-component numbering (old format) -> stickman disabled")
-
-    # ---- stickman (skeleton regions) ----------------------------------------
-    rw = None
-    state = "old_format" if not unified else "failed"
-    if unified:
-        try:
-            region, sinfo = skeleton.label_bones(
-                P0,
-                bi,
-                bw,
-                H,
-                vertex_mask=anatomy_mask,
-                triangles=np.concatenate([tris(n) for n in anatomy_names]) if split_parents else T
-            )
-            rw = skeleton.region_weights(bi, bw, region)
-            for n in DRAWS:
-                v = verts(n)
-                f = {'head':rw['head'][v].mean(), 'torso':rw['torso'][v].mean(),
-                     'arms':(rw['arm_l'][v]+rw['arm_r'][v]).mean(), 'legs':(rw['leg_l'][v]+rw['leg_r'][v]).mean()}
-                k = max(f,key=f.get)
-                partial_regions[n] = '%s %d%%'%(k,round(100*f[k])) if f[k] > 0 else 'Unidentified'
-            s = sinfo["seeds"]
-            C = sinfo["centroid"]
-            good = all(s[k] is not None for k in ("foot_r", "foot_l", "head", "hand_r", "hand_l"))
-            if good:
-                good = (C[s["foot_r"], 2] < 0.2 * H and C[s["foot_l"], 2] < 0.2 * H
-                        and C[s["head"], 2] > 0.75 * H
-                        and min(abs(C[s["hand_r"], 0]), abs(C[s["hand_l"], 0])) > 0.08 * H
-                        and rw["leg_l"].sum() > 100 and rw["leg_r"].sum() > 100
-                        and rw["arm_l"].sum() > 100 and rw["arm_r"].sum() > 100)
-            if not good:
-                print("stickman: incomplete skeleton -> falling back to geometric rules")
-                missing = [label for key,label in [('foot_r','right foot'),('foot_l','left foot'),('head','head'),('hand_r','right hand'),('hand_l','left hand')] if s[key] is None]
-                skeleton_warnings.append(('Not identified: '+', '.join(missing)+'. ' if missing else 'The detected body branches did not pass validation. ')+'Include the missing body parts in Anatomy, even if they are clothing or frozen.')
-                partial_regions = {n: ('~ '+v if v != 'Unidentified' else v) for n,v in partial_regions.items()}
-                rw = None
-                state = "incomplete"
-            else:
-                state = "complete"
-                cnt = {
-                    r: sum(1 for v in region.values() if v == r)
-                    for r in rw
-                }
-
-                print(
-                    "stickman: "
-                    + "  ".join("%s %d bones" % kv for kv in cnt.items())
-                )
-
-                skeleton.print_anatomy_report(sinfo, region)
-        except Exception as e:  # never block the sculpt because of the labeller
-            print("stickman failed (%s) -> falling back to geometric rules" % e)
-            skeleton_warnings.append("Error reconstructing the skeleton: "+str(e))
-            rw = None
-    # ---- diagnostic: 3D leg root distribution -----------------------------
-    if rw is not None:
-        print("\n===== LEG ROOT 3D DIAGNOSTIC =====")
-
-        for leg, sgn in (("leg_r", 1), ("leg_l", -1)):
-            lw = rw[leg]
-            tw = rw["torso"]
-
-            shared = (lw > 0.05) & (tw > 0.05)
-            dominant = lw > tw
-
-            print(f"\n{leg}:")
-
-            for z0 in range(35, 66, 5):
-                z1 = z0 + 5
-
-                mask = (
-                    shared
-                    & (P0[:, 2] >= z0)
-                    & (P0[:, 2] < z1)
-                )
-
-                ids = np.where(mask)[0]
-
-                if len(ids) == 0:
-                    continue
-
-                # Positive X means outward, negative means toward the center
-                outward = sgn * P0[ids, 0]
-
-                print(
-                    f"  Z {z0:02d}-{z1:02d}: "
-                    f"n={len(ids):4d} "
-                    f"Xout=[{np.percentile(outward, 10):6.2f}, "
-                    f"{np.percentile(outward, 50):6.2f}, "
-                    f"{np.percentile(outward, 90):6.2f}] "
-                    f"Y=[{np.percentile(P0[ids, 1], 10):6.2f}, "
-                    f"{np.percentile(P0[ids, 1], 50):6.2f}, "
-                    f"{np.percentile(P0[ids, 1], 90):6.2f}]"
-                )
-
-            # Show where leg influence becomes dominant
-            ids = np.where(dominant & (P0[:, 2] >= 35) & (P0[:, 2] < 65))[0]
-
-            if len(ids):
-                print(
-                    "  Leg-dominant vertices:"
-                    f" Z={np.percentile(P0[ids, 2], [10, 50, 90]).round(2)}"
-                    f" Xout={np.percentile(sgn * P0[ids, 0], [10, 50, 90]).round(2)}"
-                )
-
-        print("===== END 3D DIAGNOSTIC =====\n")
-    headw = rw["head"] if rw is not None else np.zeros(N)
-
-    # ---- classification ----------------------------------------------------
-    info = {n: context.part(n).z_info for n in DRAWS}
-    head_of = {n: float(headw[verts(n)].mean()) for n in DRAWS}
-    SKIN = [n for n in DRAWS if role_for(n) == 'skin']
-    if not SKIN or not morphology_refs:
-        msg = 'No skin parts found. Manually mark the body parts.'
-        if mode == 'diagnose': return result([msg])
-        raise ValueError(msg)
-    skin_v = context.union(morphology_refs)
-    print("\n--- COMPONENT DIAGNOSTIC ---")
-
-    for name in DRAWS:
-        v = verts(name)
-
-        band = v[
-            (P0[v, 2] > 0.3 * H) &
-            (P0[v, 2] < 0.7 * H)
-        ]
-
-        if len(band):
-            x = np.abs(P0[band, 0])
-
-            print(
-                f"{name}: "
-                f"verts={len(v)}, "
-                f"band={len(band)}, "
-                f"min_abs_X={x.min():.3f}, "
-                f"X<0.8={np.sum(x < 0.8)}, "
-                f"X<3={np.sum(x < 3)}"
-            )
-        else:
-            print(f"{name}: verts={len(v)}, no vertices in band")
-
-    thigh_widths = [(band_stats(P0, skin_v, z - 1, z + 1) or (np.nan,))[0]
-                    for z in np.arange(0.35 * H, 0.47 * H, 1.0)]
-    if not np.isfinite(thigh_widths).any():
-        msg = "No Skin surface in the thigh band (Z %.1f–%.1f cm). Mark the body parts covering that region as Skin and analyze again. Current Skin: %s." % (.35*H,.47*H,", ".join(SKIN))
-        if mode == "diagnose": return result([msg])
-        raise ValueError(msg)
-    thigh_half = np.nanmax(thigh_widths)
-    if rw is not None:
-        armw = np.clip(rw["arm_l"] + rw["arm_r"], 0.0, 1.0)
-        arm_note = "stickman arms"
+        child_parent = cached_context['child_parent']
+        SKIN, GARMENTS = cached_context['skin'], cached_context['garments']
+        freeze = set(cached_context['frozen'])
+        auto_frozen = cached_context['auto_frozen']
+        morphology_refs, reference = cached_context['morphology_refs'], cached_context['reference']
+        H, L, natural = cached_context['height'], cached_context['landmarks'], cached_context['natural']
+        arm_note, armw, rw = cached_context['arm_note'], cached_context['armw'], cached_context['rw']
+        skin_v, skin_core, skin_tri = (cached_context[n] for n in ('skin_v','skin_core','skin_tri'))
+        cfg['anatomy'] = cached_context['effective_anatomy']
+        cfg['virtual_subparts'] = cached_context['virtual_subparts']
+        print('Anatomical height:', H, '| Skin Core:', len(skin_core))
+        print('landmarks: ' + '  '.join('%s %.1f' % (k,v) for k,v in L.items()))
+        print('amounts (%s): %s   inner_fill %s' % (cfg['preset'], amounts, cfg['inner_fill']))
     else:
-        # arm bones: most of their skin weight lies outside the thigh/hip outline
-        nb = int(bi.max()) + 1
-        wsum, wout, cz = np.zeros(nb), np.zeros(nb), np.zeros(nb)
-        outside = (np.abs(P0[skin_v, 0]) > 1.05 * thigh_half).astype(np.float64)
-        for k in range(bi.shape[1]):
-            bs, ws = bi[skin_v, k], bw[skin_v, k]
-            np.add.at(wsum, bs, ws)
-            np.add.at(wout, bs, ws * outside)
-            np.add.at(cz, bs, ws * P0[skin_v, 2])
-        ok = wsum > 1.0
-        wout[ok] /= wsum[ok]
-        cz[ok] /= wsum[ok]
-        arm_bone = ok & (wout > 0.5) & (cz > 0.45 * H) & (cz < 0.88 * H)
-        armw = np.zeros(N)
-        for k in range(bi.shape[1]):
-            armw += np.where(arm_bone[bi[:, k]], bw[:, k], 0.0)
-        arm_note = "%d arm bones (skin weight mostly at |x| > %.1f cm)" % (arm_bone.sum(), 1.05 * thigh_half)
-
-    # A verified arm island is a protected limb, not a torso section,
-    # independently of the bone-region fallback.
-    if virtual_arms:
-        armw[context.union(virtual_arms)] = 1.0
-    skin_core = skin_v[armw[skin_v] < 0.01]
-    print("\n--- FILTER DIAGNOSTIC ---")
-    print("SKIN parts:", SKIN)
-    print("Vertices skin_v:", len(skin_v))
-    print("Vertices skin_core:", len(skin_core))
-
-    for name, vertices in [
-        ("BEFORE filtering", skin_v),
-        ("AFTER filtering", skin_core)
-    ]:
-        band = vertices[
-            (P0[vertices, 2] > 0.3 * H) &
-            (P0[vertices, 2] < 0.7 * H)
-        ]
-
-        if len(band):
-            x = np.abs(P0[band, 0])
-            print(f"\n{name}:")
-            print("Vertices in band:", len(band))
-            print("Minimum |X|:", x.min())
-            print("Vertices with |X| < 0.8:", np.sum(x < 0.8))
-            print("Vertices with |X| < 3:", np.sum(x < 3))
-            print("Vertices with |X| < 5:", np.sum(x < 5))
-            print("Vertices with |X| < 11:", np.sum(x < 11))
-    skin_tri = np.concatenate([tris(n) for n in morphology_refs])
-    skin_tri = skin_tri[(armw[skin_tri] < 0.01).all(1)]
-    if len(skin_core) < 500:
-        if mode == "diagnose": return result(["Insufficient skin after filtering out the arms."])
-        raise ValueError("Insufficient skin after filtering out the arms.")
-    try:
-        L = measure(P0, skin_core, H, skin_tri)
-    except (ValueError, IndexError) as e:
-        if mode == 'diagnose': return result(['Could not measure the landmarks: '+str(e)])
-        raise
-    natural = dict(L)
-    # DEBUG_ONLY: enable via future debug mode; no effect on effective landmarks.
-    DEBUG_LEGACY_REPORTS = context.options.debug
-    if mode == "diagnose" and DEBUG_LEGACY_REPORTS:
+        from detection_cache import detection
+        automatic_evidence = detection(P0, faces, COMP,
+                                      ini, draw_meta, M, load_bones, context=context)
+        suggested = [n for n in DRAWS if automatic_evidence[n]['role'] == 'skin']
+        explicit_skin = set(cfg.get('skin', []))
+        explicit_roles = explicit_skin | set(cfg.get('freeze', [])) | set(cfg.get('move', []))
+        reference = dict(active=[], uncertain=[], notes=[])
+        recovered = []
+        arf_ok = True
         try:
-            import torso_profile
-            torso_profile.report(P0, skin_tri, natural, [
-                (n, t[(armw[t] < 0.01).all(1)]) for n in SKIN
-                for t in [tris(n)] if len(t) and (armw[t] < 0.01).all(1).any()
-            ])
-            refs = None
-            if rw is not None:
-                refs = {k: round(float(sinfo['centroid'][v, 2]), 3)
-                        for k, v in sinfo['seeds'].items() if v is not None}
-            torso_profile.report_continuity(
-                P0, np.concatenate([tris(n) for n in SKIN]), skin_tri,
-                natural, np.concatenate([tris(n) for n in anatomy_names]), refs)
-            torso_profile.report_regions(
-                P0, np.concatenate([tris(n) for n in SKIN]), skin_tri, natural, refs)
-        except Exception as e:
-            print("Torso profile unavailable (diagnostic only):", e)
-    if mode == "diagnose" and DEBUG_LEGACY_REPORTS:
+            from anatomical_reconstruction import reconstruct, diagnose as arf_diagnose
+            reference = reconstruct(ini, draw_meta)
+            if mode == 'diagnose':
+                print('[Full Body] Default reference: %d active, %d unresolved draws' % (len(reference['active']), len(reference['uncertain'])))
+                for note in reference['notes']: print('[Full Body]', note)
+            effective_skin = [n for n in DRAWS if n in explicit_skin or (n not in explicit_roles and n in suggested)]
+            base_anatomy = [n for n in cfg.get('anatomy',[]) if n in DRAWS] or effective_skin + [n for n in DRAWS if COMP[n]==2]
+            candidates = arf_diagnose(P0, faces, COMP, ini, draw_meta, automatic_evidence, M, load_bones, reference, blocked=explicit_roles | {n for n in DRAWS if FREEZE_RE.search(n)}, anatomy=base_anatomy, effective_skin=effective_skin, context=context) or []
+            recovered = [n for n in candidates if n not in explicit_roles and not FREEZE_RE.search(n)]
+            suggested.extend(recovered)
+            print('[ARF] Effective Skin recovery:', recovered)
+            if set(candidates)-set(recovered): print('[ARF] Protected by saved roles or Frozen rule:', sorted(set(candidates)-set(recovered)))
+        except Exception as exc:
+            arf_ok = False
+            print('[ARF] Recovery unavailable (original classification retained):', repr(exc))
+        def role_for(n):
+            if n in explicit_skin: return 'skin'
+            if n in cfg.get('freeze', []): return 'frozen'
+            if n in cfg.get('move', []): return 'garment'
+            if COMP[n] in (0,1,2): return 'frozen'
+            if n in suggested: return 'skin'
+            return 'frozen' if FREEZE_RE.search(n) else 'garment'
+        # A saved anatomy selection is authoritative. Otherwise use effective skin
+        # (manual overrides included) plus known face; no topology veto.
+        saved_anatomy = cfg.get('anatomy', [])
+        anatomy_names = list(saved_anatomy) if saved_anatomy else [n for n in DRAWS if role_for(n)=='skin' or COMP[n]==2]
+        unknown = [n for n in anatomy_names if n not in DRAWS]
+        anatomy_names = [n for n in dict.fromkeys(anatomy_names) if n in DRAWS]
+        # 048: parent-level Weighted Detection / ARF remain intact. Partition only
+        # after their proposal, before anatomy, measurements or deformation.
+        physical_draws = dict(DRAWS)
+        physical_faces = dict(faces)
+        physical_info = dict(info)
+        physical_reference = dict(reference)
+        parent_roles = {n: role_for(n) for n in physical_draws}
+        parent_anatomy = set(anatomy_names)
+        from virtual_subparts import plan as subpart_plan
         try:
-            import joint_profile
-            joint_profile.report(P0, np.concatenate([tris(n) for n in SKIN]),
-                                 natural, sinfo if rw is not None else None)
-        except Exception as e:
-            print("Joint profile unavailable (diagnostic only):", e)
-    if mode == "diagnose" and DEBUG_LEGACY_REPORTS:
+            sub_bi, sub_bw = context.bones(M, N, load_bones)
+            vg = os.path.join(M, 'BlendRemapVertexVG.buf')
+            sub_unified = os.path.isfile(vg) and os.path.getsize(vg) == sub_bi.size * 2
+        except (OSError, ValueError, IndexError):
+            sub_bi = sub_bw = None
+            sub_unified = False
+        subparts = subpart_plan(P0, physical_faces, COMP, parent_roles, anatomy_names,
+                                reference['active'], cfg, sub_bi, sub_bw, sub_unified, measure)
+        child_parent = subparts['parent']
+        split_parents = set(subparts['policies'])
+        cfg['virtual_subparts'] = subparts['policies']
+        # Persist parent names only in the existing configuration lists. Children
+        # have their own independent policy map and never enter the real INI parser.
+        anatomy_names = subparts['anatomy']
+        cfg['anatomy'] = list(dict.fromkeys(child_parent[n] for n in anatomy_names))
+        morphology_refs = subparts['reference']
+        virtual_arms = subparts['arms']
+        if split_parents:
+            physical_comp = dict(COMP)
+            DRAWS = {n: physical_draws[parent] for n,parent in child_parent.items()}
+            COMP = {n: physical_comp[parent] for n,parent in child_parent.items()}
+            # Borrow the original positions; never alter original index ranges.
+            context = AnalysisContext(P0, subparts['faces'], options=options)
+            verts, tris = context.vertex_ids, context.triangles
+            info = {n: context.part(n).z_info for n in DRAWS}
+            reference = dict(physical_reference)
+            for key in ('active','uncertain'):
+                parents = set(physical_reference.get(key,[]))
+                reference[key] = [n for n,parent in child_parent.items() if parent in parents]
+            # The leaf policy is authoritative, even if the parent was Skin.
+            original_role_for = role_for
+            def role_for(n):
+                return subparts['roles'][n] if child_parent[n] in split_parents else original_role_for(n)
+            explicit_roles = {n for n,parent in child_parent.items() if parent in explicit_roles or parent in split_parents}
+            explicit_skin = {n for n in explicit_roles if role_for(n)=='skin'}
+        state = 'pending' 
+        partial_regions = {}
+        skeleton_warnings = []
+        H = None
+        rw = None
+        print('\n===== WEIGHTED AUTO VS EFFECTIVE ROLES =====')
+        for n in DRAWS:
+            f = automatic_evidence[child_parent[n]]
+            print('%s | auto=%s score=%s | effective=%s | manual=%s | anatomy=%s' %
+                  (n,f['role'],f['score'],role_for(n),n in explicit_roles,n in anatomy_names))
+        print('===== END WEIGHTED AUTO VS EFFECTIVE ROLES =====\n')
+        def result(warnings, landmarks=None, roles=None, regions=None, ready=False, natural=None):
+            assert_unchanged()
+            warnings = list(dict.fromkeys(skeleton_warnings + warnings))
+            for w in warnings: print('WARNING: '+w)
+            effective = roles or {n:role_for(n) for n in DRAWS}
+            reg = regions if regions is not None else partial_regions
+            virtual = subparts['children']
+            parent_rows = []
+            for parent in physical_draws:
+                children = virtual.get(parent, [])
+                split = parent in split_parents
+                for child in children:
+                    k = child['id'] if split else parent
+                    child.update(role=effective[k], anatomy=k in anatomy_names, region=reg.get(k,''))
+                parent_role = parent_roles[parent] if split else effective[parent]
+                if split and len({c['role'] for c in children}) == 1:
+                    parent_role = children[0]['role']
+                parent_rows.append((parent,parent_role,*physical_info[parent],reg.get(parent,'')))
+            # Export only plain JSON-compatible metadata; no triangle arrays in cache.
+            return dict(parts=parent_rows, subparts=virtual, split_parents=sorted(split_parents),
+                        landmarks=landmarks or {}, natural=natural or {}, warnings=warnings, cfg=cfg, height=H,
+                        stickman=rw is not None, skeleton_status=state, ready=ready, ini=ini, draw_meta=draw_meta,
+                        wwmi_structure=wwmi_structure_summary, role_evidence=automatic_evidence, full_body=physical_reference, arf_recovered=recovered)
+        if unknown or not anatomy_names:
+            msg = 'Unknown anatomical parts: '+', '.join(unknown) if unknown else 'No anatomical parts were identified. Select them and save the anatomy.'
+            if mode == 'diagnose': return result([msg])
+            raise ValueError(msg)
+        if not explicit_skin and not cfg.get('skin'):
+            print('Automatic anatomy/roles are suggestions; check all body parts.')
+
+        anatomy_v = context.union(anatomy_names)
+
+        anatomy_mask = np.zeros(N, dtype=bool)
+        anatomy_mask[anatomy_v] = True
+
+        H = float(P0[anatomy_v, 2].max())
+
+        print("\n--- ANATOMICAL GEOMETRY ---")
+        print("Parts:", anatomy_names)
+        print("Anatomical vertices:", len(anatomy_v))
+        print("Anatomical height:", round(H, 3), "cm")
+
+        # ---- bones: unified skeleton or per-component ids ------------------------
         try:
-            import surface_evidence
-            surface_evidence.report(P0, [(n, physical_faces[n], parent_roles[n]) for n in physical_draws], natural, bi, bw, unified, mod, ini, draw_meta)
-        except Exception as e:
-            print("Independent surfaces unavailable (diagnostic only):", e)
-    L.update(cfg.get("landmarks", {}))
-    warn = []
-    if not (2.0 <= L["apex"] - L["crotch"] <= 14.0):
-        print("INFO: vertical difference between crotch and gluteal apex: %.2f cm (non-blocking)." % (L["apex"] - L["crotch"]))
-    if not (L["ankle"] < L["knee"] < L["crotch"] < L["waist"]):
-        warn.append("landmark order ankle < knee < crotch < waist is broken")
-
-    skin_top = float(P0[skin_core,2].max())
-    if not all(np.isfinite(v) for v in L.values()) or L['waist'] >= min(skin_top,H) or not (L['knee'] < L['apex'] < L['waist'] and L['knee'] < L['hip_z'] < L['waist']) or L['hip_z'] > L['apex'] + .55*(L['crotch']-L['knee']):
-        warn.append('Incompatible measurements: waist %.2f, hip Z %.2f, crotch %.2f, gluteal apex %.2f, skin limit %.2f cm. Check the Skin selection or correct the displayed measurements.' % (L['waist'],L['hip_z'],L['crotch'],L['apex'],skin_top))
-    if state in ('incomplete','failed'):
-        warn.append('Unified skeleton incomplete or not reconstructed; include the head, arms and legs in anatomy.')
-    freeze = {n for n in DRAWS if (n in explicit_roles and role_for(n)=='frozen') or (COMP[n] in (0,1,2) and n not in explicit_roles)}
-    auto_frozen = []
-    for n in DRAWS:
-        if n in SKIN or n in explicit_roles:
-            continue
-        zmin, zmax, _ = info[n]
-        
-        # Restrict automatic freezing to head-related elements.
-        # Upper-body clothing and arm accessories remain classified as garments.
-        # Arm deformation protection is handled separately by the anatomical masks.
-        # Manual Frozen assignments remain unchanged.
-        # When Stickman is unavailable, use naming and relative height as fallback.
-        if rw is not None:
-            hit = head_of[n] > 0.6 or FREEZE_RE.search(n)
-        else:
-            hit = bool(FREEZE_RE.search(n) or zmin > 0.90 * H)
-        if hit:
-            freeze.add(n)
-            auto_frozen.append(n)
-    GARMENTS = [n for n in DRAWS if n not in SKIN and n not in freeze]
-
-    print("\nparts:")
-    for n in DRAWS:
-        role = "SKIN" if n in SKIN else ("frozen" if n in freeze else "garment")
-        print("  %-8s z %6.1f..%6.1f  verts %6d   %s" % (role, info[n][0], info[n][1], info[n][2], n))
-    print("\narms: %s   arm-weighted verts %d" % (arm_note, (armw > 0.01).sum()))
-    print("landmarks: " + "  ".join("%s %.1f" % (k, v) for k, v in L.items()))
-    for w in warn:
-        print("WARNING: %s -> check the model and set \"landmarks\" in thicc.json" % w)
-    print("amounts (%s): %s   inner_fill %s" % (cfg["preset"], amounts, cfg["inner_fill"]))
-
-    if mode == 'diagnose':
-        roles = {n: 'skin' if n in SKIN else 'frozen' if n in freeze else 'garment' for n in DRAWS}
-        regions = dict(partial_regions)
-        if rw is not None:
+            bi, bw = context.bones(M, N, load_bones)
+        except (OSError, ValueError, IndexError) as exc:
+            if mode == 'diagnose':
+                return result(['Could not read bones for deformation: '+str(exc)])
+            raise
+        ini_txt = open(ini, encoding="utf-8", errors="replace").read()
+        unified = os.path.exists(os.path.join(M, "BlendRemapVertexVG.buf")) or "vg_offset" in ini_txt
+        if not unified:
+            # old WWMI format: every component numbers its own bones from 0
+            vcomp = np.full(N, -1, np.int64)
             for n in DRAWS:
-                v = verts(n)
-                f = {'head':rw['head'][v].mean(), 'torso':rw['torso'][v].mean(),
-                     'arms':(rw['arm_l'][v]+rw['arm_r'][v]).mean(), 'legs':(rw['leg_l'][v]+rw['leg_r'][v]).mean()}
-                k = max(f,key=f.get); regions[n] = '%s %d%%'%(k,round(100*f[k])) if round(100*f[k]) > 0 else 'Unidentified'
-        return result(warn, L, roles, regions, ready=not (warn or skeleton_warnings), natural=natural)
-    if warn:
-        raise ValueError('Apply blocked: '+ '; '.join(warn))
-    if not os.path.exists(cfg_path):
+                vcomp[verts(n)] = COMP[n]
+            bi = (vcomp[:, None] + 1) * 1024 + bi
+            print("bones: per-component numbering (old format) -> stickman disabled")
+
+        # ---- stickman (skeleton regions) ----------------------------------------
+        rw = None
+        state = "old_format" if not unified else "failed"
+        if unified:
+            try:
+                region, sinfo = skeleton.label_bones(
+                    P0,
+                    bi,
+                    bw,
+                    H,
+                    vertex_mask=anatomy_mask,
+                    triangles=np.concatenate([tris(n) for n in anatomy_names]) if split_parents else T
+                )
+                rw = skeleton.region_weights(bi, bw, region)
+                for n in DRAWS:
+                    v = verts(n)
+                    f = {'head':rw['head'][v].mean(), 'torso':rw['torso'][v].mean(),
+                         'arms':(rw['arm_l'][v]+rw['arm_r'][v]).mean(), 'legs':(rw['leg_l'][v]+rw['leg_r'][v]).mean()}
+                    k = max(f,key=f.get)
+                    partial_regions[n] = '%s %d%%'%(k,round(100*f[k])) if f[k] > 0 else 'Unidentified'
+                s = sinfo["seeds"]
+                C = sinfo["centroid"]
+                good = all(s[k] is not None for k in ("foot_r", "foot_l", "head", "hand_r", "hand_l"))
+                if good:
+                    good = (C[s["foot_r"], 2] < 0.2 * H and C[s["foot_l"], 2] < 0.2 * H
+                            and C[s["head"], 2] > 0.75 * H
+                            and min(abs(C[s["hand_r"], 0]), abs(C[s["hand_l"], 0])) > 0.08 * H
+                            and rw["leg_l"].sum() > 100 and rw["leg_r"].sum() > 100
+                            and rw["arm_l"].sum() > 100 and rw["arm_r"].sum() > 100)
+                if not good:
+                    print("stickman: incomplete skeleton -> falling back to geometric rules")
+                    missing = [label for key,label in [('foot_r','right foot'),('foot_l','left foot'),('head','head'),('hand_r','right hand'),('hand_l','left hand')] if s[key] is None]
+                    skeleton_warnings.append(('Not identified: '+', '.join(missing)+'. ' if missing else 'The detected body branches did not pass validation. ')+'Include the missing body parts in Anatomy, even if they are clothing or frozen.')
+                    partial_regions = {n: ('~ '+v if v != 'Unidentified' else v) for n,v in partial_regions.items()}
+                    rw = None
+                    state = "incomplete"
+                else:
+                    state = "complete"
+                    cnt = {
+                        r: sum(1 for v in region.values() if v == r)
+                        for r in rw
+                    }
+
+                    print(
+                        "stickman: "
+                        + "  ".join("%s %d bones" % kv for kv in cnt.items())
+                    )
+
+                    skeleton.print_anatomy_report(sinfo, region)
+            except Exception as e:  # never block the sculpt because of the labeller
+                print("stickman failed (%s) -> falling back to geometric rules" % e)
+                skeleton_warnings.append("Error reconstructing the skeleton: "+str(e))
+                rw = None
+        # ---- diagnostic: 3D leg root distribution -----------------------------
+        if rw is not None:
+            print("\n===== LEG ROOT 3D DIAGNOSTIC =====")
+
+            for leg, sgn in (("leg_r", 1), ("leg_l", -1)):
+                lw = rw[leg]
+                tw = rw["torso"]
+
+                shared = (lw > 0.05) & (tw > 0.05)
+                dominant = lw > tw
+
+                print(f"\n{leg}:")
+
+                for z0 in range(35, 66, 5):
+                    z1 = z0 + 5
+
+                    mask = (
+                        shared
+                        & (P0[:, 2] >= z0)
+                        & (P0[:, 2] < z1)
+                    )
+
+                    ids = np.where(mask)[0]
+
+                    if len(ids) == 0:
+                        continue
+
+                    # Positive X means outward, negative means toward the center
+                    outward = sgn * P0[ids, 0]
+
+                    print(
+                        f"  Z {z0:02d}-{z1:02d}: "
+                        f"n={len(ids):4d} "
+                        f"Xout=[{np.percentile(outward, 10):6.2f}, "
+                        f"{np.percentile(outward, 50):6.2f}, "
+                        f"{np.percentile(outward, 90):6.2f}] "
+                        f"Y=[{np.percentile(P0[ids, 1], 10):6.2f}, "
+                        f"{np.percentile(P0[ids, 1], 50):6.2f}, "
+                        f"{np.percentile(P0[ids, 1], 90):6.2f}]"
+                    )
+
+                # Show where leg influence becomes dominant
+                ids = np.where(dominant & (P0[:, 2] >= 35) & (P0[:, 2] < 65))[0]
+
+                if len(ids):
+                    print(
+                        "  Leg-dominant vertices:"
+                        f" Z={np.percentile(P0[ids, 2], [10, 50, 90]).round(2)}"
+                        f" Xout={np.percentile(sgn * P0[ids, 0], [10, 50, 90]).round(2)}"
+                    )
+
+            print("===== END 3D DIAGNOSTIC =====\n")
+        headw = rw["head"] if rw is not None else np.zeros(N)
+
+        # ---- classification ----------------------------------------------------
+        info = {n: context.part(n).z_info for n in DRAWS}
+        head_of = {n: float(headw[verts(n)].mean()) for n in DRAWS}
+        SKIN = [n for n in DRAWS if role_for(n) == 'skin']
+        if not SKIN or not morphology_refs:
+            msg = 'No skin parts found. Manually mark the body parts.'
+            if mode == 'diagnose': return result([msg])
+            raise ValueError(msg)
+        skin_v = context.union(morphology_refs)
+        print("\n--- COMPONENT DIAGNOSTIC ---")
+
+        for name in DRAWS:
+            v = verts(name)
+
+            band = v[
+                (P0[v, 2] > 0.3 * H) &
+                (P0[v, 2] < 0.7 * H)
+            ]
+
+            if len(band):
+                x = np.abs(P0[band, 0])
+
+                print(
+                    f"{name}: "
+                    f"verts={len(v)}, "
+                    f"band={len(band)}, "
+                    f"min_abs_X={x.min():.3f}, "
+                    f"X<0.8={np.sum(x < 0.8)}, "
+                    f"X<3={np.sum(x < 3)}"
+                )
+            else:
+                print(f"{name}: verts={len(v)}, no vertices in band")
+
+        thigh_widths = [(band_stats(P0, skin_v, z - 1, z + 1) or (np.nan,))[0]
+                        for z in np.arange(0.35 * H, 0.47 * H, 1.0)]
+        if not np.isfinite(thigh_widths).any():
+            msg = "No Skin surface in the thigh band (Z %.1f–%.1f cm). Mark the body parts covering that region as Skin and analyze again. Current Skin: %s." % (.35*H,.47*H,", ".join(SKIN))
+            if mode == "diagnose": return result([msg])
+            raise ValueError(msg)
+        thigh_half = np.nanmax(thigh_widths)
+        if rw is not None:
+            armw = np.clip(rw["arm_l"] + rw["arm_r"], 0.0, 1.0)
+            arm_note = "stickman arms"
+        else:
+            # arm bones: most of their skin weight lies outside the thigh/hip outline
+            nb = int(bi.max()) + 1
+            wsum, wout, cz = np.zeros(nb), np.zeros(nb), np.zeros(nb)
+            outside = (np.abs(P0[skin_v, 0]) > 1.05 * thigh_half).astype(np.float64)
+            for k in range(bi.shape[1]):
+                bs, ws = bi[skin_v, k], bw[skin_v, k]
+                np.add.at(wsum, bs, ws)
+                np.add.at(wout, bs, ws * outside)
+                np.add.at(cz, bs, ws * P0[skin_v, 2])
+            ok = wsum > 1.0
+            wout[ok] /= wsum[ok]
+            cz[ok] /= wsum[ok]
+            arm_bone = ok & (wout > 0.5) & (cz > 0.45 * H) & (cz < 0.88 * H)
+            armw = np.zeros(N)
+            for k in range(bi.shape[1]):
+                armw += np.where(arm_bone[bi[:, k]], bw[:, k], 0.0)
+            arm_note = "%d arm bones (skin weight mostly at |x| > %.1f cm)" % (arm_bone.sum(), 1.05 * thigh_half)
+
+        # A verified arm island is a protected limb, not a torso section,
+        # independently of the bone-region fallback.
+        if virtual_arms:
+            armw[context.union(virtual_arms)] = 1.0
+        skin_core = skin_v[armw[skin_v] < 0.01]
+        print("\n--- FILTER DIAGNOSTIC ---")
+        print("SKIN parts:", SKIN)
+        print("Vertices skin_v:", len(skin_v))
+        print("Vertices skin_core:", len(skin_core))
+
+        for name, vertices in [
+            ("BEFORE filtering", skin_v),
+            ("AFTER filtering", skin_core)
+        ]:
+            band = vertices[
+                (P0[vertices, 2] > 0.3 * H) &
+                (P0[vertices, 2] < 0.7 * H)
+            ]
+
+            if len(band):
+                x = np.abs(P0[band, 0])
+                print(f"\n{name}:")
+                print("Vertices in band:", len(band))
+                print("Minimum |X|:", x.min())
+                print("Vertices with |X| < 0.8:", np.sum(x < 0.8))
+                print("Vertices with |X| < 3:", np.sum(x < 3))
+                print("Vertices with |X| < 5:", np.sum(x < 5))
+                print("Vertices with |X| < 11:", np.sum(x < 11))
+        skin_tri = np.concatenate([tris(n) for n in morphology_refs])
+        skin_tri = skin_tri[(armw[skin_tri] < 0.01).all(1)]
+        if len(skin_core) < 500:
+            if mode == "diagnose": return result(["Insufficient skin after filtering out the arms."])
+            raise ValueError("Insufficient skin after filtering out the arms.")
+        try:
+            L = measure(P0, skin_core, H, skin_tri)
+        except (ValueError, IndexError) as e:
+            if mode == 'diagnose': return result(['Could not measure the landmarks: '+str(e)])
+            raise
+        natural = dict(L)
+        # DEBUG_ONLY: enable via future debug mode; no effect on effective landmarks.
+        DEBUG_LEGACY_REPORTS = context.options.debug
+        if mode == "diagnose" and DEBUG_LEGACY_REPORTS:
+            try:
+                import torso_profile
+                torso_profile.report(P0, skin_tri, natural, [
+                    (n, t[(armw[t] < 0.01).all(1)]) for n in SKIN
+                    for t in [tris(n)] if len(t) and (armw[t] < 0.01).all(1).any()
+                ])
+                refs = None
+                if rw is not None:
+                    refs = {k: round(float(sinfo['centroid'][v, 2]), 3)
+                            for k, v in sinfo['seeds'].items() if v is not None}
+                torso_profile.report_continuity(
+                    P0, np.concatenate([tris(n) for n in SKIN]), skin_tri,
+                    natural, np.concatenate([tris(n) for n in anatomy_names]), refs)
+                torso_profile.report_regions(
+                    P0, np.concatenate([tris(n) for n in SKIN]), skin_tri, natural, refs)
+            except Exception as e:
+                print("Torso profile unavailable (diagnostic only):", e)
+        if mode == "diagnose" and DEBUG_LEGACY_REPORTS:
+            try:
+                import joint_profile
+                joint_profile.report(P0, np.concatenate([tris(n) for n in SKIN]),
+                                     natural, sinfo if rw is not None else None)
+            except Exception as e:
+                print("Joint profile unavailable (diagnostic only):", e)
+        if mode == "diagnose" and DEBUG_LEGACY_REPORTS:
+            try:
+                import surface_evidence
+                surface_evidence.report(P0, [(n, physical_faces[n], parent_roles[n]) for n in physical_draws], natural, bi, bw, unified, mod, ini, draw_meta)
+            except Exception as e:
+                print("Independent surfaces unavailable (diagnostic only):", e)
+        L.update(cfg.get("landmarks", {}))
+        warn = []
+        if not (2.0 <= L["apex"] - L["crotch"] <= 14.0):
+            print("INFO: vertical difference between crotch and gluteal apex: %.2f cm (non-blocking)." % (L["apex"] - L["crotch"]))
+        if not (L["ankle"] < L["knee"] < L["crotch"] < L["waist"]):
+            warn.append("landmark order ankle < knee < crotch < waist is broken")
+
+        skin_top = float(P0[skin_core,2].max())
+        if not all(np.isfinite(v) for v in L.values()) or L['waist'] >= min(skin_top,H) or not (L['knee'] < L['apex'] < L['waist'] and L['knee'] < L['hip_z'] < L['waist']) or L['hip_z'] > L['apex'] + .55*(L['crotch']-L['knee']):
+            warn.append('Incompatible measurements: waist %.2f, hip Z %.2f, crotch %.2f, gluteal apex %.2f, skin limit %.2f cm. Check the Skin selection or correct the displayed measurements.' % (L['waist'],L['hip_z'],L['crotch'],L['apex'],skin_top))
+        if state in ('incomplete','failed'):
+            warn.append('Unified skeleton incomplete or not reconstructed; include the head, arms and legs in anatomy.')
+        freeze = {n for n in DRAWS if (n in explicit_roles and role_for(n)=='frozen') or (COMP[n] in (0,1,2) and n not in explicit_roles)}
+        auto_frozen = []
+        for n in DRAWS:
+            if n in SKIN or n in explicit_roles:
+                continue
+            zmin, zmax, _ = info[n]
+        
+            # Restrict automatic freezing to head-related elements.
+            # Upper-body clothing and arm accessories remain classified as garments.
+            # Arm deformation protection is handled separately by the anatomical masks.
+            # Manual Frozen assignments remain unchanged.
+            # When Stickman is unavailable, use naming and relative height as fallback.
+            if rw is not None:
+                hit = head_of[n] > 0.6 or FREEZE_RE.search(n)
+            else:
+                hit = bool(FREEZE_RE.search(n) or zmin > 0.90 * H)
+            if hit:
+                freeze.add(n)
+                auto_frozen.append(n)
+        GARMENTS = [n for n in DRAWS if n not in SKIN and n not in freeze]
+
+        print("\nparts:")
+        for n in DRAWS:
+            role = "SKIN" if n in SKIN else ("frozen" if n in freeze else "garment")
+            print("  %-8s z %6.1f..%6.1f  verts %6d   %s" % (role, info[n][0], info[n][1], info[n][2], n))
+        print("\narms: %s   arm-weighted verts %d" % (arm_note, (armw > 0.01).sum()))
+        print("landmarks: " + "  ".join("%s %.1f" % (k, v) for k, v in L.items()))
+        for w in warn:
+            print("WARNING: %s -> check the model and set \"landmarks\" in thicc.json" % w)
+        print("amounts (%s): %s   inner_fill %s" % (cfg["preset"], amounts, cfg["inner_fill"]))
+
+        if persistent_key is not None and not is_private(mod) and not (warn or skeleton_warnings):
+            import detection_cache as _dc
+            if _dc.CACHEABLE and not _dc.FORCE and arf_ok:
+                save_morphology_context(mod, persistent_key, locals())
+        if mode == 'diagnose':
+            roles = {n: 'skin' if n in SKIN else 'frozen' if n in freeze else 'garment' for n in DRAWS}
+            regions = dict(partial_regions)
+            if rw is not None:
+                for n in DRAWS:
+                    v = verts(n)
+                    f = {'head':rw['head'][v].mean(), 'torso':rw['torso'][v].mean(),
+                         'arms':(rw['arm_l'][v]+rw['arm_r'][v]).mean(), 'legs':(rw['leg_l'][v]+rw['leg_r'][v]).mean()}
+                    k = max(f,key=f.get); regions[n] = '%s %d%%'%(k,round(100*f[k])) if round(100*f[k]) > 0 else 'Unidentified'
+            return result(warn, L, roles, regions, ready=not (warn or skeleton_warnings), natural=natural)
+        if warn:
+            raise ValueError('Apply blocked: '+ '; '.join(warn))
+    if saved_cfg is None:
         out = dict(DEFAULT_CFG)
         out["_auto_skin"] = list(dict.fromkeys(child_parent[n] for n in SKIN))
         out["_auto_frozen"] = list(dict.fromkeys(child_parent[n] for n in auto_frozen))
         out["virtual_subparts"] = cfg['virtual_subparts']
         out["anatomy"] = cfg['anatomy']
         out["_landmarks"] = {k: round(v, 2) for k, v in L.items()}
-        json.dump(out, open(cfg_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-        print("wrote %s (edit it to override the automatic choices)" % cfg_path)
+        write_section(mod, "thicc.json", out)
+        print("[Cache 049C] Saved initial settings")
     # ---- frame + calibrations ----------------------------------------------
     reconstructed_fill = bool(cfg["inner_fill"])
     sc = Sculpt(amounts, cfg["inner_fill"] and not reconstructed_fill)
@@ -1465,14 +1506,20 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
 
     X, Y, Z = sc.to_ref(P0[:, 0], P0[:, 1], P0[:, 2])
     PR = np.stack([X, Y, Z], 1)
-    sc.axis = fit_axis(PR[skin_tri])
-    
-    # Build continuous anatomical root profiles from skin vertices only.
-    if rw is not None:
-        sc.root = fit_leg_roots(PR, skin_core, rw, sc.axis)
-        
-    old_root = sc.root
-    virtual_root = morphological_roots(P0, skin_core, L, sc)
+    from morphology_context import load_frame, save_frame
+    frame = load_frame(context_owner, persistent_key) if cached_context is not None else None
+    if frame is not None:
+        sc.axis, old_root, virtual_root = frame['axis'], frame['roots'], frame['virtual']
+        sc.root = old_root
+    else:
+        sc.axis = fit_axis(PR[skin_tri])
+        # Build continuous anatomical root profiles from skin vertices only.
+        if rw is not None:
+            sc.root = fit_leg_roots(PR, skin_core, rw, sc.axis)
+        old_root = sc.root
+        virtual_root = morphological_roots(P0, skin_core, L, sc)
+        if persistent_key is not None and not is_private(mod):
+            save_frame(mod,persistent_key,sc.axis,old_root,virtual_root)
     if virtual_root is not None:
         for sign, (angles, roots) in virtual_root.items():
             for angle in (0.0, np.pi/2, np.pi, -np.pi/2):
@@ -1773,6 +1820,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         # Preserve exact untouched baseline coordinates; float32 is validated for output.
         dx, dy = (new-P0)[:,0], (new-P0)[:,1]
     if positions_only:
+        assert_unchanged()
         return {"preview_positions": new.astype(np.float32)}
     if relative or coupled:
         print("\n--- FINAL SILHOUETTE / after masks, directional controls and smoothing ---")
@@ -1932,13 +1980,18 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     print("vectors: %d re-framed   normal turn mean %.1f max %.1f deg   untouched bit-exact: %s"
           % (moved.sum(), tv[moved].mean() if moved.any() else 0., tv[moved].max() if moved.any() else 0., np.array_equal(vec[~moved], orig[~moved])))
     if observer is not None: observer("after_shading", {"vectors": vec})
+    assert_unchanged()
+    # 049F: publish the exact complete pair to the parent worker result.
+    # Live positions_only returns earlier and never publishes a generation.
+    output = {"preview_positions": new.astype(np.float32), "generated_vectors": vec}
     if mode != "write":
         print("\n[DRY RUN] Geometry buffers unchanged. Re-run with --write to apply.")
-        return {"preview_positions": new.astype(np.float32)}
-    new.astype(np.float32).tofile(POS)
+        return output
+    output["preview_positions"].tofile(POS)
     print("Position.buf written")
     vec.tofile(VEC)
     print("Vector.buf written")
+    return output
 
 
 

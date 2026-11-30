@@ -11,6 +11,7 @@ import inspect
 from pathlib import Path
 from contextlib import contextmanager
 import numpy as np
+from cache_storage import read_section, copy_private_json
 
 
 def source():
@@ -19,7 +20,7 @@ def source():
     if not (mod/'Meshes'/'Position.buf').is_file():
         raise ValueError('Select an individual mod with Meshes/Position.buf first.')
     ini = Path(te.find_ini(str(mod)))
-    if not (mod/'thicc.json').is_file():
+    if read_section(mod,'thicc.json') is None:
         raise ValueError('Save the desired roles and morphology settings in Thicc Tool first.')
     return mod, ini
 
@@ -30,9 +31,8 @@ def sandbox():
     with tempfile.TemporaryDirectory(prefix='thicc-experiment-model-') as folder:
         root = Path(folder)
         shutil.copytree(mod/'Meshes', root/'Meshes')
-        for p in (ini, mod/'thicc.json', mod/'thicc_detection_cache.json'):
-            if p.is_file():
-                shutil.copy2(p, root/p.name)
+        shutil.copy2(ini,root/ini.name)
+        copy_private_json(mod,root)
         print('Private working copy:', root, flush=True)
         print('Using isolated experiment configuration; source:',os.environ.get('THICC_PARAMETER_MODE','protocol'), flush=True)
         print('Saved seam_guard:', load_cfg(root).get('seam_guard', True), flush=True)

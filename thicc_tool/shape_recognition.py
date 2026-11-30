@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
+from cache_storage import read_section, write_section
 VERSION=3
 
 def section_signature(tt, zz, h):
@@ -57,13 +58,16 @@ def describe(p,t,h):
 
 def analyze(mod,refresh=False):
     import thicc_edit as engine
+    from source_versions import session, assert_unchanged
+    from cache_storage import is_private
+    source=session(publish=not is_private(mod))
     mod=Path(mod); m=mod/'Meshes'; pos=m/'Position.buf.orig'; pos=pos if pos.exists() else m/'Position.buf'; ind=m/'Index.buf'; ini=Path(engine.find_ini(str(mod)))
-    draws=engine.parse_draws(str(ini)); key=hashlib.sha256(str(VERSION).encode())
+    draws=engine.parse_draws(str(ini)); key=hashlib.sha256((str(VERSION)+source['detection_hash']).encode())
     for file in (pos,ind,ini): key.update(file.read_bytes())
-    fingerprint=key.hexdigest(); cache=mod/'thicc_shape_cache.json'; start=time.perf_counter()
-    if not refresh and cache.exists():
+    fingerprint=key.hexdigest(); cache='thicc_shape_cache.json'; start=time.perf_counter()
+    if not refresh and not __import__('detection_cache').FORCE:
         try:
-            data=json.loads(cache.read_text(encoding='utf8'))
+            data=read_section(mod,cache,{})
             if data['fingerprint']==fingerprint: return data,True,time.perf_counter()-start
         except (ValueError,OSError,KeyError): pass
     p=np.fromfile(pos,np.float32).reshape(-1,3).astype(float); idx=np.fromfile(ind,np.uint32); h=float(np.ptp(p[:,2])); data=dict(fingerprint=fingerprint,version=VERSION,parts={})
@@ -71,7 +75,9 @@ def analyze(mod,refresh=False):
     for n,(s,c) in draws.items():
         if s+c>len(idx) or c%3 or np.any(idx[s:s+c]>=len(p)): raise ValueError('Indices invalidos: '+n)
         data['parts'][n]=describe(p,idx[s:s+c].reshape(-1,3),h)
-    tmp=cache.with_suffix('.tmp'); tmp.write_text(json.dumps(data,ensure_ascii=False),encoding='utf8'); tmp.replace(cache)
+    assert_unchanged()
+    data['source_application_hash']=source['application_hash']
+    write_section(mod,cache,data)
     return data,False,time.perf_counter()-start
 
 def report(mod,refresh=False):

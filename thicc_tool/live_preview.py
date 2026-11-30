@@ -5,12 +5,14 @@ import shutil
 import sys
 import pickle
 import os
+from cache_storage import section_digest, copy_private_json
 
 MESH_FILES=('Position.buf','Position.buf.orig','Vector.buf','Vector.buf.orig','Index.buf','Blend.buf','BlendRemapVertexVG.buf')
 
-def signature(mod,ini):
-    paths=[Path(ini),Path(mod)/'thicc.json']+[Path(mod)/'Meshes'/n for n in MESH_FILES]
-    result=[]
+def signature(mod,ini,engine=None):
+    paths=[Path(ini)]+[Path(mod)/'Meshes'/n for n in MESH_FILES]
+    from source_versions import morphology_key
+    result=[("source_versions",morphology_key(engine)), ("settings",section_digest(mod,"thicc.json"))]
     for p in paths:
         try:
             st=p.stat(); result.append((str(p),st.st_size,st.st_mtime_ns))
@@ -22,8 +24,8 @@ def snapshot(mod,work,ini):
     for n in MESH_FILES:
         p=source/'Meshes'/n
         if p.is_file(): shutil.copyfile(p,mesh/n)
-    for p in (Path(ini),source/'thicc.json',source/'thicc_detection_cache.json'):
-        if p.is_file(): shutil.copyfile(p,root/p.name)
+    if Path(ini).is_file(): shutil.copyfile(ini,root/Path(ini).name)
+    copy_private_json(source,root)
     return root
 
 def baseline_key(cfg):
@@ -37,7 +39,7 @@ def baseline_key(cfg):
 
 def capture_baseline(d):
     import numpy as np
-    return dict(key=baseline_key(d['cfg']), original=d['P0'],
+    return dict(key=baseline_key(d['cfg']), engine=d['cfg'].get('morphology_engine','Legacy'), original=d['P0'],
                 base=np.asarray(d['new'],dtype=np.float32).copy(),
                 faces={n:d['tris'](n) for n in d['DRAWS']},
                 data=dict(L=dict(d['L']),skin=list(d['SKIN']),garments=list(d['GARMENTS']),
@@ -45,7 +47,7 @@ def capture_baseline(d):
                           guard=d['guard'].copy(),arm=d['arm_influence'].copy(),H=d['H']))
 
 def store_baseline(path,baseline,mod,ini):
-    baseline=dict(baseline,signature=signature(mod,ini))
+    baseline=dict(baseline,signature=signature(mod,ini,baseline.get('engine')))
     path=Path(path); tmp=path.with_suffix('.tmp')
     with tmp.open('wb') as f: pickle.dump(baseline,f,protocol=pickle.HIGHEST_PROTOCOL)
     os.replace(tmp,path)
@@ -55,8 +57,11 @@ def cached_belly(path,mod,ini,cfg):
     from morphology.belly import apply_belly
     if not path or not Path(path).is_file(): return None
     # Only accepts a cache created in the parent application's own temporary directory.
-    with open(path,'rb') as f: b=pickle.load(f)
-    if b['signature']!=signature(mod,ini) or b['key']!=baseline_key(cfg): return None
+    try:
+        with open(path,'rb') as f: b=pickle.load(f)
+    except (OSError, ValueError, EOFError, pickle.UnpicklingError):
+        return None
+    if not isinstance(b,dict) or b.get('signature')!=signature(mod,ini,cfg.get('morphology_engine','Legacy')) or b.get('key')!=baseline_key(cfg): return None
     q,_=apply_belly(b['original'],b['base'],b['faces'],b['data'],cfg.get('belly_morphology',{}))
     return np.asarray(q,dtype=np.float32)
 
@@ -75,7 +80,7 @@ def run(mod,work,cache=None):
     baseline={}
     def observe(event,d):
         if event=='before_belly': baseline.update(capture_baseline(d))
-    result=te.run(str(root),'dry',config_override=cfg,positions_only=True,observer=observe)
+    result=te.run(str(root),'dry',config_override=cfg,positions_only=True,observer=observe,persistent_context_source=mod)
     if not isinstance(result,dict) or result.get('preview_positions') is None: raise RuntimeError('Preview unavailable')
     np.save(work/'positions.npy',result['preview_positions'],allow_pickle=False)
     if baseline: store_baseline(work/'belly_baseline.pkl',baseline,mod,ini)

@@ -7,6 +7,7 @@ from scipy.sparse.csgraph import connected_components
 import surface_profile as sp
 import surface_relations as sr
 import surface_classifier as sc
+from cache_storage import read_section, write_section
 
 
 def welded_groups(P,t,eps):
@@ -90,7 +91,11 @@ def calculate(P,draws,L,bi,bw,unified,ini=None,meta=None):
 
 
 def report(P,draws,L,bi,bw,unified,mod,ini=None,meta=None):
+    from source_versions import session, assert_unchanged
+    from cache_storage import is_private
+    source=session(publish=not is_private(mod))
     start=time.perf_counter(); h=hashlib.sha256(b'surface-evidence-1.7-v1')
+    h.update(source['analysis_hash'].encode())
     for f in ( __file__,sp.__file__,sr.__file__,sc.__file__):
         with open(f,'rb') as fp: h.update(fp.read())
     import torso_profile
@@ -103,21 +108,17 @@ def report(P,draws,L,bi,bw,unified,mod,ini=None,meta=None):
     if ini:
         with open(ini,"rb") as fp: h.update(fp.read())
     h.update(json.dumps(meta or {},sort_keys=True).encode())
-    key=h.hexdigest(); path=os.path.join(mod,'.thicc_surface_cache.json')
+    key=h.hexdigest(); name='.thicc_surface_cache.json'
     try:
-        with open(path,encoding='utf8') as fp: cache=json.load(fp)
+        cache=read_section(mod,name,{})
         if not __import__('detection_cache').FORCE and cache['key']==key and isinstance(cache['report'],str):
             print(cache['report'],end=''); print(f'Surface cache: hit | {time.perf_counter()-start:.3f} s'); return
     except (OSError,ValueError,KeyError,TypeError): pass
     buf=io.StringIO()
     with contextlib.redirect_stdout(buf): calculate(P,draws,L,bi,bw,unified,ini,meta)
     output=buf.getvalue(); print(output,end='')
-    tmp=None
+    assert_unchanged()
     try:
-        with tempfile.NamedTemporaryFile(mode='w',encoding='utf8',dir=mod,delete=False) as fp:
-            tmp=fp.name; json.dump({'key':key,'report':output},fp,ensure_ascii=False)
-        os.replace(tmp,path)
-    except OSError as e: print('Surface cache write unavailable:',e)
-    finally:
-        if tmp and os.path.exists(tmp): os.unlink(tmp)
+        write_section(mod,name,{'key':key,'report':output,'source_application_hash':source['application_hash']})
+    except (OSError,ValueError) as e: print('Surface cache write unavailable:',e)
     print(f'Surface cache: miss | {time.perf_counter()-start:.3f} s')

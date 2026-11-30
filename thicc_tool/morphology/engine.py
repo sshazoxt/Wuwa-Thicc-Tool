@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import numpy as np
 from analysis_context import AnalysisContext
+from cache_storage import read_section, copy_private_json
 
 
 @dataclass
@@ -62,13 +63,12 @@ class PreviewSession:
                 self.root = Path(self._temp.name)
                 shutil.copytree(self.source/'Meshes', self.root/'Meshes')
                 ini = Path(te.find_ini(str(self.source)))
-                for p in (ini, self.source/'thicc.json', self.source/'thicc_detection_cache.json'):
-                    if p.is_file(): shutil.copy2(p,self.root/p.name)
+                shutil.copy2(ini,self.root/ini.name)
+                copy_private_json(self.source,self.root)
             else:
                 self.root = self.source
             self.geometry = PreparedGeometry(self.root)
-            cfg = self.root/'thicc.json'
-            self.saved = json.loads(cfg.read_text(encoding='utf-8')) if cfg.is_file() else {}
+            self.saved = read_section(self.root,'thicc.json',{})
             return self
         except BaseException:
             self.__exit__(None,None,None); raise
