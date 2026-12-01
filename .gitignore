@@ -29,3 +29,6 @@ logs/
 .vscode/
 .idea/
 Thumbs.db
+
+# Updater staging, package archives and application backups
+/.updates/

@@ -162,7 +162,13 @@ class App(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle('Thicc Tool — WWMI | 2.2.10 · Workspace'); self.resize(1500,900); self.setMinimumSize(1000,650)
         self.preview_positions=None; self.busy=False; self.job=None; self.analysis=None; self.analyzed_mod=None; self.anatomy=set(); self.auto_lm={}; self.pending_mod=None; self.plot=None; self._populate_viewer=None; self._viewer_has_geometry=False; self._closing=False; self.library=[]; self.batch=None; self.library_last_dir=""
+        try: self._distribution_version=(Path(HERE).parent/'VERSION').read_text(encoding='utf-8-sig').strip()
+        except OSError: self._distribution_version='unknown'
+        self.setWindowTitle('Thicc Tool — WWMI | '+self._distribution_version+' · Workspace')
+        self._update_result={'state':'unchecked','installed':self._distribution_version}; self._update_checking=False
         self._build(); self._load_settings(); self._setup_live()
+        self._update_poll=QTimer(self); self._update_poll.setInterval(150); self._update_poll.timeout.connect(self._poll_update_check)
+        QTimer.singleShot(1000,self._start_update_check)
     def _build(self):
         root=QWidget(); self.setCentralWidget(root); self.main=root; l=QVBoxLayout(root); l.setContentsMargins(16,12,16,12); l.setSpacing(10)
         def button(layout,text,fn):
@@ -270,7 +276,7 @@ class App(QMainWindow):
         measures=QWidget(); ml=QFormLayout(measures); right.addTab(measures,'Measurements'); self.lm={}
         for k,t in LANDMARKS: self.lm[k]=Var(QLineEdit()); self.lm[k].w.setPlaceholderText('Automatic'); ml.addRow(t,self.lm[k].w)
         self.warn=Label(''); self.warn.setWordWrap(True); ml.addRow(self.warn); split.setSizes([940,470]); right.setMinimumWidth(350); split.setStretchFactor(0,2); split.setStretchFactor(1,1); self.workspace_split=split; self.vertical_split=vertical
-        logbox=QWidget(); logbox.setObjectName("workspacePanel"); logl=QVBoxLayout(logbox); logl.setContentsMargins(12,8,12,10); row=QHBoxLayout(); logl.addLayout(row); log_title=QLabel('Diagnostic log'); log_title.setObjectName('sectionHeading'); row.addWidget(log_title); row.addStretch(); button(row,'Copy',lambda:QApplication.clipboard().setText(self.log.toPlainText())); button(row,'Clear',lambda:self.log.clear()); button(row,'Experiments',self.run_experiment); self.console_toggle=QToolButton(); self.console_toggle.setText('Hide log'); self.console_toggle.setCheckable(True); row.addWidget(self.console_toggle); self.log=QPlainTextEdit(); self.log.setObjectName('diagnosticLog'); self.log.setReadOnly(True); logl.addWidget(self.log); vertical.addWidget(logbox); vertical.setSizes([650,180]); self.console_toggle.toggled.connect(self._toggle_console); self.status=Label('Select a WWMI mod folder.'); self.status.setObjectName('footer'); footer=QHBoxLayout(); l.addLayout(footer); footer.addWidget(self.status,1); brand=QLabel('Thicc Tool · Morphology editor · WWMI'); brand.setObjectName('footerBrand'); footer.addWidget(brand,0,Qt.AlignmentFlag.AlignRight)
+        logbox=QWidget(); logbox.setObjectName("workspacePanel"); logl=QVBoxLayout(logbox); logl.setContentsMargins(12,8,12,10); row=QHBoxLayout(); logl.addLayout(row); log_title=QLabel('Diagnostic log'); log_title.setObjectName('sectionHeading'); row.addWidget(log_title); row.addStretch(); button(row,'Copy',lambda:QApplication.clipboard().setText(self.log.toPlainText())); button(row,'Clear',lambda:self.log.clear()); button(row,'Experiments',self.run_experiment); self.console_toggle=QToolButton(); self.console_toggle.setText('Hide log'); self.console_toggle.setCheckable(True); row.addWidget(self.console_toggle); self.log=QPlainTextEdit(); self.log.setObjectName('diagnosticLog'); self.log.setReadOnly(True); logl.addWidget(self.log); vertical.addWidget(logbox); vertical.setSizes([650,180]); self.console_toggle.toggled.connect(self._toggle_console); self.status=Label('Select a WWMI mod folder.'); self.status.setObjectName('footer'); footer=QHBoxLayout(); l.addLayout(footer); footer.addWidget(self.status,1); brand=QLabel('Thicc Tool · Morphology editor · WWMI'); brand.setObjectName('footerBrand'); self.update_notice=QPushButton('Update available'); self.update_notice.setObjectName('updateNotice'); self.update_notice.setStyleSheet('QPushButton {color:#e8bc75; font-weight:600; padding:3px 8px;}'); self.update_notice.setToolTip('Check the new stable release in About.'); self.update_notice.clicked.connect(lambda checked=False:self.about()); self.update_notice.hide(); footer.addWidget(self.update_notice); footer.addWidget(brand,0,Qt.AlignmentFlag.AlignRight)
         self.experiment_status=QLabel('Experiments — Ready'); self.experiment_status.setObjectName('footer'); l.addWidget(self.experiment_status)
         from experiment_workspace import ExperimentWorkspace
         self.experiments=ExperimentWorkspace(self,HERE,te.find_ini); right.addTab(self.experiments,'Experiments')
@@ -1016,8 +1022,62 @@ class App(QMainWindow):
         try:self.analyze()
         finally:self.analysis=old
     def manual(self): self.show_text('Manual',MANUAL)
+    def _start_update_check(self):
+        if self._update_checking or self._closing: return
+        import threading, queue
+        self._update_checking=True
+        self._update_result={'state':'checking','installed':self._distribution_version}
+        self._update_queue=queue.Queue()
+        def check_worker():
+            try:
+                from importlib import util
+                spec=util.spec_from_file_location('thicc_release_updater',Path(HERE).parent/'update_manager.py')
+                updater=util.module_from_spec(spec); spec.loader.exec_module(updater)
+                result=updater.check(Path(HERE).parent)
+            except Exception as e:
+                result={'state':'error','installed':self._distribution_version,'error':str(e)}
+            self._update_queue.put(result)
+        threading.Thread(target=check_worker,daemon=True).start()
+        self._update_poll.start()
+
+    def _poll_update_check(self):
+        import queue
+        try: result=self._update_queue.get_nowait()
+        except queue.Empty:return
+        self._update_poll.stop(); self._update_checking=False; self._update_result=result
+        available=result.get('state')=='available'
+        self.update_notice.setText('Update available — '+result.get('latest',''))
+        self.update_notice.setVisible(available)
+        if available: self.say('\n[Updates] Stable release '+result['latest']+' available. Open Help > About to update.\n')
+
+    def _update_status_text(self):
+        r=self._update_result; state=r.get('state')
+        if state=='checking': return 'Checking GitHub Releases…'
+        if state=='available': return 'New version available: '+r['latest']
+        if state=='current': return 'Installed version is up to date. Latest release: '+r['latest']
+        if state=='none': return 'No stable GitHub release has been published yet.'
+        if state=='error': return 'Could not check for updates: '+r.get('error','Unknown error')
+        return 'Not checked yet.'
+
+    def _launch_release_update(self):
+        r=self._update_result
+        if r.get('state')!='available': return
+        if self.busy or self.experiments.run:
+            return messagebox.showinfo('Updates','Finish the current operation before updating.')
+        root=Path(HERE).parent
+        if (root/'.git').exists() or not r.get('installable') or not (Path(HERE)/'.venv'/'Scripts'/'python.exe').is_file():
+            QDesktopServices.openUrl(QUrl(r.get('url','https://github.com/sshazoxt/Wuwa-Thicc-Tool/releases'))); return
+        if not messagebox.askyesno('Thicc Tool — Update', 'Close Thicc Tool and open the update launcher? Saved settings and cache will be preserved. Save any unsaved morphology edits first.'):
+            return
+        try:
+            ps=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
+            env=dict(os.environ); env.pop('THICC_SESSION_SOURCE_HASH',None); env.pop('THICC_READY_FILE',None)
+            subprocess.Popen([str(ps),'-NoProfile','-ExecutionPolicy','Bypass','-STA','-WindowStyle','Hidden','-File',str(root/'update_launcher.ps1'),'-WaitPid',str(os.getpid()),'-RequestedTag',r['tag']],cwd=str(root),env=env,creationflags=getattr(subprocess,'CREATE_NEW_PROCESS_GROUP',0)|getattr(subprocess,'DETACHED_PROCESS',0))
+            self.close()
+        except Exception as e: messagebox.showerror('Updates',str(e))
+
     def about(self):
-        info='Thicc Tool 041 Workspace / engine '+te.VERSION+'\nPython: '+sys.version+'\nExecutable: '+sys.executable
+        info='Thicc Tool '+self._distribution_version+' Workspace / engine '+te.VERSION+'\nPython: '+sys.version+'\nExecutable: '+sys.executable
         for name in ('numpy','scipy','PySide6','pyvista','pyvistaqt','vtk'):
             try:info+='\n'+name+': '+str(getattr(importlib.import_module(name),'__version__','Available'))
             except Exception as e:info+='\n'+name+': '+str(e)
@@ -1027,7 +1087,27 @@ class App(QMainWindow):
         except Exception:
             info+='\nEnvironment cache: not available (direct launch or not yet validated)'
         info+='\nVirtual environment: '+str(sys.prefix!=sys.base_prefix)
-        self.show_text('About',info+'\n\n'+ABOUT)
+        d=QDialog(self); d.setWindowTitle('About — Thicc Tool'); l=QVBoxLayout(d)
+        box=QPlainTextEdit(info+'\n\n'+ABOUT); box.setReadOnly(True); l.addWidget(box,2)
+        group=QGroupBox('Updates · Stable GitHub Releases'); gl=QVBoxLayout(group); l.addWidget(group,1)
+        label=QLabel(); label.setTextFormat(Qt.TextFormat.PlainText); label.setWordWrap(True); gl.addWidget(label)
+        notes=QPlainTextEdit(); notes.setReadOnly(True); notes.setPlaceholderText('Release notes will appear here.'); gl.addWidget(notes)
+        row=QHBoxLayout(); gl.addLayout(row)
+        check=QPushButton('Check for updates'); check.clicked.connect(lambda checked=False:self._start_update_check()); row.addWidget(check)
+        releases=QPushButton('GitHub Releases'); releases.clicked.connect(lambda checked=False:QDesktopServices.openUrl(QUrl('https://github.com/sshazoxt/Wuwa-Thicc-Tool/releases'))); row.addWidget(releases)
+        install=QPushButton('Update now'); install.setObjectName('primary'); row.addWidget(install)
+        def refresh():
+            r=self._update_result; label.setText('Installed: '+self._distribution_version+' | '+self._update_status_text())
+            check.setEnabled(not self._update_checking); install.setEnabled(r.get('state')=='available')
+            automatic=r.get('installable') and not (Path(HERE).parent/'.git').exists() and (Path(HERE)/'.venv'/'Scripts'/'python.exe').is_file()
+            install.setText('Update now' if automatic else 'Open release page')
+            text=r.get('notes','')
+            if notes.toPlainText()!=text: notes.setPlainText(text)
+        def update():
+            d.accept(); QTimer.singleShot(0,self._launch_release_update)
+        install.clicked.connect(update); refresh(); timer=QTimer(d); timer.timeout.connect(refresh); timer.start(200)
+        if self._update_result.get('state')=='unchecked': self._start_update_check()
+        d.resize(760,690); d.exec(); timer.stop()
     def show_text(self,title,text):
         d=QDialog(self); d.setWindowTitle(title); l=QVBoxLayout(d); box=QPlainTextEdit(text); box.setReadOnly(True); l.addWidget(box); d.resize(760,540); d.exec()
     def closeEvent(self,event):
