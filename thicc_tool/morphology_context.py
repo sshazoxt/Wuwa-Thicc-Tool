@@ -14,7 +14,7 @@ import zipfile
 import numpy as np
 import cache_storage as storage
 
-SCHEMA = 1
+SCHEMA = 2
 FIELD = 'morphology_context'
 # These are the exact configuration inputs consumed before field calibration
 # in 049C run() and virtual_subparts.plan(). Unknown future dependencies must
@@ -55,6 +55,7 @@ def _pack(d):
               arm_note=d['arm_note'], stickman=d['rw'] is not None,
               anatomy_names=list(d['anatomy_names']),
               effective_anatomy=d['cfg']['anatomy'], virtual_subparts=d['cfg']['virtual_subparts'],
+              central_bone_graph=getattr(d.get('context'), 'blend_bone_graph', {}),
               vertices=int(d['N']))
     # Convert NumPy scalar metadata consistently with the existing JSON cache.
     from detection_cache import plain
@@ -91,6 +92,7 @@ def _unpack(meta, z, N):
         if not all(np.isfinite(float(v)) for v in meta[label].values()): raise ValueError('Invalid landmarks')
     if not np.isfinite(meta['height']) or meta['height']<=0: raise ValueError('Invalid height')
     faces={n:_indices(z[f'face_{i}'],N,3) for i,n in enumerate(names)}
+    if not isinstance(meta.get('central_bone_graph'),dict): raise ValueError('Missing central bone graph')
     out=dict(meta,faces=faces)
     out.update({n:_indices(z[n],N,3 if n=='skin_tri' else None) for n in ('skin_v','skin_core','skin_tri')})
     out['armw']=_weights(z['armw'],N)

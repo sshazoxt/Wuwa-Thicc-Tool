@@ -135,7 +135,7 @@ def path(par, t):
     return out[::-1]
 
 
-def label_bones(P, bi, bw, H, vertex_mask=None, triangles=None):
+def label_bones(P, bi, bw, H, vertex_mask=None, triangles=None, *, reconstructed_graph=None):
     """Return (region per bone id: dict, info dict).
 
     vertex_mask:
@@ -180,12 +180,12 @@ def label_bones(P, bi, bw, H, vertex_mask=None, triangles=None):
         bw_graph = bw
         tri_graph = triangles
 
-    W, C, ok, G = bone_graph(
+    W, C, ok, G = (reconstructed_graph if reconstructed_graph is not None else bone_graph(
         P_graph,
         bi_graph,
         bw_graph,
         triangles=tri_graph
-    )
+    ))
 
 
     bones = np.array(sorted(G))

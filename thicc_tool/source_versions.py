@@ -31,7 +31,7 @@ DETECTION = {'analysis_context.py', 'wwmi_role_evidence.py', 'wwmi_structure.py'
              'skeleton.py', 'shape_recognition.py', 'surface_classifier.py',
              'surface_evidence.py', 'surface_profile.py', 'surface_relations.py',
              'torso_profile.py', 'detection_cache.py', 'cache_storage.py', 'source_versions.py'}
-ANATOMY = {'anatomical_reconstruction.py', 'virtual_subparts.py', 'joint_profile.py', 'morphology_context.py'}
+ANATOMY = {'anatomical_reconstruction.py', 'virtual_subparts.py', 'joint_profile.py', 'morphology_context.py', 'central_bone_axis.py'}
 MEASURE = {'morphology/calibration.py', 'morphology/geometry.py'}
 ADS = {'morphology/ads.py', 'morphology/ads_curves.py', 'morphology/ads_profiles.json',
        'morphology/direct_hips.py', 'morphology/direct_thighs.py'}

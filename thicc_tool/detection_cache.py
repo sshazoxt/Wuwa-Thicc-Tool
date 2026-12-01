@@ -56,7 +56,7 @@ def hashes(mod,ini,options=None):
     if not pos.is_file(): pos=mesh/'Position.buf'
     from source_versions import detection_keys
     keys=detection_keys(mode,options.debug)
-    keys['mesh_hash']=digest([('ini',Path(ini)),('ini_name',Path(ini).name),('position',pos)]+[(n,mesh/n) for n in ('Index.buf','Blend.buf','BlendRemapVertexVG.buf')])
+    keys['mesh_hash']=digest([('position',pos)]+[(n,mesh/n) for n in ('Index.buf','Blend.buf','BlendRemapVertexVG.buf')])
     return keys
 
 

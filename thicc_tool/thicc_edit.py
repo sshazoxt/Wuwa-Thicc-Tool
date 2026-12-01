@@ -986,6 +986,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     info = {n: context.part(n).z_info for n in DRAWS}
     cached_context = (load_morphology_context(context_owner, persistent_key, N)
                       if persistent_key is not None and mode != 'diagnose' else None)
+    from central_bone_axis import analyze as analyze_central_axis, attach as attach_central_axis, to_local, to_world, center_x
     if cached_context is not None:
         physical_faces = dict(faces)
         DRAWS = {n:tuple(cached_context['draws'][n]) for n in cached_context['names']}
@@ -1001,6 +1002,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         skin_v, skin_core, skin_tri = (cached_context[n] for n in ('skin_v','skin_core','skin_tri'))
         cfg['anatomy'] = cached_context['effective_anatomy']
         cfg['virtual_subparts'] = cached_context['virtual_subparts']
+        central_axis = attach_central_axis(context, cached_context['central_bone_graph'])
         print('Anatomical height:', H, '| Skin Core:', len(skin_core))
         print('landmarks: ' + '  '.join('%s %.1f' % (k,v) for k,v in L.items()))
         print('amounts (%s): %s   inner_fill %s' % (cfg['preset'], amounts, cfg['inner_fill']))
@@ -1442,6 +1444,13 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
             print("WARNING: %s -> check the model and set \"landmarks\" in thicc.json" % w)
         print("amounts (%s): %s   inner_fill %s" % (cfg["preset"], amounts, cfg["inner_fill"]))
 
+        # 053: reuse experiment 84 on the effective Anatomy, without changing roles/weights.
+        try:
+            axis_report = analyze_central_axis(P0, context, anatomy_names, child_parent, draw_meta, M, ini, L, load_bones)
+        except Exception as exc:
+            print('[053] Bone graph unavailable:', exc, flush=True)
+            axis_report = {'error': str(exc), 'central_axis_available': False}
+        central_axis = attach_central_axis(context, axis_report)
         if persistent_key is not None and not is_private(mod) and not (warn or skeleton_warnings):
             import detection_cache as _dc
             if _dc.CACHEABLE and not _dc.FORCE and arf_ok:
@@ -1455,7 +1464,11 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
                     f = {'head':rw['head'][v].mean(), 'torso':rw['torso'][v].mean(),
                          'arms':(rw['arm_l'][v]+rw['arm_r'][v]).mean(), 'legs':(rw['leg_l'][v]+rw['leg_r'][v]).mean()}
                     k = max(f,key=f.get); regions[n] = '%s %d%%'%(k,round(100*f[k])) if round(100*f[k]) > 0 else 'Unidentified'
-            return result(warn, L, roles, regions, ready=not (warn or skeleton_warnings), natural=natural)
+            diagnostic = result(warn, L, roles, regions, ready=not (warn or skeleton_warnings), natural=natural)
+            diagnostic['central_axis'] = central_axis.tolist()
+            diagnostic['central_axis_available'] = context.central_axis_available
+            diagnostic['central_axis_stickman_complete'] = bool(axis_report.get('stickman_complete'))
+            return diagnostic
         if warn:
             raise ValueError('Apply blocked: '+ '; '.join(warn))
     if saved_cfg is None:
@@ -1467,6 +1480,9 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         out["_landmarks"] = {k: round(v, 2) for k, v in L.items()}
         write_section(mod, "thicc.json", out)
         print("[Cache 049C] Saved initial settings")
+    # 053: only the deformation frame changes; immutable analysis geometry stays in world coordinates.
+    world_original = P0
+    P0 = to_local(world_original, central_axis)
     # ---- frame + calibrations ----------------------------------------------
     reconstructed_fill = bool(cfg["inner_fill"])
     sc = Sculpt(amounts, cfg["inner_fill"] and not reconstructed_fill)
@@ -1821,7 +1837,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         dx, dy = (new-P0)[:,0], (new-P0)[:,1]
     if positions_only:
         assert_unchanged()
-        return {"preview_positions": new.astype(np.float32)}
+        return {"preview_positions": to_world(new, central_axis, world_original, P0).astype(np.float32)}
     if relative or coupled:
         print("\n--- FINAL SILHOUETTE / after masks, directional controls and smoothing ---")
         X, Y, Z = sc.to_ref(new[sv,0], new[sv,1], new[sv,2])
@@ -1908,6 +1924,13 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
                            # allow[skin_core], zlim)
     # print("  garment verts newly inside the skin: %d" % bad)
 
+    # 053: export and surface shading operate on the actual world geometry.
+    local_original = P0
+    new = to_world(new, central_axis, world_original, local_original)
+    if belly_base is not None:
+        belly_base = to_world(belly_base, central_axis, world_original, local_original)
+    P0 = world_original
+    disp = np.linalg.norm(new-P0,axis=1)
     vec = np.fromfile(VEC + ".orig", np.int8).reshape(-1, 8).copy()
     t_old = vec[:, 0:3].astype(np.float64)
     n_old = vec[:, 4:7].astype(np.float64)
@@ -1931,9 +1954,10 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         for j in range(3):
             o = np.zeros(3)
             o[j] = Hh
-            dpx, dpy = sc.field(pts[:, 0] + o[0], pts[:, 1] + o[1], pts[:, 2] + o[2])
-            dmx, dmy = sc.field(pts[:, 0] - o[0], pts[:, 1] - o[1], pts[:, 2] - o[2])
-            gp, gm = seam(pts + o), seam(pts - o)
+            plus, minus = to_local(pts + o, central_axis), to_local(pts - o, central_axis)
+            dpx, dpy = sc.field(*plus.T)
+            dmx, dmy = sc.field(*minus.T)
+            gp, gm = seam(plus), seam(minus)
             dpx, dpy, dmx, dmy = dpx * gp, dpy * gp, dmx * gm, dmy * gm
             F[moved, 0, j] += am * (dpx - dmx) / (2 * Hh)
             F[moved, 1, j] += am * (dpy - dmy) / (2 * Hh)

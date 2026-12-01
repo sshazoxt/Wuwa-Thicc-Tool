@@ -32,6 +32,7 @@ def baseline_key(cfg):
     # Only Belly may change. Preserve every other config value conservatively.
     import thicc_edit as te
     cfg={**te.DEFAULT_CFG, **cfg}
+    cfg.setdefault('virtual_subparts', {})
     cfg.pop('belly_morphology',None)
     cfg.pop('engine_profiles',None)  # active engine values are already present at the top level
     cfg.pop('waist_morphology',None)  # production does not execute experimental Waist
@@ -41,6 +42,8 @@ def capture_baseline(d):
     import numpy as np
     return dict(key=baseline_key(d['cfg']), engine=d['cfg'].get('morphology_engine','Legacy'), original=d['P0'],
                 base=np.asarray(d['new'],dtype=np.float32).copy(),
+                central_axis=d.get('central_axis'), world_original=d.get('world_original'),
+                base_exact=d['new'].copy() if len(d.get('central_axis',[])) else None,
                 faces={n:d['tris'](n) for n in d['DRAWS']},
                 data=dict(L=dict(d['L']),skin=list(d['SKIN']),garments=list(d['GARMENTS']),
                           active=list(d['reference']['active']),allow=d['allow'].copy(),
@@ -63,6 +66,14 @@ def cached_belly(path,mod,ini,cfg):
         return None
     if not isinstance(b,dict) or b.get('signature')!=signature(mod,ini,cfg.get('morphology_engine','Legacy')) or b.get('key')!=baseline_key(cfg): return None
     q,_=apply_belly(b['original'],b['base'],b['faces'],b['data'],cfg.get('belly_morphology',{}))
+    from central_bone_axis import to_world
+    axis=b.get('central_axis')
+    if axis is not None and len(axis):
+        if b.get('base_exact') is not None:
+            # Same rounding and untouched-vertex policy as the production pass.
+            from morphology.belly import parameters
+            if parameters(cfg.get('belly_morphology',{}))['depth']==0: q=b['base_exact']
+        q=to_world(q,axis,b['world_original'],b['original'])
     return np.asarray(q,dtype=np.float32)
 
 def run(mod,work,cache=None):

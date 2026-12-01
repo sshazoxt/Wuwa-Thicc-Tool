@@ -183,10 +183,10 @@ class App(QMainWindow):
         warning=QLabel('Weighted automatic classification (002). Hover over Role for score and evidence; review in 3D.'); warning.setWordWrap(True); warning.setObjectName('warning'); ll.addWidget(warning)
         self.cache_note=QLabel(''); self.cache_note.setWordWrap(True); self.cache_note.hide(); ll.addWidget(self.cache_note); self.mod.w.textChanged.connect(lambda _:self.cache_note.hide())
         self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(); self._virtual_hidden=set(); self._virtual_base_roles={}
-        self.tree=Table(); ll.addWidget(self.tree,1); self.tree.cellDoubleClicked.connect(self.part_double_clicked); self.tree.horizontalHeaderItem(0).setToolTip("Double-click a Part to view its geometry"); self.tree.horizontalHeaderItem(1).setToolTip("Double-click a Label to rename it")
+        self.tree=Table(); ll.addWidget(self.tree,1); self.tree.cellDoubleClicked.connect(self.part_double_clicked); self.tree.cellClicked.connect(self.visibility_clicked); self.tree.horizontalHeaderItem(0).setToolTip("Double-click a Part to view its geometry"); self.tree.horizontalHeaderItem(1).setToolTip("Double-click a Label to rename it")
         row=QHBoxLayout(); ll.addLayout(row)
         for k in ROLES: button(row,ROLES[k],lambda k=k:self.set_role(k))
-        button(row,'Show / hide',self.toggle_visibility)
+        button(row,'Show / hide',self.toggle_visibility).setToolTip("Immediately save selected DrawIndexed visibility to the INI")
         row=QHBoxLayout(); ll.addLayout(row); button(row,'+ Anatomy',lambda:self.set_anatomy(True)); button(row,'− Anatomy',lambda:self.set_anatomy(False)); button(row,'Save and analyze',self.save_anatomy); button(row,'Reset automatic',self.reset_auto)
         center=QWidget(); center.setObjectName("workspacePanel"); cl=QVBoxLayout(center); cl.setContentsMargins(12,12,12,12); viewer_title=QLabel("3D Viewer · Selected parts"); viewer_title.setObjectName("sectionHeading"); cl.addWidget(viewer_title)
         row=QHBoxLayout(); cl.addLayout(row); self.viewer_mode=combo(['Current','Original','Preview','Comparison','Displacement']); row.addWidget(self.viewer_mode.w); self.wire=check('Wireframe'); row.addWidget(self.wire.w); button(row,'View 3D geometry',self.view3d).setObjectName('primary')
@@ -1341,6 +1341,7 @@ class App(QMainWindow):
                                  values=(res["cfg"].get("labels", {}).get(n, ""), "Visible" if res["draw_meta"][n]["visible"] else "Hidden", ROLES[role], "Yes" if n in self.anatomy else "No", reg or "-", "%.1f" % z0, "%.1f" % z1, nv),
                                  tags=(role,))
                 parent_row=self.tree.rowCount()-1
+                self.tree.item(parent_row,2).setToolTip("Click to show/hide immediately in the INI")
                 self.refresh_role_tooltip(parent_row)
                 specs=res.get('subparts',{}).get(n,[])
                 if specs:
@@ -1355,6 +1356,7 @@ class App(QMainWindow):
                         row=self.tree.rowCount()-1
                         self.tree.item(row,0).setData(Qt.ItemDataRole.UserRole,key)
                         self.tree.item(row,0).setToolTip(key+' | '+c['classification']+' | Show/Hide: viewer only')
+                        self.tree.item(row,2).setToolTip('Click to show/hide in the 3D viewer only')
                         self.tree.item(row,3).setToolTip('Virtual subpart: '+c['classification']+' (anatomical candidate, not a material score).')
                         self.tree.setRowHidden(row,True)
                     self._virtual_summary(n)
@@ -1404,47 +1406,66 @@ class App(QMainWindow):
         buttons=QDialogButtonBox(); accept=buttons.addButton('Accept changes',QDialogButtonBox.ButtonRole.AcceptRole); reject=buttons.addButton('Keep saved',QDialogButtonBox.ButtonRole.RejectRole); reject.setDefault(True); buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject); layout.addWidget(buttons); dlg.resize(1180,520)
         return dlg.exec()==QDialog.DialogCode.Accepted
 
-    def toggle_visibility(self):
-        self._stop_live()
+    def visibility_clicked(self, row, col):
+        # A normal click on Status is an immediate action on that row only.
+        # Ctrl/Shift remain selection modifiers, not visibility commands.
+        if col != 2 or not 0 <= row < self.tree.rowCount(): return
+        if QApplication.keyboardModifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier): return
+        if self.tree.item(row, 'text') == FULL_BODY: return
+        self.toggle_visibility(rows=[row])
+
+    def toggle_visibility(self, rows=None):
         if self.busy or not self.analysis or not self.analyzed_mod:
             return
         if os.path.abspath(self.mod.get()) != self.analyzed_mod:
             messagebox.showwarning("Wardrobe", "Analyze this folder first.")
             return
-        rows = [i for i in self.tree.selection() if self.tree.item(i,"text")!=FULL_BODY]
+        rows = [i for i in (self.tree.selection() if rows is None else rows)
+                if self.tree.item(i, 'text') != FULL_BODY]
         if not rows:
             messagebox.showinfo("Wardrobe", "Select one or more parts.")
             return
-        children=[i for i in rows if self.tree.item(i,'text') in self._virtual_parent]
+        children = [i for i in rows if self.tree.item(i, 'text') in self._virtual_parent]
+        physical = [i for i in rows if i not in children]
+        # Commit real DrawIndexed changes first. A failed write must not alter
+        # the table, virtual visibility, or report a successful operation.
+        if physical:
+            meta = self.analysis['draw_meta']
+            ini = self.analysis['ini']
+            try:
+                selected = {self.tree.item(i, 'text'): meta[self.tree.item(i, 'text')] for i in physical}
+                visible = not any(v['visible'] for v in selected.values())
+                self._stop_live()
+                new = te.set_visibility(ini, selected, visible)
+            except (ValueError, OSError, KeyError) as e:
+                self.say('[Wardrobe] ERROR: INI visibility not saved: '+str(e)+'\n')
+                self.status.config(text='Visibility not saved.')
+                messagebox.showerror('Wardrobe', str(e)); return
+            self.analysis['draw_meta'] = new
+            for i in self.tree.get_children():
+                n = self.tree.item(i, 'text')
+                if n in new and n not in self._virtual_parent and n != FULL_BODY:
+                    self.tree.set(i, 'visibility', 'Visible' if new[n]['visible'] else 'Hidden')
+            for n, old in selected.items():
+                state = 'SHOW' if visible else 'HIDE'
+                if old['visible'] == visible:
+                    self.say(f'[Wardrobe] {state} | {n} | already in requested state\n')
+                else:
+                    self.say(f'[Wardrobe] {state} | {n} | {new[n]["draw"]}\n')
+            self.say('[Wardrobe] INI saved: '+str(ini)+' | Press F10 in game.\n')
+            self.status.config(text='Visibility saved in INI. Press F10 in game.')
         if children:
-            names=[self.tree.item(i,'text') for i in children]
-            show=all(n in self._virtual_hidden for n in names)
+            names = [self.tree.item(i, 'text') for i in children]
+            show = all(n in self._virtual_hidden for n in names)
             for i,n in zip(children,names):
-                if show:self._virtual_hidden.discard(n)
-                else:self._virtual_hidden.add(n)
-                self.tree.set(i,'visibility','Visible' if show else 'Hidden')
-            self.say('[048] Virtual subparts '+('shown' if show else 'hidden')+' in 3D viewer only.\n')
+                if show: self._virtual_hidden.discard(n)
+                else: self._virtual_hidden.add(n)
+                self.tree.set(i, 'visibility', 'Visible' if show else 'Hidden')
+                self.say('[Wardrobe] '+('SHOW' if show else 'HIDE')+' | '+n+' | viewer only (INI unchanged for this island)\n')
             self._viewer_has_geometry=False
-            if self.plot is not None:self.plot.clear(); self.plot.render()
-            rows=[i for i in rows if i not in children]
-            if not rows:
-                self.status.config(text='Virtual visibility changed in viewer only.')
-                QTimer.singleShot(0,self.show_full_body)
-                return
-        meta = self.analysis['draw_meta']
-        selected = {self.tree.item(i, 'text'): meta[self.tree.item(i, 'text')] for i in rows}
-        visible = not any(v['visible'] for v in selected.values())
-        try:
-            new = te.set_visibility(self.analysis['ini'], selected, visible)
-        except (ValueError, OSError) as e:
-            messagebox.showerror('Wardrobe', str(e)); return
-        self.analysis['draw_meta'] = new
-        for i in self.tree.get_children():
-            n = self.tree.item(i, 'text')
-            if n==FULL_BODY or n in self._virtual_parent:continue
-            self.tree.set(i, 'visibility', 'Visible' if new[n]['visible'] else 'Hidden')
-        self.say('Wardrobe: '+ ('shown' if visible else 'hidden') + ': '+ ', '.join(selected) + '\n')
-        self.status.config(text='Visibility saved in INI. Press F10 in game.')
+            if self.plot is not None: self.plot.clear(); self.plot.render()
+            if not physical: self.status.config(text='Virtual visibility changed in viewer only.')
+            QTimer.singleShot(0,self.show_full_body)
 
     def edit_label(self, row, col):
         self._stop_live()

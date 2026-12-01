@@ -93,11 +93,14 @@ class PreviewSession:
         if self.geometry is None: raise RuntimeError('Open PreviewSession first')
         data = {}
         def observe(event,d):
+            from central_bone_axis import to_world
+            def world(q):
+                return to_world(q,d.get('central_axis',[]),d.get('world_original'),d.get('P0')).copy()
             if event=='before_waist':
                 data.update(L=dict(d['L']), skin=list(d['SKIN']), garments=list(d['GARMENTS']),
                             active=list(d['reference']['active']), allow=d['allow'].copy(), guard=d['guard'].copy(),
-                            arm=d['arm_influence'].copy(), H=float(d['H']), before_waist=d['new'].copy())
-            elif event=='after_waist': data['after_waist']=d['new'].copy()
+                            arm=d['arm_influence'].copy(), H=float(d['H']), before_waist=world(d['new']))
+            elif event=='after_waist': data['after_waist']=world(d['new'])
             elif event=='after_shading': data['vectors']=d['vectors'].copy()
         cfg=copy.deepcopy(self.saved); cfg.update(copy.deepcopy(config or {}))
         result=te.run(str(self.root),'dry',config_override=cfg,observer=observe,
