@@ -784,7 +784,7 @@ class App(QMainWindow):
         from source_versions import assert_unchanged
         try: assert_unchanged()
         except RuntimeError as e: return messagebox.showerror("Restart required",str(e))
-        if mode=="diagnose":
+        if mode=="diagnose" and force:
             # Retire the baseline even if a terminating Windows worker still
             # has its old file open. Never let it become eligible again.
             self._live_generation+=1
@@ -792,7 +792,7 @@ class App(QMainWindow):
             self._live_cache=Path(self._live_cache_dir.name,f'belly_baseline_{self._live_generation}.pkl')
             try: old.unlink(missing_ok=True)
             except OSError: pass
-            self.say('[Cache 049B] Temporary morphology baseline invalidated by Analyze.\n')
+            self.say('[Cache 049B] Temporary morphology baseline invalidated by Force Analyze.\n')
         try:
             history_cfg = self.read_cfg(m) if mode in ('dry','write') else None
             generation_inputs = None
