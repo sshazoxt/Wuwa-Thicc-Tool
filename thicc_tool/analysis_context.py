@@ -3,10 +3,14 @@ Arrays are borrowed read-only by convention; no detector may mutate them.
 """
 from dataclasses import dataclass, field
 from functools import cached_property
+from contextvars import ContextVar
+from contextlib import contextmanager
 import os
 import numpy as np
 
 DETECTION_MODE = 'fast'
+ANALYSIS_PROFILE = 'production'
+_ACTIVE_OPTIONS = ContextVar('thicc_analysis_options', default=None)
 
 def default_detection_mode():
     mode = os.environ.get('THICC_DETECTION_MODE', DETECTION_MODE).strip().lower()
@@ -14,18 +18,46 @@ def default_detection_mode():
         raise ValueError('Detection mode must be fast or full')
     return mode
 
+def _default(name, fallback):
+    active = _ACTIVE_OPTIONS.get()
+    return getattr(active, name) if active is not None else fallback()
+
 @dataclass(frozen=True)
 class AnalysisOptions:
-    debug: bool = False
-    detection_mode: str = field(default_factory=default_detection_mode)
+    debug: bool = field(default_factory=lambda: _default('debug', lambda: False))
+    detection_mode: str = field(default_factory=lambda: _default('detection_mode', default_detection_mode))
+    analysis_profile: str = field(default_factory=lambda: _default('analysis_profile', lambda: ANALYSIS_PROFILE))
 
     def __post_init__(self):
         if self.detection_mode not in ('fast', 'full'):
             raise ValueError('Detection mode must be fast or full')
+        if self.analysis_profile not in ('production', 'research'):
+            raise ValueError('Analysis profile must be production or research')
+        if self.debug:
+            object.__setattr__(self, 'analysis_profile', 'research')
 
     @property
     def effective_detection_mode(self):
         return 'full' if self.debug else self.detection_mode
+
+@contextmanager
+def analysis_options(options):
+    if not isinstance(options, AnalysisOptions):
+        raise TypeError('Expected AnalysisOptions')
+    token = _ACTIVE_OPTIONS.set(options)
+    try:
+        yield options
+    finally:
+        _ACTIVE_OPTIONS.reset(token)
+
+@dataclass(frozen=True)
+class AnalysisPolicy:
+    force: bool = False
+    automatic_proposal: bool = False
+
+    def __post_init__(self):
+        if self.automatic_proposal and not self.force:
+            raise ValueError('Automatic proposal requires a fresh analysis')
 
 class PartGeometry:
     def __init__(self, context, name):

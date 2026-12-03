@@ -1,12 +1,31 @@
 """Execute trusted experiment scripts, with optional centralized PyVista capture."""
 import os
 import json
+import hashlib
 from contextlib import contextmanager
 import runpy
 import shutil
 import sys
 from pathlib import Path
-from cache_storage import cache_path, mark_private, is_private, section_digest, read_section, copy_private_json
+import cache_storage as storage
+from cache_storage import cache_path, mark_private, is_private, read_section
+
+
+def saved_settings(source):
+    """Read settings without initializing or migrating production storage."""
+    source=Path(source).resolve()
+    if is_private(source): return read_section(source,'thicc.json')
+    canonical=storage.canonical_path(source)
+    uid=hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]
+    directory=storage.CACHE_ROOT/'mods'/uid
+    meta=storage.read_json(directory/'cache.json',{})
+    if meta:
+        if meta.get('canonical_path')!=canonical or meta.get('mod_uid')!=uid:
+            raise ValueError('Production cache identity mismatch')
+        if 'settings' in meta: return meta['settings']
+    for path in (directory/'thicc.json',source/'thicc.json'):
+        if path.is_file(): return storage.read_json(path,None)
+    return None
 
 
 def signature(root):
@@ -14,8 +33,7 @@ def signature(root):
     files = [p for p in (root/'Meshes').rglob('*') if p.is_file()]
     files += [p for p in root.glob('*.ini') if p.is_file()]
     entries={str(p.relative_to(root)): (p.stat().st_size, p.stat().st_mtime_ns) for p in files}
-    for name in ('thicc.json','thicc_detection_cache.json'):
-        entries[name]=section_digest(root,name)
+    entries['thicc.json']=hashlib.sha256(json.dumps(saved_settings(root),sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode('utf-8')).hexdigest()
     return entries
 
 
@@ -29,12 +47,18 @@ def prepare_snapshot(source, target):
     shutil.copytree(source/'Meshes', staging/'Meshes')
     try:
         for name in before:
-            if not name.startswith('Meshes'+os.sep) and name not in ('thicc.json','thicc_detection_cache.json'):
+            if not name.startswith('Meshes'+os.sep) and name not in ('thicc.json',):
                 shutil.copy2(source/name, staging/name)
-        copy_private_json(source,staging)
+        # 060: copy settings only, never seed from production detector evidence.
+        settings=saved_settings(source)
+        if settings is not None: storage.atomic_json(staging/'thicc.json',settings)
         if signature(source) != before:
             raise RuntimeError('Mod changed during experiment snapshot; restart the run.')
         mark_private(staging)
+        # Library batches prepare their snapshot in a separate process.
+        # Persist only the source identity, not an open handle or write target.
+        origin=storage.read_json(source/'.thicc-experiment-origin.json',{}) if is_private(source) else {'source':str(source.resolve())}
+        if origin.get('source'): storage.atomic_json(staging/'.thicc-experiment-origin.json',origin)
         staging.rename(target)
     except BaseException:
         shutil.rmtree(staging,ignore_errors=True)
@@ -93,16 +117,20 @@ def execute_script(script, cfgpath=None, *, mod=None):
     print('[Experiment] Parameter source:',source,flush=True)
     output=os.environ.get('THICC_EXPERIMENT_OUTPUT')
     stem=os.environ.get('THICC_EXPERIMENT_STEM')
+    from experiment_runner import experiment_details
+    from experiment_analysis import policy_from_metadata, directed_analysis
+    info=experiment_details(script)
+    policy=policy_from_metadata(info)
     if output and stem:
-        from experiment_runner import experiment_details
         input_cfg=read_section(mod,'thicc.json') if mod else json.loads(cfgpath.read_text(encoding='utf-8')) if cfgpath and cfgpath.is_file() else None
         path=Path(output)/f'{stem}_input.json'
-        path.write_text(json.dumps({'parameter_source':source,'experiment_info':experiment_details(script),'input_configuration':input_cfg,'note':'Input snapshot; script-defined case overrides are logged separately.'},ensure_ascii=False,indent=2),encoding='utf-8')
+        path.write_text(json.dumps({'parameter_source':source,'experiment_info':info,'input_configuration':input_cfg,'note':'Input snapshot; script-defined case overrides are logged separately.'},ensure_ascii=False,indent=2),encoding='utf-8')
     if os.environ.get('THICC_EXPERIMENT_MODE')=='batch':
         install_capture(Path(output),stem)
     sys.path.insert(0,str(script.parent))
     sys.argv=[str(script)]
-    runpy.run_path(str(script),run_name='__main__')
+    with directed_analysis(mod,policy):
+        runpy.run_path(str(script),run_name='__main__')
 
 
 def main():
@@ -111,6 +139,8 @@ def main():
     target=os.environ.get('THICC_EXPERIMENT_SNAPSHOT','')
     if source and target:
         src=Path(source); dst=Path(target)
+        # Stable identity across disposable snapshots. Never use it for writes.
+        if not is_private(src): os.environ['THICC_EXPERIMENT_SOURCE_MOD']=str(src.resolve())
         prepare_snapshot(src,dst)
         ini=os.environ.get('THICC_INI','')
         os.environ['THICC_MOD_DIR']=str(dst)
@@ -120,13 +150,16 @@ def main():
     base=os.environ.get('THICC_EXPERIMENT_BASE_CONFIG')
     mod=os.environ.get('THICC_MOD_DIR')
     output=os.environ.get('THICC_EXPERIMENT_OUTPUT')
+    if mod and is_private(mod):
+        origin=storage.read_json(Path(mod)/'.thicc-experiment-origin.json',{})
+        if origin.get('source'): os.environ['THICC_EXPERIMENT_SOURCE_MOD']=origin['source']
     if config and (not base or not mod): raise RuntimeError('Current control override requires a private snapshot')
     if base and mod:
         with script_config(mod,base,config,os.environ.get('THICC_EXPERIMENT_CONFIG_KIND','morphology')) as path:
             if output and Path(base).is_file():
                 archived=Path(output)/'settings.json'
                 if not archived.exists(): shutil.copy2(base,archived)
-            execute_script(script,path)
+            execute_script(script,path,mod=mod)
     else:
         execute_script(script,mod=mod)
 

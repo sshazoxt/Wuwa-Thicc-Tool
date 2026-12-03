@@ -741,6 +741,7 @@ from morphology.calibration import torso_half, fixed_core_outline
 
 
 def measure(P, skin, H, skin_tri):
+    from analysis_context import AnalysisOptions
     def xh(z0, z1):
         zs = np.arange(z0, z1, 1.0)
         v = []
@@ -758,28 +759,29 @@ def measure(P, skin, H, skin_tri):
         (P[skin, 2] < 0.7 * H)
     ]
 
-    print("\n--- COORDINATE DIAGNOSTIC ---")
-    print("Vertices in Z band:", len(z_band))
+    if AnalysisOptions().analysis_profile == "research":
+        print("\n--- COORDINATE DIAGNOSTIC ---")
+        print("Vertices in Z band:", len(z_band))
 
-    if len(z_band):
-        xyz = P[z_band]
+        if len(z_band):
+            xyz = P[z_band]
 
-        for i, axis in enumerate(["X", "Y", "Z"]):
-            values = xyz[:, i]
-            print(
-                f"{axis}: range {values.min():.3f} to {values.max():.3f} "
-                f"| minimum absolute value: {np.abs(values).min():.3f}"
-            )
+            for i, axis in enumerate(["X", "Y", "Z"]):
+                values = xyz[:, i]
+                print(
+                    f"{axis}: range {values.min():.3f} to {values.max():.3f} "
+                    f"| minimum absolute value: {np.abs(values).min():.3f}"
+                )
 
-        nearest = z_band[np.argsort(np.abs(P[z_band, 0]))[:10]]
+            nearest = z_band[np.argsort(np.abs(P[z_band, 0]))[:10]]
 
-        print("\n10 vertices closest to the X centerline:")
-        for v in nearest:
-            print(
-                f"X={P[v,0]:.3f} "
-                f"Y={P[v,1]:.3f} "
-                f"Z={P[v,2]:.3f}"
-            )
+            print("\n10 vertices closest to the X centerline:")
+            for v in nearest:
+                print(
+                    f"X={P[v,0]:.3f} "
+                    f"Y={P[v,1]:.3f} "
+                    f"Z={P[v,2]:.3f}"
+                )
 
     near = z_band[np.abs(P[z_band, 0]) < 0.8]
     down = near[np.abs(n[near, 2]) > 0.5]
@@ -889,8 +891,12 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     import copy
     context_input_cfg = copy.deepcopy(cfg)
     context_owner = persistent_context_source if persistent_context_source is not None else mod
+    from experiment_cache import active as experiment_cache_active
+    experimental_context = experiment_cache_active(mod)
+    if experimental_context and persistent_context_source is not None and not experiment_cache_active(context_owner):
+        raise ValueError("Experimental context cannot read from a production owner")
     use_persistent_context = (prepared_geometry is None and not automatic_proposal and
-                              (not is_private(mod) or persistent_context_source is not None))
+                              (not is_private(mod) or persistent_context_source is not None or experimental_context))
     # The source key is calculated from the actual input geometry (including a
     # Live snapshot), never from a possibly unrelated production folder.
     # Phase 1.9B: internal, read-only structural evidence. The user does not
@@ -1002,7 +1008,8 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         skin_v, skin_core, skin_tri = (cached_context[n] for n in ('skin_v','skin_core','skin_tri'))
         cfg['anatomy'] = cached_context['effective_anatomy']
         cfg['virtual_subparts'] = cached_context['virtual_subparts']
-        central_axis = attach_central_axis(context, cached_context['central_bone_graph'])
+        from morphology_context import restore_axis
+        central_axis = restore_axis(context, cached_context)
         print('Anatomical height:', H, '| Skin Core:', len(skin_core))
         print('landmarks: ' + '  '.join('%s %.1f' % (k,v) for k,v in L.items()))
         print('amounts (%s): %s   inner_fill %s' % (cfg['preset'], amounts, cfg['inner_fill']))
@@ -1208,13 +1215,14 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
                         + "  ".join("%s %d bones" % kv for kv in cnt.items())
                     )
 
-                    skeleton.print_anatomy_report(sinfo, region)
+                    if options.analysis_profile == "research":
+                        skeleton.print_anatomy_report(sinfo, region)
             except Exception as e:  # never block the sculpt because of the labeller
                 print("stickman failed (%s) -> falling back to geometric rules" % e)
                 skeleton_warnings.append("Error reconstructing the skeleton: "+str(e))
                 rw = None
         # ---- diagnostic: 3D leg root distribution -----------------------------
-        if rw is not None:
+        if rw is not None and options.analysis_profile == "research":
             print("\n===== LEG ROOT 3D DIAGNOSTIC =====")
 
             for leg, sgn in (("leg_r", 1), ("leg_l", -1)):
@@ -1276,29 +1284,30 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
             if mode == 'diagnose': return result([msg])
             raise ValueError(msg)
         skin_v = context.union(morphology_refs)
-        print("\n--- COMPONENT DIAGNOSTIC ---")
+        if options.analysis_profile == "research":
+            print("\n--- COMPONENT DIAGNOSTIC ---")
 
-        for name in DRAWS:
-            v = verts(name)
+            for name in DRAWS:
+                v = verts(name)
 
-            band = v[
-                (P0[v, 2] > 0.3 * H) &
-                (P0[v, 2] < 0.7 * H)
-            ]
+                band = v[
+                    (P0[v, 2] > 0.3 * H) &
+                    (P0[v, 2] < 0.7 * H)
+                ]
 
-            if len(band):
-                x = np.abs(P0[band, 0])
+                if len(band):
+                    x = np.abs(P0[band, 0])
 
-                print(
-                    f"{name}: "
-                    f"verts={len(v)}, "
-                    f"band={len(band)}, "
-                    f"min_abs_X={x.min():.3f}, "
-                    f"X<0.8={np.sum(x < 0.8)}, "
-                    f"X<3={np.sum(x < 3)}"
-                )
-            else:
-                print(f"{name}: verts={len(v)}, no vertices in band")
+                    print(
+                        f"{name}: "
+                        f"verts={len(v)}, "
+                        f"band={len(band)}, "
+                        f"min_abs_X={x.min():.3f}, "
+                        f"X<0.8={np.sum(x < 0.8)}, "
+                        f"X<3={np.sum(x < 3)}"
+                    )
+                else:
+                    print(f"{name}: verts={len(v)}, no vertices in band")
 
         thigh_widths = [(band_stats(P0, skin_v, z - 1, z + 1) or (np.nan,))[0]
                         for z in np.arange(0.35 * H, 0.47 * H, 1.0)]
@@ -1334,29 +1343,30 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         if virtual_arms:
             armw[context.union(virtual_arms)] = 1.0
         skin_core = skin_v[armw[skin_v] < 0.01]
-        print("\n--- FILTER DIAGNOSTIC ---")
-        print("SKIN parts:", SKIN)
-        print("Vertices skin_v:", len(skin_v))
-        print("Vertices skin_core:", len(skin_core))
+        if options.analysis_profile == "research":
+            print("\n--- FILTER DIAGNOSTIC ---")
+            print("SKIN parts:", SKIN)
+            print("Vertices skin_v:", len(skin_v))
+            print("Vertices skin_core:", len(skin_core))
 
-        for name, vertices in [
-            ("BEFORE filtering", skin_v),
-            ("AFTER filtering", skin_core)
-        ]:
-            band = vertices[
-                (P0[vertices, 2] > 0.3 * H) &
-                (P0[vertices, 2] < 0.7 * H)
-            ]
+            for name, vertices in [
+                ("BEFORE filtering", skin_v),
+                ("AFTER filtering", skin_core)
+            ]:
+                band = vertices[
+                    (P0[vertices, 2] > 0.3 * H) &
+                    (P0[vertices, 2] < 0.7 * H)
+                ]
 
-            if len(band):
-                x = np.abs(P0[band, 0])
-                print(f"\n{name}:")
-                print("Vertices in band:", len(band))
-                print("Minimum |X|:", x.min())
-                print("Vertices with |X| < 0.8:", np.sum(x < 0.8))
-                print("Vertices with |X| < 3:", np.sum(x < 3))
-                print("Vertices with |X| < 5:", np.sum(x < 5))
-                print("Vertices with |X| < 11:", np.sum(x < 11))
+                if len(band):
+                    x = np.abs(P0[band, 0])
+                    print(f"\n{name}:")
+                    print("Vertices in band:", len(band))
+                    print("Minimum |X|:", x.min())
+                    print("Vertices with |X| < 0.8:", np.sum(x < 0.8))
+                    print("Vertices with |X| < 3:", np.sum(x < 3))
+                    print("Vertices with |X| < 5:", np.sum(x < 5))
+                    print("Vertices with |X| < 11:", np.sum(x < 11))
         skin_tri = np.concatenate([tris(n) for n in morphology_refs])
         skin_tri = skin_tri[(armw[skin_tri] < 0.01).all(1)]
         if len(skin_core) < 500:
@@ -1451,9 +1461,9 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
             print('[053] Bone graph unavailable:', exc, flush=True)
             axis_report = {'error': str(exc), 'central_axis_available': False}
         central_axis = attach_central_axis(context, axis_report)
-        if persistent_key is not None and not is_private(mod) and not (warn or skeleton_warnings):
+        if persistent_key is not None and (not is_private(mod) or experimental_context) and not (warn or skeleton_warnings):
             import detection_cache as _dc
-            if _dc.CACHEABLE and not _dc.FORCE and arf_ok:
+            if _dc.CACHEABLE and (not _dc.FORCE or experimental_context) and arf_ok:
                 save_morphology_context(mod, persistent_key, locals())
         if mode == 'diagnose':
             roles = {n: 'skin' if n in SKIN else 'frozen' if n in freeze else 'garment' for n in DRAWS}
@@ -1468,6 +1478,13 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
             diagnostic['central_axis'] = central_axis.tolist()
             diagnostic['central_axis_available'] = context.central_axis_available
             diagnostic['central_axis_stickman_complete'] = bool(axis_report.get('stickman_complete'))
+            # 062: do not publish numerical anatomy until the analysis wrapper
+            # validates inputs and, for automatic proposals, the user accepts.
+            if diagnostic['ready'] and not is_private(mod) and prepared_geometry is None and arf_ok:
+                import detection_cache as _dc
+                if _dc.CACHEABLE:
+                    from morphology_context import stage_analysis
+                    diagnostic['_context_stage'] = stage_analysis(mod, locals())
             return diagnostic
         if warn:
             raise ValueError('Apply blocked: '+ '; '.join(warn))
@@ -1534,7 +1551,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
             sc.root = fit_leg_roots(PR, skin_core, rw, sc.axis)
         old_root = sc.root
         virtual_root = morphological_roots(P0, skin_core, L, sc)
-        if persistent_key is not None and not is_private(mod):
+        if persistent_key is not None and (not is_private(mod) or experimental_context):
             save_frame(mod,persistent_key,sc.axis,old_root,virtual_root)
     if virtual_root is not None:
         for sign, (angles, roots) in virtual_root.items():

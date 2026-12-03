@@ -132,6 +132,7 @@ def torso_half(xabs, gap=2.5):
     return v[br[0]] if len(br) else v[-1]
 
 def measure(P, skin, H, skin_tri):
+    from analysis_context import AnalysisOptions
     def xh(z0, z1):
         zs = np.arange(z0, z1, 1.0)
         v = []
@@ -149,28 +150,29 @@ def measure(P, skin, H, skin_tri):
         (P[skin, 2] < 0.7 * H)
     ]
 
-    print("\n--- COORDINATE DIAGNOSTIC ---")
-    print("Vertices in Z band:", len(z_band))
+    if AnalysisOptions().analysis_profile == "research":
+        print("\n--- COORDINATE DIAGNOSTIC ---")
+        print("Vertices in Z band:", len(z_band))
 
-    if len(z_band):
-        xyz = P[z_band]
+        if len(z_band):
+            xyz = P[z_band]
 
-        for i, axis in enumerate(["X", "Y", "Z"]):
-            values = xyz[:, i]
-            print(
-                f"{axis}: range {values.min():.3f} to {values.max():.3f} "
-                f"| minimum absolute value: {np.abs(values).min():.3f}"
-            )
+            for i, axis in enumerate(["X", "Y", "Z"]):
+                values = xyz[:, i]
+                print(
+                    f"{axis}: range {values.min():.3f} to {values.max():.3f} "
+                    f"| minimum absolute value: {np.abs(values).min():.3f}"
+                )
 
-        nearest = z_band[np.argsort(np.abs(P[z_band, 0]))[:10]]
+            nearest = z_band[np.argsort(np.abs(P[z_band, 0]))[:10]]
 
-        print("\n10 vertices closest to the X centerline:")
-        for v in nearest:
-            print(
-                f"X={P[v,0]:.3f} "
-                f"Y={P[v,1]:.3f} "
-                f"Z={P[v,2]:.3f}"
-            )
+            print("\n10 vertices closest to the X centerline:")
+            for v in nearest:
+                print(
+                    f"X={P[v,0]:.3f} "
+                    f"Y={P[v,1]:.3f} "
+                    f"Z={P[v,2]:.3f}"
+                )
 
     near = z_band[np.abs(P[z_band, 0]) < 0.8]
     down = near[np.abs(n[near, 2]) > 0.5]

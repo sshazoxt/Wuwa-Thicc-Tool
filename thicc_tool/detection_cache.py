@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import numpy as np
-from analysis_context import AnalysisOptions
+from analysis_context import AnalysisOptions, AnalysisPolicy, analysis_options
 from cache_storage import read_section, write_section, write_sections, backup_originals
 
 ROOT = Path(__file__).resolve().parent
@@ -83,6 +83,12 @@ def hashes(mod, ini, options=None):
     from source_versions import detection_keys
 
     keys = detection_keys(mode, options.debug)
+    if options.analysis_profile == 'research':
+        from cache_storage import is_private
+        if not is_private(mod):
+            raise ValueError('Research analysis requires a private experiment snapshot')
+        for field in ('detectors_hash', 'analysis_hash'):
+            keys[field] = digest([(field, keys[field]), ('profile', 'research')])
 
     keys['mesh_hash'] = digest([
         ('geometry', ini_geometry_signature(ini)),
@@ -93,18 +99,23 @@ def hashes(mod, ini, options=None):
          mesh / 'BlendRemapVertexVG.buf')
     ])
 
+    from experiment_cache import active
+    if active(mod):
+        # Branch conditions may change without changing DrawIndexed ranges.
+        keys['experiment_ini_hash'] = digest([('ini',Path(ini))])
     return keys
 
 
 def miss_reason(old, keys, fields):
     if not old: return 'missing, invalid or old schema'
     changed=[k for k in fields if old.get(k)!=keys.get(k)]
-    return 'changed: '+', '.join(changed) if changed else 'invalid payload or part inventory' 
+    return 'changed: '+', '.join(changed) if changed else 'invalid payload or part inventory'
 
 
-def read(mod, name):
+def read(mod, name, expected=None):
     try:
-        data=read_section(mod, name, {})
+        import experiment_cache as ec
+        data=ec.read(mod,name,expected) if expected is not None and ec.active(mod) else read_section(mod, name, {})
         if data['schema']==SCHEMA and isinstance(data['payload'],dict) and data['integrity']==digest([('payload',data['payload'])]): return data['payload']
     except (OSError,ValueError,TypeError,KeyError,AttributeError): pass
     return {}
@@ -117,10 +128,12 @@ def wrap(payload):
     return dict(schema=SCHEMA,integrity=digest([('payload',payload)]),payload=payload)
 
 
-def write(mod,name,payload):
+def write(mod,name,payload,expected=None):
     wrapper=wrap(payload)
     try:
-        write_section(mod,name,wrapper)
+        import experiment_cache as ec
+        if expected is not None and ec.active(mod): ec.write(mod,name,expected,wrapper)
+        else: write_section(mod,name,wrapper)
         return True
     except (OSError,ValueError,TypeError) as e:
         print('[Cache] Cannot save:',e); return False
@@ -145,7 +158,7 @@ def detection(P,faces,comp,ini,meta,bones_path,load_bones,context=None):
     options=context.options if context is not None else AnalysisOptions()
     mode=options.effective_detection_mode
     mod=Path(ini).parent; name='thicc_detection_cache.json'; start=time.perf_counter()
-    keys=hashes(mod,ini,options); old=read(mod,name) if not FORCE else {}
+    keys=hashes(mod,ini,options); old=read(mod,name,keys) if not FORCE else {}
     valid=all(old.get(k)==keys[k] for k in ('detectors_hash','mesh_hash')) and set(old.get('parts',{}))==set(faces)
     if mode=='fast' and old.get('classifier_hash')!=keys['classifier_hash']: valid=False
     if valid:
@@ -160,7 +173,7 @@ def detection(P,faces,comp,ini,meta,bones_path,load_bones,context=None):
             raw=old.get('raw_console',old.get('console',''))
             report='[Cache] Original detector report (historical weighted scores below; see updated classification at end).\n'+raw+buf.getvalue()
             print(report,end='')
-            old.update(keys,parts=parts,console=report,raw_console=raw); write(mod,name,old)
+            old.update(keys,parts=parts,console=report,raw_console=raw); write(mod,name,old,keys)
             LAST_SOURCE='reclassified'
         else:
             print('[Cache] Detection HIT — use Analyze > Force analyze to rebuild.')
@@ -177,7 +190,7 @@ def detection(P,faces,comp,ini,meta,bones_path,load_bones,context=None):
     if unexpected:
         print('[Cache] Detector errors reported; incomplete evidence will not be saved as a reusable snapshot.')
     elif hashes(mod,ini,options)==keys:
-        write(mod,name,dict(**keys,parts=parts,console=console,seconds=seconds,created_at=time.time(),detection_version=VERSION))
+        write(mod,name,dict(**keys,parts=parts,console=console,seconds=seconds,created_at=time.time(),detection_version=VERSION),keys)
     else:
         CACHEABLE=False
         print('[Cache] Inputs changed during detection; snapshot not saved.')
@@ -193,7 +206,8 @@ def anatomy_settings(cfg):
 def analysis_key(mod, find_ini, cfg):
     h = hashes(mod, find_ini(str(mod)))
     h['config_hash'] = digest([('anatomy', anatomy_settings(cfg))])
-    h['mod_path'] = str(mod)
+    from experiment_cache import identity
+    h['mod_path'] = identity(mod)
     return h
 
 
@@ -213,74 +227,145 @@ def refresh_cached_config(result, current):
     return result
 
 
-def diagnose(mod,run,find_ini,force=False):
+def diagnose(mod,run,find_ini,force=False,*,automatic_proposal=None,options=None):
+    """057: Analyze resolves cache validity and Wardrobe policy independently.
+
+    Normal Analyze and Save and Analyze enter this same path after the GUI
+    saves its current settings. Explicit Force retains the 056 contract.
+    """
     global FORCE,LAST_SOURCE,CACHEABLE
-    from source_versions import session, assert_unchanged
     from cache_storage import is_private
-    session(publish=not is_private(mod))
-    FORCE=force; LAST_SOURCE='real'; CACHEABLE=True; start=time.perf_counter(); mod=Path(mod).resolve(); ini=find_ini(str(mod)); name='thicc_analysis_cache.json'
-    backup_originals(mod)
-    def key():
-        return analysis_key(mod, find_ini, read_section(mod,'thicc.json',{}))
-    keys=key(); old=read(mod,name) if not force else {}
-    result=old.get('result')
-    if old.get('keys')==keys and isinstance(result,dict) and all(k in result for k in ('parts','cfg','landmarks','natural','draw_meta','role_evidence','ready','subparts','split_parents','full_body','ini','warnings')) and isinstance(old.get('console'),str):
-        assert_unchanged()
-        print('[Cache] FULL HIT — complete analysis loaded. Use Analyze > Force analyze to rebuild.',flush=True)
-        current = read_section(mod, 'thicc.json', {})
-        if analysis_key(mod, find_ini, current) != keys:
-            raise ValueError('Anatomical inputs changed while loading analysis. Analyze again.')
-        refresh_cached_config(result, current)
-        print('[Cache] Historical analysis report (not recalculated):', flush=True)
-        print(old['console'],end='')
-        result['_cache']=dict(source='full_cache',seconds=time.perf_counter()-start,original_seconds=old.get('seconds',0))
-        print('[Cache 055] Full analysis restored %.3fs; current morphology preserved.' % result['_cache']['seconds'], flush=True)
-        return result
-    print('[Cache] Full analysis MISS:', 'forced' if force else miss_reason(old.get('keys',{}),keys,tuple(keys)),flush=True)
-    tee=Tee(sys.stdout)
-    with contextlib.redirect_stdout(tee), contextlib.redirect_stderr(tee): result=run(str(mod),'diagnose',automatic_proposal=True) if force else run(str(mod),'diagnose')
-    seconds=time.perf_counter()-start
-    assert_unchanged()
-    if isinstance(result,dict):
-        # ARF has finished. Export passive evidence only; the per-run resolver
-        # captures geometry and cannot cross the worker/GUI pickle boundary.
-        from detection002.fusion import DeferredARFEvidence
-        evidence = result.get('role_evidence')
-        if isinstance(evidence, dict):
-            result['role_evidence'] = {
-                name: dict(record.items()) if isinstance(record, DeferredARFEvidence) else record
-                for name, record in evidence.items()
-            }
-        if force:
-            result['_proposal'] = dict(keys=keys, console=tee.buffer.getvalue(), seconds=seconds, cacheable=CACHEABLE and key()==keys)
-            print('[Cache] Automatic proposal: effective snapshot not replaced.')
-        elif not CACHEABLE:
-            print('[Cache] Full snapshot not saved because detector errors were reported.')
-        elif key()==keys:
-            write(mod,name,dict(keys=keys,result=result,console=tee.buffer.getvalue(),seconds=seconds,created_at=time.time(),detection_version=VERSION))
-        else: print('[Cache] Inputs changed during analysis; full snapshot not saved.')
-        result['_cache']=dict(source=LAST_SOURCE,seconds=seconds,original_seconds=seconds)
-    return result
+    opts=options or AnalysisOptions()
+    requested_proposal=automatic_proposal
+    policy=AnalysisPolicy(force=bool(force), automatic_proposal=bool(force) if automatic_proposal is None else bool(automatic_proposal))
+    if opts.analysis_profile=='research' and not is_private(mod):
+        raise ValueError('Research analysis requires a private experiment snapshot')
+    previous_force=FORCE
+    force, automatic_proposal = policy.force, policy.automatic_proposal
+    try:
+        with analysis_options(opts):
+            print('[Analysis 056] profile=%s | mode=%s | debug=%s | action=%s | wardrobe=%s' % (opts.analysis_profile,opts.effective_detection_mode,opts.debug,'force' if policy.force else 'analyze','automatic' if policy.automatic_proposal else 'preserve'),flush=True)
+            from source_versions import session, assert_unchanged
+            from cache_storage import is_private
+            session(publish=not is_private(mod))
+            FORCE=force; LAST_SOURCE='real'; CACHEABLE=True; start=time.perf_counter(); mod=Path(mod).resolve(); ini=find_ini(str(mod)); name='thicc_analysis_cache.json'
+            backup_originals(mod)
+            def key():
+                return analysis_key(mod, find_ini, read_section(mod,'thicc.json',{}))
+            initial_settings=read_section(mod,'thicc.json',{}) or {}
+            keys=analysis_key(mod,find_ini,initial_settings); old=read(mod,name,keys) if not force else {}
+            result=old.get('result')
+            if old.get('keys')==keys and isinstance(result,dict) and all(k in result for k in ('parts','cfg','landmarks','natural','draw_meta','role_evidence','ready','subparts','split_parents','full_body','ini','warnings')) and isinstance(old.get('console'),str):
+                assert_unchanged()
+                print('[Analysis 057] Analyze HIT -> Restore (Wardrobe unchanged)',flush=True)
+                print('[Cache] FULL HIT — complete analysis loaded. Use Analyze > Force analyze to rebuild.',flush=True)
+                current = read_section(mod, 'thicc.json', {})
+                if analysis_key(mod, find_ini, current) != keys:
+                    raise ValueError('Anatomical inputs changed while loading analysis. Analyze again.')
+                refresh_cached_config(result, current)
+                # Cached diagnostics may originate in a previous temporary snapshot.
+                from experiment_cache import active
+                if active(mod): result['ini']=str(ini)
+                print('[Cache] Historical analysis report (not recalculated):', flush=True)
+                print(old['console'],end='')
+                result['_cache']=dict(source='full_cache',seconds=time.perf_counter()-start,original_seconds=old.get('seconds',0))
+                print('[Cache 055] Full analysis restored %.3fs; current morphology preserved.' % result['_cache']['seconds'], flush=True)
+                return result
+            reason='forced' if force else miss_reason(old.get('keys',{}),keys,tuple(keys))
+            # A normal Analyze miss must rebuild from original geometry, not
+            # silently reuse detector evidence from an older Wardrobe state.
+            # Explicit preserve/automatic callers retain their chosen policy.
+            first_automatic=False
+            if not force:
+                FORCE=True
+                force=True
+                has_wardrobe=any(initial_settings.get(k) for k in
+                                 ('skin','freeze','move','anatomy','virtual_subparts'))
+                # Only an unconfigured production mod (or Reset Automatic)
+                # gets initial roles published automatically. Private research
+                # callers never have their input Wardrobe silently replaced.
+                first_automatic=(requested_proposal is None and
+                                 opts.analysis_profile=='production' and
+                                 not is_private(mod) and not has_wardrobe)
+                automatic_proposal=first_automatic
+                print('[Analysis 057] Analyze MISS -> Force + %s | %s' %
+                      ('Initial Automatic' if first_automatic else 'Preserve',reason),flush=True)
+            else:
+                print('[Analysis 057] Explicit Force + %s' %
+                      ('Automatic Proposal' if automatic_proposal else 'Preserve'),flush=True)
+            print('[Cache] Full analysis MISS:',reason,flush=True)
+            tee=Tee(sys.stdout)
+            with contextlib.redirect_stdout(tee), contextlib.redirect_stderr(tee): result=run(str(mod),'diagnose',automatic_proposal=True) if automatic_proposal else run(str(mod),'diagnose')
+            seconds=time.perf_counter()-start
+            assert_unchanged()
+            if isinstance(result,dict):
+                staged=result.pop('_context_stage',None)
+                # ARF has finished. Export passive evidence only; the per-run resolver
+                # captures geometry and cannot cross the worker/GUI pickle boundary.
+                from detection002.fusion import DeferredARFEvidence
+                evidence = result.get('role_evidence')
+                if isinstance(evidence, dict):
+                    result['role_evidence'] = {
+                        name: dict(record.items()) if isinstance(record, DeferredARFEvidence) else record
+                        for name, record in evidence.items()
+                    }
+                if automatic_proposal:
+                    result['_proposal'] = dict(keys=keys, console=tee.buffer.getvalue(), seconds=seconds, cacheable=CACHEABLE and key()==keys, options=dict(debug=opts.debug, detection_mode=opts.detection_mode, analysis_profile=opts.analysis_profile))
+                    if staged is not None: result['_proposal']['context_stage']=staged
+                    print('[Cache] Automatic proposal: effective snapshot not replaced.')
+                    if first_automatic:
+                        if result.get('ready') and result['_proposal']['cacheable']:
+                            accept_proposal(mod,result,find_ini)
+                            print('[Analysis 057] Initial automatic Wardrobe saved; matching analysis cached.',flush=True)
+                        else:
+                            result.pop('_proposal',None)
+                            print('[Analysis 057] Initial analysis incomplete or uncacheable; settings retained.',flush=True)
+                elif not CACHEABLE:
+                    print('[Cache] Full snapshot not saved because detector errors were reported.')
+                elif key()==keys:
+                    payload=dict(keys=keys,result=result,console=tee.buffer.getvalue(),seconds=seconds,created_at=time.time(),detection_version=VERSION)
+                    if staged is not None and not is_private(mod) and result.get('ready'):
+                        from morphology_context import publish_analysis
+                        publish_analysis(mod,ini,opts,initial_settings,initial_settings,wrap(payload),staged)
+                    else:
+                        write(mod,name,payload,keys)
+                else: print('[Cache] Inputs changed during analysis; full snapshot not saved.')
+                result['_cache']=dict(source=LAST_SOURCE,seconds=seconds,original_seconds=seconds)
+            return result
+
+    finally:
+        FORCE=previous_force
 
 
 def accept_proposal(mod,result,find_ini):
     """Commit only classification fields, after validating analyzed inputs."""
     mod=Path(mod).resolve(); proposal=result.get('_proposal')
     if not proposal: raise ValueError('No automatic proposal to accept.')
-    old=read_section(mod,'thicc.json',{})
-    keys=analysis_key(mod,find_ini,old)
-    if keys!=proposal['keys']: raise ValueError('Mod or configuration changed during analysis. Run Force analyze again.')
-    cfg=dict(old); roles={row[0]:row[1] for row in result['parts']}
-    for key,role in [('skin','skin'),('freeze','frozen'),('move','garment')]: cfg[key]=[n for n,r in roles.items() if r==role]
-    cfg['anatomy']=list(result['cfg']['anatomy'])
-    cfg['virtual_subparts']=result['cfg'].get('virtual_subparts',{})
-    # Commit accepted settings and the matching snapshot together. A rejected
-    # proposal never reaches this function. Uncacheable analysis is removed.
-    import copy
-    accepted=copy.deepcopy(result)
-    accepted['cfg'].update(cfg); accepted.pop('_proposal',None)
-    keys=analysis_key(mod,find_ini,cfg)
-    snapshot=wrap(dict(keys=keys,result=accepted,console=proposal['console'],seconds=proposal['seconds'],created_at=time.time(),detection_version=VERSION)) if proposal['cacheable'] else None
-    write_sections(mod,{'thicc.json':cfg,'thicc_analysis_cache.json':snapshot},expected_settings=old,check_settings=True,invalidate_morphology_context=True)
-    result.clear(); result.update(accepted)
-    return result
+    opts=AnalysisOptions(**proposal['options']) if 'options' in proposal else AnalysisOptions()
+    with analysis_options(opts):
+        old=read_section(mod,'thicc.json',{})
+        keys=analysis_key(mod,find_ini,old)
+        if keys!=proposal['keys']: raise ValueError('Mod or configuration changed during analysis. Run Force analyze again.')
+        cfg=dict(old); roles={row[0]:row[1] for row in result['parts']}
+        for key,role in [('skin','skin'),('freeze','frozen'),('move','garment')]: cfg[key]=[n for n,r in roles.items() if r==role]
+        cfg['anatomy']=list(result['cfg']['anatomy'])
+        cfg['virtual_subparts']=result['cfg'].get('virtual_subparts',{})
+        # Commit accepted settings and the matching snapshot together. A rejected
+        # proposal never reaches this function. Uncacheable analysis is removed.
+        import copy
+        accepted=copy.deepcopy(result)
+        accepted['cfg'].update(cfg); accepted.pop('_proposal',None)
+        keys=analysis_key(mod,find_ini,cfg)
+        snapshot=wrap(dict(keys=keys,result=accepted,console=proposal['console'],seconds=proposal['seconds'],created_at=time.time(),detection_version=VERSION)) if proposal['cacheable'] else None
+        from experiment_cache import active, write as write_experiment
+        if active(mod):
+            # An accepted experimental proposal only changes disposable settings.
+            write_sections(mod,{'thicc.json':cfg},expected_settings=old,check_settings=True)
+            if snapshot is not None: write_experiment(mod,'thicc_analysis_cache.json',keys,snapshot)
+        elif not __import__('cache_storage').is_private(mod) and snapshot is not None and proposal.get('context_stage') is not None and result.get('ready'):
+            from morphology_context import publish_analysis
+            publish_analysis(mod,find_ini(str(mod)),opts,old,cfg,snapshot,proposal['context_stage'],accept=True)
+        else:
+            write_sections(mod,{'thicc.json':cfg,'thicc_analysis_cache.json':snapshot},expected_settings=old,check_settings=True,invalidate_morphology_context=True)
+        result.clear(); result.update(accepted)
+        return result

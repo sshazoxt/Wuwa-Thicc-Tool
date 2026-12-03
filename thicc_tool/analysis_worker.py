@@ -5,8 +5,19 @@ if __name__=='__main__':
     try:
         mode=sys.argv[3] if len(sys.argv)>3 else 'diagnose'
         if mode=='diagnose':
+            import argparse
             from detection_cache import diagnose
-            result=diagnose(sys.argv[1],te.run,te.find_ini,force='--force' in sys.argv[4:])
+            from analysis_context import AnalysisOptions, default_detection_mode
+            parser=argparse.ArgumentParser(description='Thicc Tool analysis worker')
+            parser.add_argument('--force',action='store_true')
+            parser.add_argument('--wardrobe',choices=('preserve','automatic'),default=None)
+            parser.add_argument('--analysis-profile',choices=('production','research'),default='production')
+            parser.add_argument('--detection-mode',choices=('fast','full'),default=default_detection_mode())
+            parser.add_argument('--debug',action='store_true')
+            args=parser.parse_args(sys.argv[4:])
+            opts=AnalysisOptions(debug=args.debug,detection_mode=args.detection_mode,analysis_profile=args.analysis_profile)
+            proposal=None if args.wardrobe is None else args.wardrobe=='automatic'
+            result=diagnose(sys.argv[1],te.run,te.find_ini,force=args.force,automatic_proposal=proposal,options=opts)
         elif mode=='dry':
             # Optional reusable baseline for the GUI's Belly-only live requests.
             # Failure to prepare it must never prevent an ordinary Preview.

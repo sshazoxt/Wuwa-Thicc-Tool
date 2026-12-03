@@ -1,10 +1,13 @@
-"""049D: persistent numerical anatomy, not a cache of deformed positions.
+"""049D/059: persistent numerical anatomy, not a cache of deformed positions.
 
 Only trusted local, versioned NPZ data (no pickle). The JSON manifest is the
 commit record. A missing, corrupt or incompatible sidecar is a cache MISS.
 Private experiments never publish to the production cache.
+059 stores only the regional weights and validated axis used by production.
 """
 import hashlib
+import re
+import copy
 import json
 import os
 from pathlib import Path
@@ -14,13 +17,14 @@ import zipfile
 import numpy as np
 import cache_storage as storage
 
-SCHEMA = 2
+SCHEMA = 3
 FIELD = 'morphology_context'
 # These are the exact configuration inputs consumed before field calibration
 # in 049C run() and virtual_subparts.plan(). Unknown future dependencies must
 # be added here when the anatomical preparation pipeline changes.
 ANATOMICAL_SETTINGS = ('skin', 'freeze', 'move', 'anatomy', 'virtual_subparts', 'landmarks')
 REGIONS = ('head', 'torso', 'arm_l', 'arm_r', 'leg_l', 'leg_r')
+PRODUCTION_REGIONS = ('torso', 'leg_l', 'leg_r')
 
 
 def key(mod, ini, cfg, options=None):
@@ -42,11 +46,18 @@ def _seal(meta):
 def _pack(d):
     # Fixed explicit inventory. Never serialize arbitrary objects/locals.
     names=list(d['DRAWS'])
+    profile=d['options'].analysis_profile
+    if profile not in ('production','research'): raise ValueError('Unknown context profile')
+    regions=PRODUCTION_REGIONS if profile=='production' else REGIONS
     arrays={f'face_{i}':np.asarray(d['tris'](n), dtype=np.int64) for i,n in enumerate(names)}
     for n in ('skin_v','skin_core','skin_tri','armw'):
         arrays[n]=np.asarray(d[n])
     if d['rw'] is not None:
-        arrays.update({f'rw_{n}':np.asarray(d['rw'][n]) for n in REGIONS})
+        arrays.update({f'rw_{n}':np.asarray(d['rw'][n]) for n in regions})
+    # The complete graph is still computed and validated by central_bone_axis
+    # before this point. Store the resulting anchors, not a second graph.
+    arrays['central_axis']=np.asarray(d['central_axis'],dtype=np.float64)
+    graph=getattr(d.get('context'),'blend_bone_graph',{})
     meta=dict(names=names, draws={n:list(d['DRAWS'][n]) for n in names},
               child_parent=d['child_parent'], skin=list(d['SKIN']), garments=list(d['GARMENTS']),
               frozen=sorted(d['freeze']), auto_frozen=list(d['auto_frozen']),
@@ -55,8 +66,10 @@ def _pack(d):
               arm_note=d['arm_note'], stickman=d['rw'] is not None,
               anatomy_names=list(d['anatomy_names']),
               effective_anatomy=d['cfg']['anatomy'], virtual_subparts=d['cfg']['virtual_subparts'],
-              central_bone_graph=getattr(d.get('context'), 'blend_bone_graph', {}),
+              profile=profile, central_axis_available=bool(len(arrays['central_axis'])),
+              central_axis_stickman_complete=bool(graph.get('stickman_complete',False)),
               vertices=int(d['N']))
+    if profile=='research': meta['central_bone_graph']=graph
     # Convert NumPy scalar metadata consistently with the existing JSON cache.
     from detection_cache import plain
     return plain(meta), arrays
@@ -92,25 +105,168 @@ def _unpack(meta, z, N):
         if not all(np.isfinite(float(v)) for v in meta[label].values()): raise ValueError('Invalid landmarks')
     if not np.isfinite(meta['height']) or meta['height']<=0: raise ValueError('Invalid height')
     faces={n:_indices(z[f'face_{i}'],N,3) for i,n in enumerate(names)}
-    if not isinstance(meta.get('central_bone_graph'),dict): raise ValueError('Missing central bone graph')
-    out=dict(meta,faces=faces)
+    profile=meta['profile']
+    if profile not in ('production','research'): raise ValueError('Unknown context profile')
+    regions=PRODUCTION_REGIONS if profile=='production' else REGIONS
+    if not isinstance(meta['stickman'],bool): raise ValueError('Invalid Stickman state')
+    expected_arrays={f'face_{i}' for i in range(len(names))}|{'skin_v','skin_core','skin_tri','armw','central_axis'}
+    if meta['stickman']: expected_arrays.update(f'rw_{n}' for n in regions)
+    if set(z)!=expected_arrays: raise ValueError('Invalid context array inventory')
+    axis=z['central_axis']
+    if axis.dtype!=np.dtype(np.float64) or axis.ndim!=2 or axis.shape[1]!=3 or not np.isfinite(axis).all():
+        raise ValueError('Invalid central axis layout')
+    if len(axis)==1 or (len(axis)>1 and not np.all(np.diff(axis[:,2])>0)):
+        raise ValueError('Invalid central axis anchors')
+    if not isinstance(meta['central_axis_available'],bool) or meta['central_axis_available']!=bool(len(axis)):
+        raise ValueError('Invalid central axis availability')
+    if not isinstance(meta['central_axis_stickman_complete'],bool): raise ValueError('Invalid central Stickman state')
+    if profile=='research':
+        if not isinstance(meta.get('central_bone_graph'),dict): raise ValueError('Missing research bone graph')
+        from central_bone_axis import production_axis
+        if not np.array_equal(production_axis(meta['central_bone_graph']),axis):
+            raise ValueError('Research graph and validated axis disagree')
+    elif 'central_bone_graph' in meta:
+        raise ValueError('Unexpected research data in production context')
+    out=dict(meta,faces=faces,central_axis=axis)
     out.update({n:_indices(z[n],N,3 if n=='skin_tri' else None) for n in ('skin_v','skin_core','skin_tri')})
     out['armw']=_weights(z['armw'],N)
-    out['rw']={n:_weights(z[f'rw_{n}'],N) for n in REGIONS} if meta['stickman'] else None
+    out['rw']={n:_weights(z[f'rw_{n}'],N) for n in regions} if meta['stickman'] else None
     return out
+
+
+def restore_axis(context, data):
+    """Restore only an already validated axis; never manufacture a bone graph."""
+    if data['profile']=='research':
+        from central_bone_axis import attach
+        return attach(context,data['central_bone_graph'])
+    context.central_axis=data['central_axis']
+    context.central_axis_available=data['central_axis_available']
+    # Explicitly mark the research inventory as absent, rather than faking
+    # centroids or a graph that could be mistaken for original evidence.
+    context.blend_bone_graph={}
+    context.blend_centroids=[]
+    print('[059] Central axis restored:', '%d validated anchors'%len(context.central_axis) if context.central_axis_available else 'unavailable; original X=0 retained',flush=True)
+    return context.central_axis
+
+
+def _valid_context_file(name):
+    return isinstance(name,str) and (name=='context/anatomy.npz' or
+        re.fullmatch(r'context/anatomy-[0-9a-f]{64}\.npz',name) is not None)
+
+
+def normalized_key(mod, ini, cfg, options):
+    from thicc_edit import DEFAULT_CFG, normalize_legacy_part_names, parse_draws
+    normalized=copy.deepcopy(DEFAULT_CFG)
+    normalized.update(copy.deepcopy(cfg or {}))
+    normalize_legacy_part_names(normalized,parse_draws(str(ini),{},{}))
+    return key(mod,ini,normalized,options)
+
+
+def stage_analysis(mod, d):
+    """Immutable, unreferenced sidecar. No active manifest or settings changes."""
+    if storage.is_private(mod) or d['options'].analysis_profile!='production': return None
+    directory=storage.mod_cache_dir(mod)
+    meta,arrays=_pack(d)
+    _unpack(meta,arrays,d['N'])
+    expected=key(mod,d['ini'],d['context_input_cfg'],d['options'])
+    from source_versions import assert_unchanged
+    version=assert_unchanged()
+    tmp=None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory/'context',prefix='.stage-',suffix='.tmp',delete=False) as f:
+            tmp=Path(f.name); np.savez(f,**arrays); f.flush(); os.fsync(f.fileno())
+        checksum=storage.sha256(tmp); rel='context/anatomy-'+checksum+'.npz'
+        with storage.lock(directory/'.mod.lock'):
+            target=directory/rel
+            if not target.is_file() or storage.sha256(target)!=checksum:
+                os.replace(tmp,target)
+            record=dict(schema=SCHEMA,key=expected,source_application_hash=version['application_hash'],file=rel,size=target.stat().st_size,sha256=checksum,created_at=storage.now(),data=meta)
+            record['integrity']=_seal(record)
+        print('[Context 062] Staged numerical context; active manifest unchanged.',flush=True)
+        return record
+    finally:
+        if tmp is not None: tmp.unlink(missing_ok=True)
+
+
+def publish_analysis(mod, ini, options, old, cfg, wrapper, record, *, accept=False):
+    """Commit settings, full analysis and validated NPZ reference in one JSON replacement.
+
+    Immutable staged files allow failure or cancellation to leave the previous
+    index and its referenced bytes untouched. No numerical data crosses IPC.
+    """
+    if storage.is_private(mod): raise ValueError('Production publication requires a production mod')
+    from source_versions import assert_unchanged
+    version=assert_unchanged()
+    directory=storage.mod_cache_dir(mod)
+    expected=normalized_key(mod,ini,cfg,options)
+    if not isinstance(record,dict) or record.get('schema')!=SCHEMA or record.get('integrity')!=_seal(record):
+        raise ValueError('Invalid staged context record')
+    if record.get('source_application_hash')!=version['application_hash']:
+        raise ValueError('Staged context source changed')
+    staged_key=record['key']
+    if (not accept and staged_key!=expected) or (accept and {k:v for k,v in staged_key.items() if k!='settings_hash'}!={k:v for k,v in expected.items() if k!='settings_hash'}):
+        raise ValueError('Staged context inputs changed')
+    rel=record.get('file'); checksum=record.get('sha256')
+    if not _valid_context_file(rel) or rel!='context/anatomy-'+str(checksum)+'.npz':
+        raise ValueError('Invalid staged sidecar identity')
+    data=record['data']
+    if data['profile']!='production': raise ValueError('Invalid publication profile')
+    if accept:
+        # The accepted parent roles and virtual policies must describe this
+        # exact effective anatomy; only the settings identity may be rekeyed.
+        result=wrapper['payload']['result']
+        if data['effective_anatomy']!=cfg['anatomy'] or data['virtual_subparts']!=cfg['virtual_subparts'] or data['landmarks']!=result['landmarks']:
+            raise ValueError('Accepted anatomy does not match staged context')
+        role_by_leaf={n:r for r,g in [('skin','skin'),('garment','garments'),('frozen','frozen')] for n in data[g]}
+        for row in result['parts']:
+            parent,role=row[:2]
+            if parent in result.get('split_parents',[]):
+                for child in result['subparts'][parent]:
+                    if role_by_leaf.get(child['id'])!=child['role']: raise ValueError('Accepted subpart role mismatch')
+            elif role_by_leaf.get(parent)!=role: raise ValueError('Accepted parent role mismatch')
+    with storage.lock(directory/'.mod.lock'):
+        index_path=directory/'cache.json'; index=storage.read_json(index_path,{})
+        current=index.get('settings',{})
+        if (current!=old if accept else any(current.get(k,{} if k in ('virtual_subparts','landmarks') else [])!=old.get(k,{} if k in ('virtual_subparts','landmarks') else []) for k in ANATOMICAL_SETTINGS)):
+            raise ValueError('Settings changed during context publication')
+        path=directory/rel
+        if not path.is_file() or path.stat().st_size!=record['size'] or storage.sha256(path)!=checksum:
+            raise ValueError('Staged numerical context missing or corrupt')
+        with np.load(path,allow_pickle=False) as z: _unpack(data,z,data['vertices'])
+        committed=dict(record,key=expected); committed['integrity']=_seal(committed)
+        previous=index.get(FIELD,{})
+        if accept: index['settings']=cfg
+        index['analysis']=wrapper
+        index[FIELD]=committed
+        index.pop('morphology_frame',None)
+        storage.atomic_json(index_path,index)
+        # Cleanup only a previously committed sidecar, after publication.
+        old_rel=previous.get('file') if isinstance(previous,dict) else None
+        if _valid_context_file(old_rel) and old_rel!=rel:
+            try: (directory/old_rel).unlink(missing_ok=True)
+            except OSError: pass
+    print('[Context 062] Atomic analysis + numerical context published.',flush=True)
+    return True
 
 
 def _manifest(directory):
     meta=storage.read_json(directory/'cache.json',{}).get(FIELD)
     if not isinstance(meta,dict) or meta.get('schema')!=SCHEMA or meta.get('integrity')!=_seal(meta): return None
-    if meta.get('file')!='context/anatomy.npz': return None
+    if not _valid_context_file(meta.get('file')): return None
     return meta
 
 
-def load(owner, expected, N):
+def _context_directory(owner, expected):
+    from experiment_cache import active, context_directory
+    if active(owner): return context_directory(owner, expected)
     if storage.is_private(owner): return None
+    return storage.mod_cache_dir(owner)
+
+
+def load(owner, expected, N):
     started=time.perf_counter()
-    directory=storage.mod_cache_dir(owner)
+    directory=_context_directory(owner,expected)
+    if directory is None: return None
     try:
         with storage.lock(directory/'.mod.lock'):
             meta=_manifest(directory)
@@ -121,15 +277,17 @@ def load(owner, expected, N):
                 raise ValueError('Context sidecar checksum mismatch')
             with np.load(path,allow_pickle=False) as z:
                 data=_unpack(meta['data'],z,N)
-        print('[Context 049D] HIT: anatomy, Stickman and measurements restored | %.3fs'%(time.perf_counter()-started),flush=True)
+        print('[Context 059] HIT: %s anatomy and measurements restored | %.3fs'%(data['profile'],time.perf_counter()-started),flush=True)
         return data
     except (OSError, ValueError, TypeError, KeyError, EOFError, RuntimeError, zipfile.BadZipFile) as exc:
         print('[Context 049D] MISS: '+str(exc),flush=True); return None
 
 
 def save(mod, expected, d):
-    if storage.is_private(mod): return False
-    started=time.perf_counter(); directory=storage.mod_cache_dir(mod)
+    from experiment_cache import active
+    if d['options'].analysis_profile!='production' and not active(mod): return False
+    started=time.perf_counter(); directory=_context_directory(mod,expected)
+    if directory is None: return False
     tmp=None
     try:
         meta, arrays=_pack(d)
@@ -152,7 +310,7 @@ def save(mod, expected, d):
             index.pop('morphology_frame',None)
             os.replace(tmp,path)
             storage.atomic_json(directory/'cache.json',index)
-        print('[Context 049D] Saved anatomical context | %.3fs | %.2f MB'%(time.perf_counter()-started,record['size']/1e6),flush=True)
+        print('[Context 059] Saved %s context | %.3fs | %.2f MB'%(meta['profile'],time.perf_counter()-started,record['size']/1e6),flush=True)
         return True
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
         print('[Context 049D] Not saved: '+str(exc),flush=True); return False
@@ -232,8 +390,8 @@ def _frame_parent(directory, expected):
 
 
 def load_frame(owner, expected):
-    if storage.is_private(owner): return None
-    directory=storage.mod_cache_dir(owner)
+    directory=_context_directory(owner,expected)
+    if directory is None: return None
     started=time.perf_counter()
     try:
         with storage.lock(directory/'.mod.lock'):
@@ -251,8 +409,8 @@ def load_frame(owner, expected):
 
 
 def save_frame(mod, expected, axis, roots, virtual):
-    if storage.is_private(mod): return False
-    directory=storage.mod_cache_dir(mod); tmp=None
+    directory=_context_directory(mod,expected); tmp=None
+    if directory is None: return False
     try:
         groups,arrays=_frame_arrays(axis,roots,virtual)
         _read_frame(groups,arrays)

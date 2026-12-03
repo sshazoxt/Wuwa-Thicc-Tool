@@ -142,6 +142,8 @@ def label_bones(P, bi, bw, H, vertex_mask=None, triangles=None, *, reconstructed
         Boolean mask selecting anatomical vertices.
         Excludes hair/accessories from bone centroid and graph analysis.
     """
+    from analysis_context import AnalysisOptions
+    diagnostics = AnalysisOptions().analysis_profile == "research"
 
     
     if vertex_mask is not None:
@@ -197,59 +199,60 @@ def label_bones(P, bi, bw, H, vertex_mask=None, triangles=None, *, reconstructed
     reach = np.array([b in dist for b in bones])
     
     
-    # Diagnostic: graph connectivity and upper bone candidates.
-    unseen = set(G)
-    components = []
+    if diagnostics:
+        # Diagnostic: graph connectivity and upper bone candidates.
+        unseen = set(G)
+        components = []
 
-    while unseen:
-        start = unseen.pop()
-        stack = [start]
-        group = [start]
+        while unseen:
+            start = unseen.pop()
+            stack = [start]
+            group = [start]
 
-        while stack:
-            u = stack.pop()
+            while stack:
+                u = stack.pop()
 
-            for v, _ in G[u]:
-                if v in unseen:
-                    unseen.remove(v)
-                    stack.append(v)
-                    group.append(v)
+                for v, _ in G[u]:
+                    if v in unseen:
+                        unseen.remove(v)
+                        stack.append(v)
+                        group.append(v)
 
-        components.append(group)
+            components.append(group)
 
-    components.sort(key=len, reverse=True)
+        components.sort(key=len, reverse=True)
 
-    print("\n===== MESH SKELETON CONNECTIVITY =====")
-    print("Graph bones:", len(G))
-    print("Connected components:", len(components))
+        print("\n===== MESH SKELETON CONNECTIVITY =====")
+        print("Graph bones:", len(G))
+        print("Connected components:", len(components))
 
-    for i, group in enumerate(components[:10]):
-        ids = np.asarray(group, dtype=int)
-        top = ids[np.argmax(C[ids, 2])]
+        for i, group in enumerate(components[:10]):
+            ids = np.asarray(group, dtype=int)
+            top = ids[np.argmax(C[ids, 2])]
 
-        print(
-            f"Component {i}: bones={len(group)} "
-            f"top_bone={top} "
-            f"top_xyz={C[top].round(2)} "
-            f"pelvis_connected={pelvis in group}"
-        )
+            print(
+                f"Component {i}: bones={len(group)} "
+                f"top_bone={top} "
+                f"top_xyz={C[top].round(2)} "
+                f"pelvis_connected={pelvis in group}"
+            )
 
-    top_ids = np.argsort(C[bones, 2])[-20:][::-1]
+        top_ids = np.argsort(C[bones, 2])[-20:][::-1]
 
-    print("\nTop 20 bone centroids:")
+        print("\nTop 20 bone centroids:")
 
-    for j in top_ids:
-        b = int(bones[j])
+        for j in top_ids:
+            b = int(bones[j])
 
-        print(
-            f"bone={b:4d} "
-            f"XYZ={C[b].round(2)} "
-            f"weight={W[b]:.1f} "
-            f"degree={len(G[b])} "
-            f"reachable={b in dist}"
-        )
+            print(
+                f"bone={b:4d} "
+                f"XYZ={C[b].round(2)} "
+                f"weight={W[b]:.1f} "
+                f"degree={len(G[b])} "
+                f"reachable={b in dist}"
+            )
 
-    print("===== END CONNECTIVITY =====\n")
+        print("===== END CONNECTIVITY =====\n")
 
 
     def best(mask, s):
@@ -330,54 +333,55 @@ def label_bones(P, bi, bw, H, vertex_mask=None, triangles=None, *, reconstructed
     region = {}
 
 
-    # Identify the last bone shared by both legs.
-    right = paths.get("foot_r", [])
-    left = paths.get("foot_l", [])
+    if diagnostics:
+        # Identify the last bone shared by both legs.
+        right = paths.get("foot_r", [])
+        left = paths.get("foot_l", [])
 
-    common = []
-    for br, bl in zip(right, left):
-        if br != bl:
-            break
-        common.append(br)
+        common = []
+        for br, bl in zip(right, left):
+            if br != bl:
+                break
+            common.append(br)
 
-    pelvis_branch = common[-1] if common else None
+        pelvis_branch = common[-1] if common else None
 
-    right_start = (
-        right[len(common)]
-        if len(right) > len(common) else None
-    )
-
-    left_start = (
-        left[len(common)]
-        if len(left) > len(common) else None
-    )
-
-    print("\n===== PELVIS / LEG BRANCH DIAGNOSTIC =====")
-    print("Selected pelvis:", pelvis)
-    print("Common path:", common)
-    print("Last common bone:", pelvis_branch)
-    print("Right leg start:", right_start)
-    print("Left leg start:", left_start)
-
-    for b in common:
-        print(
-            f"  common {b}: "
-            f"XYZ={C[b].round(2)} "
-            f"Z/H={C[b, 2] / H:.3f}"
+        right_start = (
+            right[len(common)]
+            if len(right) > len(common) else None
         )
 
-    for name, b in (
-        ("right", right_start),
-        ("left", left_start),
-    ):
-        if b is not None:
+        left_start = (
+            left[len(common)]
+            if len(left) > len(common) else None
+        )
+
+        print("\n===== PELVIS / LEG BRANCH DIAGNOSTIC =====")
+        print("Selected pelvis:", pelvis)
+        print("Common path:", common)
+        print("Last common bone:", pelvis_branch)
+        print("Right leg start:", right_start)
+        print("Left leg start:", left_start)
+
+        for b in common:
             print(
-                f"  {name} start {b}: "
+                f"  common {b}: "
                 f"XYZ={C[b].round(2)} "
                 f"Z/H={C[b, 2] / H:.3f}"
             )
 
-    print("===== END BRANCH DIAGNOSTIC =====\n")
+        for name, b in (
+            ("right", right_start),
+            ("left", left_start),
+        ):
+            if b is not None:
+                print(
+                    f"  {name} start {b}: "
+                    f"XYZ={C[b].round(2)} "
+                    f"Z/H={C[b, 2] / H:.3f}"
+                )
+
+        print("===== END BRANCH DIAGNOSTIC =====\n")
     region = {}
 
     def branch(own, others):
@@ -387,74 +391,75 @@ def label_bones(P, bi, bw, H, vertex_mask=None, triangles=None, *, reconstructed
         return [b for b in own if b not in o]
     
         # Diagnostic: inspect why the head branch may be empty.
-    print("\n===== HEAD PATH DIAGNOSTIC =====")
-    print(f"H={H:.2f}")
-    print(f"Head seed threshold={0.80 * H:.2f}")
-    print(f"Head region threshold={0.78 * H:.2f}")
-    print("Seeds:", seeds)
+    if diagnostics:
+        print("\n===== HEAD PATH DIAGNOSTIC =====")
+        print(f"H={H:.2f}")
+        print(f"Head seed threshold={0.80 * H:.2f}")
+        print(f"Head region threshold={0.78 * H:.2f}")
+        print("Seeds:", seeds)
 
-    # All reachable bones high enough to be head candidates.
-    head_candidates = [
-        int(b) for b in bones
-        if int(b) in dist and C[int(b), 2] > 0.80 * H
-    ]
+        # All reachable bones high enough to be head candidates.
+        head_candidates = [
+            int(b) for b in bones
+            if int(b) in dist and C[int(b), 2] > 0.80 * H
+        ]
 
-    head_candidates.sort(
-        key=lambda b: C[b, 2],
-        reverse=True
-    )
-
-    print("\nReachable head candidates:")
-
-    for b in head_candidates:
-        print(
-            f"  bone={b:4d} "
-            f"XYZ={C[b].round(2)} "
-            f"weight={W[b]:.1f} "
-            f"degree={len(G[b])}"
+        head_candidates.sort(
+            key=lambda b: C[b, 2],
+            reverse=True
         )
 
-    # Inspect head and arm paths.
-    for key in ("head", "hand_r", "hand_l"):
-        if key in paths:
-            p = paths[key]
-            print(f"\n{key}: length={len(p)}")
-            print("  path:", p)
+        print("\nReachable head candidates:")
+
+        for b in head_candidates:
             print(
-                "  high bones:",
-                [b for b in p if C[b, 2] > 0.78 * H]
+                f"  bone={b:4d} "
+                f"XYZ={C[b].round(2)} "
+                f"weight={W[b]:.1f} "
+                f"degree={len(G[b])}"
             )
-        else:
-            print(f"\n{key}: NO PATH")
 
-    # Reproduce the exact head-branch filtering.
-    head_path = paths.get("head", [])
-    arm_paths = [
-        paths[k]
-        for k in ("hand_r", "hand_l")
-        if k in paths
-    ]
+        # Inspect head and arm paths.
+        for key in ("head", "hand_r", "hand_l"):
+            if key in paths:
+                p = paths[key]
+                print(f"\n{key}: length={len(p)}")
+                print("  path:", p)
+                print(
+                    "  high bones:",
+                    [b for b in p if C[b, 2] > 0.78 * H]
+                )
+            else:
+                print(f"\n{key}: NO PATH")
 
-    arm_union = set()
-    for p in arm_paths:
-        arm_union.update(p)
+        # Reproduce the exact head-branch filtering.
+        head_path = paths.get("head", [])
+        arm_paths = [
+            paths[k]
+            for k in ("hand_r", "hand_l")
+            if k in paths
+        ]
 
-    head_overlap = sorted(set(head_path) & arm_union)
-    head_remaining = [
-        b for b in head_path
-        if b not in arm_union
-    ]
+        arm_union = set()
+        for p in arm_paths:
+            arm_union.update(p)
 
-    head_above_threshold = [
-        b for b in head_remaining
-        if C[b, 2] > 0.78 * H
-    ]
+        head_overlap = sorted(set(head_path) & arm_union)
+        head_remaining = [
+            b for b in head_path
+            if b not in arm_union
+        ]
 
-    print("\nHead/arm overlap:", head_overlap)
-    print("Head branch remaining:", head_remaining)
-    print("Head branch above threshold:", head_above_threshold)
+        head_above_threshold = [
+            b for b in head_remaining
+            if C[b, 2] > 0.78 * H
+        ]
 
-    print("===== END HEAD PATH DIAGNOSTIC =====\n")
+        print("\nHead/arm overlap:", head_overlap)
+        print("Head branch remaining:", head_remaining)
+        print("Head branch above threshold:", head_above_threshold)
+
+        print("===== END HEAD PATH DIAGNOSTIC =====\n")
 
     
     # Track the origin of every bone label without changing classification.
@@ -464,10 +469,11 @@ def label_bones(P, bi, bw, H, vertex_mask=None, triangles=None, *, reconstructed
     def set_direct(b, label, rule):
         b = int(b)
         region[b] = label
-        region_origin[b] = {
-            "stage": "direct",
-            "rule": rule,
-        }
+        if diagnostics:
+            region_origin[b] = {
+                "stage": "direct",
+                "rule": rule,
+            }
 
     # Direct leg classification.
     if "foot_r" in paths and "foot_l" in paths:
@@ -542,10 +548,11 @@ def label_bones(P, bi, bw, H, vertex_mask=None, triangles=None, *, reconstructed
             if b not in region:
                 set_direct(b, "head", "exclusive_head_branch")
 
-        print("[Stickman] Exclusive head branch:", head_branch)
-        print("[Stickman] Shared head path:", [
-            b for b in head_path if b in shared
-        ])
+        if diagnostics:
+            print("[Stickman] Exclusive head branch:", head_branch)
+            print("[Stickman] Shared head path:", [
+                b for b in head_path if b in shared
+            ])
 
     # Inherit the nearest labelled ancestor in the pelvis tree.
     for b in bones:
@@ -569,11 +576,12 @@ def label_bones(P, bi, bw, H, vertex_mask=None, triangles=None, *, reconstructed
         for depth, x in enumerate(chain, start=1):
             if x not in region:
                 region[x] = lab
-                region_origin[x] = {
-                    "stage": "ancestor" if t is not None else "default_torso",
-                    "source_bone": int(t) if t is not None else None,
-                    "depth": depth,
-                }
+                if diagnostics:
+                    region_origin[x] = {
+                        "stage": "ancestor" if t is not None else "default_torso",
+                        "source_bone": int(t) if t is not None else None,
+                        "depth": depth,
+                    }
 
     # Unreachable bones: preserve nearest labelled centroid assignment.
     lab_b = np.array([b for b in region])
@@ -587,83 +595,85 @@ def label_bones(P, bi, bw, H, vertex_mask=None, triangles=None, *, reconstructed
             source = int(lab_b[j])
 
             region[b] = region[source]
-            region_origin[b] = {
-                "stage": "proximity",
-                "source_bone": source,
-                "distance": float(distances[j]),
-            }
+            if diagnostics:
+                region_origin[b] = {
+                    "stage": "proximity",
+                    "source_bone": source,
+                    "distance": float(distances[j]),
+                }
 
-    # Provenance diagnostic.
-    print("\n===== CLASSIFICATION PROVENANCE =====")
+    if diagnostics:
+        # Provenance diagnostic.
+        print("\n===== CLASSIFICATION PROVENANCE =====")
 
-    stages = ("direct", "ancestor", "default_torso", "proximity")
+        stages = ("direct", "ancestor", "default_torso", "proximity")
 
-    for label in ("head", "torso", "arm_l", "arm_r", "leg_l", "leg_r"):
-        ids = sorted(
-            b for b, r in region.items()
-            if r == label
-        )
-
-        if not ids:
-            continue
-
-        print(f"\n{label}: {len(ids)} bones")
-
-        for stage in stages:
-            count = sum(
-                region_origin.get(b, {}).get("stage") == stage
-                for b in ids
+        for label in ("head", "torso", "arm_l", "arm_r", "leg_l", "leg_r"):
+            ids = sorted(
+                b for b, r in region.items()
+                if r == label
             )
-            if count:
-                print(f"  {stage}: {count}")
 
-        # Show every head bone with its classification origin.
-        if label == "head":
-            print("  -- bone details --")
+            if not ids:
+                continue
 
-            for b in sorted(ids, key=lambda k: C[k, 2], reverse=True):
-                src = region_origin.get(b, {})
-                stage = src.get("stage", "unknown")
+            print(f"\n{label}: {len(ids)} bones")
 
-                if stage == "direct":
-                    detail = src.get("rule", "")
-                elif stage == "ancestor":
-                    detail = (
-                        f"ancestor={src.get('source_bone')} "
-                        f"depth={src.get('depth')}"
-                    )
-                elif stage == "proximity":
-                    detail = (
-                        f"nearest={src.get('source_bone')} "
-                        f"distance={src.get('distance', 0):.2f}"
-                    )
-                else:
-                    detail = ""
-
-                parent = par.get(b)
-
-                if parent is not None:
-                    parent_info = (
-                        f"parent={parent} "
-                        f"parent_XYZ={C[parent].round(2)}"
-                    )
-                else:
-                    parent_info = "parent=None"
-
-                print(
-                    f"    bone={b:3d} "
-                    f"XYZ={C[b].round(2)} "
-                    f"weight={W[b]:.1f} "
-                    f"reachable={b in dist} "
-                    f"{parent_info} "
-                    f"origin={stage} {detail}"
+            for stage in stages:
+                count = sum(
+                    region_origin.get(b, {}).get("stage") == stage
+                    for b in ids
                 )
+                if count:
+                    print(f"  {stage}: {count}")
 
-    print("\n===== END CLASSIFICATION PROVENANCE =====")
+            # Show every head bone with its classification origin.
+            if label == "head":
+                print("  -- bone details --")
+
+                for b in sorted(ids, key=lambda k: C[k, 2], reverse=True):
+                    src = region_origin.get(b, {})
+                    stage = src.get("stage", "unknown")
+
+                    if stage == "direct":
+                        detail = src.get("rule", "")
+                    elif stage == "ancestor":
+                        detail = (
+                            f"ancestor={src.get('source_bone')} "
+                            f"depth={src.get('depth')}"
+                        )
+                    elif stage == "proximity":
+                        detail = (
+                            f"nearest={src.get('source_bone')} "
+                            f"distance={src.get('distance', 0):.2f}"
+                        )
+                    else:
+                        detail = ""
+
+                    parent = par.get(b)
+
+                    if parent is not None:
+                        parent_info = (
+                            f"parent={parent} "
+                            f"parent_XYZ={C[parent].round(2)}"
+                        )
+                    else:
+                        parent_info = "parent=None"
+
+                    print(
+                        f"    bone={b:3d} "
+                        f"XYZ={C[b].round(2)} "
+                        f"weight={W[b]:.1f} "
+                        f"reachable={b in dist} "
+                        f"{parent_info} "
+                        f"origin={stage} {detail}"
+                    )
+
+        print("\n===== END CLASSIFICATION PROVENANCE =====")
 
 
 
-    print("\n===== END HEAD / TORSO CLASSIFICATION =====")
+        print("\n===== END HEAD / TORSO CLASSIFICATION =====")
     
     return region, dict(
         seeds=seeds,

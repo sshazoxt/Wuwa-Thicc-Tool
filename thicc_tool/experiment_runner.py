@@ -65,5 +65,14 @@ def experiment_tooltip(path):
     if 'writes' in info: lines.append('Mod writes: ' + ('Explicit Apply only' if info['writes'] else 'No'))
     try: lines.append('Parameter source: '+parameter_source(info))
     except ValueError as exc: lines.append(str(exc))
+    if 'analysis' in info:
+        from experiment_analysis import policy_from_metadata
+        try:
+            policy=policy_from_metadata(info); opts=policy.options
+            lines.append('Analysis: %s / %s / %s | Debug: %s | Wardrobe: %s | Persistent cache: %s' %
+                         (opts.analysis_profile, policy.action, opts.effective_detection_mode,
+                          opts.debug, policy.wardrobe_policy, policy.persistent_cache))
+        except ValueError as exc:
+            lines.append('Invalid analysis policy: '+str(exc))
     lines.append('Parameters: '+str(info.get('parameters','Script-defined protocol; no live GUI input unless explicitly requested.')))
     return '\n'.join(lines)
