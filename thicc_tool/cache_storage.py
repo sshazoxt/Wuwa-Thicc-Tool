@@ -148,10 +148,12 @@ def atomic_json(path, data):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     tmp = None
     try:
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+        # 071F: Experiment 94 variant C. Compact UTF-8, one buffered write.
+        payload = json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+        with tempfile.NamedTemporaryFile(mode='wb', dir=path.parent,
                                          prefix='.thicc-', suffix='.tmp', delete=False) as stream:
             tmp = Path(stream.name)
-            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write(payload)
             stream.flush(); os.fsync(stream.fileno())
         os.replace(tmp, path)
     finally:

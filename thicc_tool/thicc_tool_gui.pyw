@@ -84,8 +84,8 @@ class Table(QTableWidget):
     def selection(self): return sorted({i.row() for i in self.selectedIndexes() if not self.isRowHidden(i.row())})
     def get_children(self): return list(range(self.rowCount()))
     def delete(self,*a): self.setRowCount(0)
-    def insert(self,*a,text,values,tags):
-        r=self.rowCount(); self.insertRow(r)
+    def insert(self,*a,text,values,tags,row=None):
+        r=self.rowCount() if row is None else row; self.insertRow(r)
         for c,v in enumerate((text,*values)): self.setItem(r,c,QTableWidgetItem(str(v)))
         self.item(r,tags=tags)
     def item(self,r,which=None,tags=None):
@@ -182,7 +182,7 @@ class App(QMainWindow):
         left=QWidget(); left.setObjectName("workspacePanel"); ll=QVBoxLayout(left); ll.setContentsMargins(12,12,12,12); ll.setSpacing(8); wardrobe_title=QLabel("Wardrobe"); wardrobe_title.setObjectName("sectionHeading"); ll.addWidget(wardrobe_title)
         warning=QLabel('Weighted automatic classification (002). Hover over Role for score and evidence; review in 3D.'); warning.setWordWrap(True); warning.setObjectName('warning'); ll.addWidget(warning)
         self.cache_note=QLabel(''); self.cache_note.setWordWrap(True); self.cache_note.hide(); ll.addWidget(self.cache_note); self.mod.w.textChanged.connect(lambda _:self.cache_note.hide())
-        self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(); self._virtual_hidden=set(); self._virtual_base_roles={}
+        self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(); self._virtual_hidden=set(); self._virtual_base_roles={}; self._virtual_specs={}; self._virtual_roles={}; self._virtual_labels={}
         self.tree=Table(); ll.addWidget(self.tree,1); self.tree.cellDoubleClicked.connect(self.part_double_clicked); self.tree.cellClicked.connect(self.visibility_clicked); self.tree.horizontalHeaderItem(0).setToolTip("Double-click a Part to view its geometry"); self.tree.horizontalHeaderItem(1).setToolTip("Double-click a Label to rename it")
         row=QHBoxLayout(); ll.addLayout(row)
         for k in ROLES: button(row,ROLES[k],lambda k=k:self.set_role(k))
@@ -505,26 +505,43 @@ class App(QMainWindow):
     def _virtual_parent_row(self,parent):
         return next((i for i in self.tree.get_children() if self.tree.item(i,'text')==parent),None)
 
+    def _virtual_materialize(self,parent,pr):
+        # The full island metadata already exists; allocate Qt cells only on request.
+        for offset,c in enumerate(self._virtual_specs.get(parent,()),1):
+            key=c['id']; role=self._virtual_roles[key]; row=pr+offset
+            self.tree.insert('', 'end', text='    Island %03d'%c['number'],
+                values=(self._virtual_labels.get(key,''),'Hidden' if key in self._virtual_hidden else 'Visible',ROLES[role], 'Yes' if key in self.anatomy else 'No',c.get('region') or '-',f"{c['zmin']:.1f}",f"{c['zmax']:.1f}",c['vertices']),tags=(role,),row=row)
+            self.tree.item(row,0).setData(Qt.ItemDataRole.UserRole,key)
+            self.tree.item(row,0).setToolTip(key+' | '+c['classification']+' | Show/Hide: viewer only')
+            self.tree.item(row,2).setToolTip('Click to show/hide in the 3D viewer only')
+            self.tree.item(row,3).setToolTip('Virtual subpart: '+c['classification']+' (anatomical candidate, not a material score).')
+
     def _virtual_expand(self,parent):
-        rows=self._virtual_rows(parent)
-        if not rows:return
-        show=self.tree.isRowHidden(rows[0])
-        self.tree.clearSelection()
-        for row in rows:self.tree.setRowHidden(row,not show)
+        if self.busy:return
         pr=self._virtual_parent_row(parent)
-        if pr is not None:
+        if pr is None or not self._virtual_groups.get(parent):return
+        started=time.monotonic()
+        rows=self._virtual_rows(parent); show=not rows
+        self.tree.clearSelection()
+        updates=self.tree.updatesEnabled(); self.tree.setUpdatesEnabled(False)
+        try:
+            if show:self._virtual_materialize(parent,pr)
+            else:
+                for row in reversed(rows):self.tree.removeRow(row)
             self.tree.selectRow(pr)
             b=self.tree.cellWidget(pr,9)
             if b is not None:b.setToolTip(('Collapse' if show else 'Expand')+' virtual subparts')
+        finally:self.tree.setUpdatesEnabled(updates)
+        self.say('[Wardrobe 073] %s | %s | islands=%d | %.3f s\n'%('Expanded' if show else 'Collapsed',parent,len(self._virtual_groups[parent]),time.monotonic()-started))
 
     def _virtual_summary(self,parent):
-        rows=self._virtual_rows(parent); pr=self._virtual_parent_row(parent)
-        if pr is None or not rows:return
-        roles={self.tree.set(i,'role') for i in rows}
-        anatomy=[self.tree.item(i,'text') in self.anatomy for i in rows]
-        self.tree.set(pr,'role',next(iter(roles)) if len(roles)==1 else 'Mixed')
+        ids=self._virtual_groups.get(parent,()); pr=self._virtual_parent_row(parent)
+        if pr is None or not ids:return
+        roles={self._virtual_roles[key] for key in ids}
+        anatomy=[key in self.anatomy for key in ids]
+        self.tree.set(pr,'role',ROLES[next(iter(roles))] if len(roles)==1 else 'Mixed')
         if len(roles)==1:
-            self._virtual_base_roles[parent]=ROLE_KEYS[next(iter(roles))]
+            self._virtual_base_roles[parent]=next(iter(roles))
             self.tree.item(pr,tags=(self._virtual_base_roles[parent],))
         self.tree.set(pr,'anatomy','Yes' if all(anatomy) else 'Partial' if any(anatomy) else 'No')
         if any(anatomy):self.anatomy.add(parent)
@@ -630,6 +647,8 @@ class App(QMainWindow):
         started=time.monotonic()
         try:
             self.initialize_viewer()
+            from viewer_diagnostics import get_probe
+            get_probe(self).attach(self.plot)
             self.viewer_status.setText('3D engine: ready — select a part to view.')
             self.say(f'[Viewer] Startup warm-up ready in {time.monotonic()-started:.2f} s.\n')
         except Exception:
@@ -638,27 +657,43 @@ class App(QMainWindow):
         finally:self.busy=False
 
     def show_full_body(self,live=False,live_started=None,operation_started=None):
+        viewer_started=time.monotonic()
         if not self.analysis or not self.tree.rowCount() or self.tree.item(0,'text')!=FULL_BODY:
             if operation_started is not None: self._morphology_elapsed(operation_started,False)
             return
-        self.tree.clearSelection(); self.tree.selectRow(0); self.view3d(live=live,live_started=live_started,operation_started=operation_started)
+        self.tree.clearSelection(); self.tree.selectRow(0); self.view3d(live=live,live_started=live_started,operation_started=operation_started,_viewer_started=viewer_started)
 
-    def view3d(self,live=False,live_started=None,operation_started=None):
+    def view3d(self,live=False,live_started=None,operation_started=None,_viewer_started=None):
+        total_started=time.monotonic() if _viewer_started is None else _viewer_started
         if not live: self._stop_live()
         if self.busy:return
         if not self.analysis or self.analyzed_mod!=os.path.abspath(self.mod.get()): return messagebox.showinfo('Viewer','Analyze the mod first.')
         names=[self.tree.item(i,'text') for i in self.tree.selection()]
-        if FULL_BODY in names:
-            from anatomical_reconstruction import reconstruct
+        full_body=FULL_BODY in names
+        if full_body:
+            self.say('[Viewer 071] Full Body requested.\n')
             try:
-                meta={}; te.parse_draws(self.analysis['ini'],metadata=meta)
-                reference=reconstruct(self.analysis['ini'],meta)
+                from viewer_full_body import resolve
+                reference,self._full_body_resolution_cache,profile=resolve(
+                    self.analysis['ini'],te.parse_draws,getattr(self,'_full_body_resolution_cache',None))
                 names=reference['active']
-                self.say('[Full Body] %d resolved default draws; %d unknown.\n'%(len(names),len(reference['uncertain'])))
+                self.say('[Full Body] %d resolved default draws; %d unknown; %d duplicate ranges skipped.\n'%(len(names),len(reference['uncertain']),len(reference['duplicates'])))
+                self.say('[Viewer 071] Resolution cache: %s | INI fingerprint: %.3f s | parsing: %.3f s | reconstruction: %.3f s\n'%('HIT' if profile['hit'] else 'MISS',profile['fingerprint'],profile['parsing'],profile['reconstruction']))
+                if not profile['hit']:
+                    for component,layout in reference['layouts'].items():
+                        self.say('[Full Body 071] Inferred primary pass %s: %s\n'%(component,layout))
+                    for name in reference['uncertain']:
+                        self.say('[Full Body 071] Unresolved draw: '+name+'\n')
+                    for note in reference['notes']:
+                        self.say('[Full Body 071] '+note+'\n')
             except Exception as e:
-                self.say('[Full Body] '+str(e)+'\n'); return
+                self.say('[Full Body] '+str(e)+'\n')
+                self.say('[Viewer 071] TOTAL (resolution failed): %.3f s\n'%(time.monotonic()-total_started))
+                return
         names=self._virtual_view_names(names)
-        if not names:return messagebox.showinfo('Viewer','No visible selected parts.')
+        if not names:
+            if full_body:self.say('[Viewer 071] TOTAL (no visible geometry): %.3f s\n'%(time.monotonic()-total_started))
+            return messagebox.showinfo('Viewer','No visible selected parts.')
         if not live: self.busy=True
         generation=self._live_generation
         mod=self.analyzed_mod; ini=self.analysis['ini']; wire=self.wire.get(); mode=self.viewer_mode.get(); preview=self.preview_positions if mode in ('Preview','Comparison','Displacement') else None
@@ -668,14 +703,22 @@ class App(QMainWindow):
         self.viewer_status.setText('3D engine: loading geometry…')
         self.say('\n[Viewer] Loading geometry…\n')
         started=time.monotonic()
+        if full_body:self.say('[Viewer 071] Before geometry: %.3f s | selected parts: %d\n'%(started-total_started,len(names)))
         def load():
             if live and (self.busy or generation!=self._live_generation or self._closing): return
             if live and live_started is not None and time.monotonic()-live_started>=2.0:
                 self.live_check.setChecked(False); self.live_status.setText('Live >2 s — use Preview'); self.say('[Live] Display deadline exceeded before rendering.\n'); return
+            from viewer_diagnostics import get_probe, call
+            probe=get_probe(self)
+            diagnostic=probe.begin('Full Body' if full_body else 'Selected parts')
+            diagnostic['start']=total_started
             rendered=False
+            load_started=time.monotonic()
             try:
                 # Retry initialization only if startup warm-up failed.
-                self.initialize_viewer()
+                call(diagnostic,'initialize_viewer',self.initialize_viewer)
+                probe.attach(self.plot)
+                initialized=time.monotonic()
                 view_key=(mod,ini,tuple(names),wire)
                 same_view=self._viewer_has_geometry and getattr(self,"_view_key",None)==view_key
                 camera=self.plot.camera_position if same_view else None
@@ -685,15 +728,21 @@ class App(QMainWindow):
                     from viewer3d import update_preview
                     update_preview(self._view_meshes,preview)
                 else:
-                    self._view_meshes=self._populate_viewer(self.plot,mod,ini,names,wire=wire,mode=mode,preview_positions=preview)
+                    self._view_meshes=self._populate_viewer(self.plot,mod,ini,names,wire=wire,mode=mode,preview_positions=preview,diagnostic=diagnostic)
                 self._view_key=view_key
                 self._viewer_has_geometry=True
                 if camera is not None:
                     self.plot.camera_position=camera
                     self.plot.camera.parallel_projection,self.plot.camera.parallel_scale,self.plot.camera.view_angle=projection
-                self.plot.render()
+                render_started=time.monotonic()
+                call(diagnostic,'plot.render call',self.plot.render)
+                finished=time.monotonic()
                 rendered=True
-                elapsed=time.monotonic()-started
+                elapsed=finished-total_started
+                if full_body:
+                    self.say('[Viewer 071] Queue: %.3f s | initialization: %.3f s | geometry/actors: %.3f s | final render: %.3f s\n'%(load_started-started,initialized-load_started,render_started-initialized,finished-render_started))
+                    self.say('[Viewer 071] TOTAL: %.3f s\n'%elapsed)
+                    self.say('[Patch 071] Full Body Viewer Profiling completed.\n')
                 self.viewer_status.setText(f'3D engine: ready | {elapsed:.2f} s')
                 self.say(f'[Viewer] Ready in {elapsed:.2f} s.\n')
                 if live and live_started is not None:
@@ -705,10 +754,12 @@ class App(QMainWindow):
             except Exception:
                 self.viewer_status.setText('3D engine: error — check diagnostic log.')
                 self.say('\n[Viewer] '+traceback.format_exc())
+                if full_body:self.say('[Viewer 071] TOTAL (render failed): %.3f s\n'%(time.monotonic()-total_started))
                 if live:
                     self.live_check.setChecked(False); self.live_status.setText('Live viewer error')
                 else: messagebox.showerror('Viewer','Could not display geometry. Check the log.')
             finally:
+                probe.finish(diagnostic,rendered)
                 if not live: self.busy=False
                 if operation_started is not None: self._morphology_elapsed(operation_started,rendered)
         QTimer.singleShot(50,load)
@@ -885,10 +936,17 @@ class App(QMainWindow):
             if j['proc'].returncode:raise RuntimeError(j['tail'])
             from source_versions import assert_unchanged
             assert_unchanged()
+            _diag_post=time.monotonic()
             with open(j['result'],'rb') as f:res=pickle.load(f)
+            self.say('[Viewer 072] Worker result unpickle: %.3f s\n'%(time.monotonic()-_diag_post))
             if j['done']:
+                _diag_done=time.monotonic()
                 accepted=j['done'](res)
-                if j['mode']=='diagnose' and accepted is not False: self.analysis_completed(res,j['mod'])
+                self.say('[Viewer 072] Result adoption / Wardrobe callback: %.3f s\n'%(time.monotonic()-_diag_done))
+                if j['mode']=='diagnose' and accepted is not False:
+                    _diag_done=time.monotonic()
+                    self.analysis_completed(res,j['mod'])
+                    self.say('[Viewer 072] analysis_completed callback: %.3f s\n'%(time.monotonic()-_diag_done))
             else:
                 if j['mode'] in ('dry','write'):
                     worker_start=j.get('worker_started',j['start'])
@@ -1133,6 +1191,19 @@ class App(QMainWindow):
         self.workspace_tabs.setCurrentIndex(0)  # Wardrobe is always the startup page.
         self.apply_preset()
 
+    def startup_auto_analysis(self):
+        if self._closing or self.busy or self.analysis is not None:
+            return
+        mod=self.mod.get().strip()
+        if not mod:
+            return
+        if not self.valid_folder(mod):
+            self.say('[Startup 074] Saved mod unavailable; automatic analysis skipped.\n')
+            return
+        self.say('[Startup 074] Restoring last mod through normal Analyze (cache preferred).\n')
+        self.say('[Patch 074] Startup Auto-Analysis & Proposal Optimization completed.\n')
+        self.analyze(save_current=False,force=False)
+
     def _save_settings(self):
         try:
             json.dump({"last_mod": self.mod.get(), "library": self.library, "library_last_dir": self.library_last_dir, "workspace_sizes": self.workspace_split.sizes(), "vertical_sizes": self.vertical_split.sizes(), "console_collapsed": self.console_toggle.isChecked(), "theme": self.theme_mode}, open(SETTINGS, "w", encoding="utf-8"))
@@ -1265,8 +1336,8 @@ class App(QMainWindow):
         if self.analysis and self.analyzed_mod == os.path.abspath(m):
             roles = {self.tree.item(i, "text"): ROLE_KEYS.get(self.tree.set(i, "role"),self._virtual_base_roles.get(self.tree.item(i,"text"),'garment'))
                      for i in self.tree.get_children() if self.tree.item(i,"text")!=FULL_BODY and self.tree.item(i,"text") not in self._virtual_parent}
-            cfg['virtual_subparts']={n:{self.tree.item(i,'text'):dict(role=ROLE_KEYS[self.tree.set(i,'role')],anatomy=self.tree.item(i,'text') in self.anatomy)
-                                        for i in self._virtual_rows(n)} for n in self._virtual_active if n in self._virtual_groups}
+            cfg['virtual_subparts']={n:{key:dict(role=self._virtual_roles[key],anatomy=key in self.anatomy)
+                                        for key in self._virtual_groups[n]} for n in self._virtual_active if n in self._virtual_groups}
             cfg["anatomy"] = [n for n in roles if n in self.anatomy]
             cfg["skin"] = [n for n, r in roles.items() if r == "skin"]
             cfg["freeze"] = [n for n, r in roles.items() if r == "frozen"]
@@ -1324,15 +1395,27 @@ class App(QMainWindow):
                     self.say('\n[Force analyze] Proposed anatomy is incomplete: '+ '; '.join(res.get('warnings',[]))+'\n')
                 if read_section(m, "thicc.json") is not None and changes and not self.confirm_detection_changes(changes,res):
                     self.say('\n[Force analyze] Saved configuration retained.\n'); self.status.setText('Automatic proposal rejected — saved configuration unchanged.'); return False
-                accept_proposal(m,res,te.find_ini)
+                _diag_accept=time.monotonic()
+                import contextlib, io
+                proposal_output=io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(proposal_output):
+                        accept_proposal(m,res,te.find_ini)
+                finally:
+                    if proposal_output.getvalue(): self.say(proposal_output.getvalue())
+                self.say('[Patch 071E] Proposal Publication Optimization completed.\n')
+                self.say('[Viewer 072] accept_proposal: %.3f s\n'%(time.monotonic()-_diag_accept))
                 self.say('\n[Force analyze] Accepted configuration saved; analysis reused.\n')
+            _diag_clear=time.monotonic()
             if self.plot is not None:self.plot.clear(); self.plot.render()
+            self.say('[Viewer 072] Clear previous scene: %.3f s\n'%(time.monotonic()-_diag_clear))
+            _diag_tree=time.monotonic()
             self.analysis = res
             self._viewer_has_geometry=False
             self.preview_positions=None
             self.analyzed_mod = os.path.abspath(m)
             self.anatomy = set(res["cfg"].get("anatomy", []))
-            self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(res.get('split_parents',[])); self._virtual_hidden=set(); self._virtual_base_roles={}
+            self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(res.get('split_parents',[])); self._virtual_hidden=set(); self._virtual_base_roles={}; self._virtual_specs={}; self._virtual_roles={}; self._virtual_labels=dict(res['cfg'].get('labels',{}))
             self.tree.delete(*self.tree.get_children())
             self.tree.insert('', 'end', text=FULL_BODY, values=('Default INI assembly','Virtual','View only','—','—','—','—','—'),tags=('frozen',))
             self.tree.item(0,0).setToolTip('Read-only assembled default configuration; not saved as a real part.')
@@ -1348,18 +1431,16 @@ class App(QMainWindow):
                     self._virtual_base_roles[n]=role
                     self._virtual_groups[n]=[c['id'] for c in specs]
                     button=QToolButton(); button.setStyleSheet('padding: 0px;'); button.setText('⋯'); button.setToolTip('Expand virtual subparts'); button.clicked.connect(lambda checked=False,parent=n:self._virtual_expand(parent)); self.tree.setCellWidget(parent_row,9,button)
+                    self._virtual_specs[n]=specs
                     for c in specs:
                         key=c['id']; self._virtual_parent[key]=n
+                        self._virtual_roles[key]=c['role']
                         if c['anatomy']:self.anatomy.add(key)
-                        self.tree.insert('', 'end', text='    Island %03d'%c['number'],
-                            values=(res['cfg'].get('labels',{}).get(key,''),'Visible',ROLES[c['role']], 'Yes' if c['anatomy'] else 'No',c.get('region') or '-',f"{c['zmin']:.1f}",f"{c['zmax']:.1f}",c['vertices']),tags=(c['role'],))
-                        row=self.tree.rowCount()-1
-                        self.tree.item(row,0).setData(Qt.ItemDataRole.UserRole,key)
-                        self.tree.item(row,0).setToolTip(key+' | '+c['classification']+' | Show/Hide: viewer only')
-                        self.tree.item(row,2).setToolTip('Click to show/hide in the 3D viewer only')
-                        self.tree.item(row,3).setToolTip('Virtual subpart: '+c['classification']+' (anatomical candidate, not a material score).')
-                        self.tree.setRowHidden(row,True)
+                        else:self.anatomy.discard(key)
                     self._virtual_summary(n)
+            self.say('[Viewer 072] Wardrobe construction: %.3f s | rows=%d\n'%(time.monotonic()-_diag_tree,self.tree.rowCount()))
+            _diag_config=time.monotonic()
+            self.say('[Patch 073] Lazy Wardrobe completed | rows=%d | islands deferred=%d\n'%(self.tree.rowCount(),len(self._virtual_parent)))
             cfg = res["cfg"]
             self._engine_loading=True
             try:
@@ -1380,6 +1461,7 @@ class App(QMainWindow):
             self.warn.config(foreground="#18733c" if res.get("ready") else "#b00000", text=status + "\n" + "\n".join("Warning: " + w for w in res["warnings"]))
             self.status.config(text="Analysis ready." if res.get("ready") else "Analysis incomplete: review parts and analyze again.")
             self.analysis_ui_baseline=self.write_cfg(m,dry=True)
+            self.say('[Viewer 072] Configuration / baseline: %.3f s\n'%(time.monotonic()-_diag_config))
             self._stop_live()  # loading saved values is not a user edit
             if self.batch is None:
                 self.viewer_mode.set("Current"); QTimer.singleShot(0,self.show_full_body)
@@ -1479,6 +1561,7 @@ class App(QMainWindow):
         else: labels.pop(name,None)
         write_section(self.analyzed_mod, "thicc.json", cfg)
         self.tree.set(row,"label",value.strip())
+        if name in self._virtual_parent:self._virtual_labels[name]=value.strip()
 
     def set_role(self, role):
         self._stop_live()
@@ -1493,8 +1576,10 @@ class App(QMainWindow):
             n=self.tree.item(i,'text')
             if n in self._virtual_parent:
                 parent=self._virtual_parent[n]; self._virtual_active.add(parent); affected.add(parent)
+                self._virtual_roles[n]=role
             elif n in self._virtual_groups:
                 self._virtual_base_roles[n]=role; affected.add(n)
+                for key in self._virtual_groups[n]:self._virtual_roles[key]=role
                 for j in self._virtual_rows(n):
                     self.tree.set(j,'role',ROLES[role]);self.tree.item(j,tags=(role,))
             self.tree.set(i, "role", ROLES[role])
@@ -1516,10 +1601,10 @@ class App(QMainWindow):
                 parent=self._virtual_parent[n];self._virtual_active.add(parent);affected.add(parent)
             elif n in self._virtual_groups:
                 affected.add(n)
-                for j in self._virtual_rows(n):
-                    key=self.tree.item(j,'text')
+                for key in self._virtual_groups[n]:
                     if include:self.anatomy.add(key)
                     else:self.anatomy.discard(key)
+                for j in self._virtual_rows(n):
                     self.tree.set(j,'anatomy','Yes' if include else 'No')
             if include:self.anatomy.add(n)
             else:self.anatomy.discard(n)
@@ -1705,6 +1790,7 @@ if __name__=='__main__':
             window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
         window.show()
         QTimer.singleShot(0, lambda: notify_launcher('ready', viewer='ready' if window.plot is not None else 'unavailable; retry in tool'))
+        QTimer.singleShot(0, window.startup_auto_analysis)
         sys.exit(app.exec())
     except Exception:
         error=traceback.format_exc(); notify_launcher('error',message=error); Path(HERE,'gui_error.log').write_text(error,encoding='utf-8'); QMessageBox.critical(None,'Thicc Tool',error); sys.exit(1)

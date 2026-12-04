@@ -343,8 +343,10 @@ def accept_proposal(mod,result,find_ini):
     if not proposal: raise ValueError('No automatic proposal to accept.')
     opts=AnalysisOptions(**proposal['options']) if 'options' in proposal else AnalysisOptions()
     with analysis_options(opts):
+        started=time.perf_counter()
         old=read_section(mod,'thicc.json',{})
         keys=analysis_key(mod,find_ini,old)
+        checked=time.perf_counter()
         if keys!=proposal['keys']: raise ValueError('Mod or configuration changed during analysis. Run Force analyze again.')
         cfg=dict(old); roles={row[0]:row[1] for row in result['parts']}
         for key,role in [('skin','skin'),('freeze','frozen'),('move','garment')]: cfg[key]=[n for n,r in roles.items() if r==role]
@@ -352,11 +354,17 @@ def accept_proposal(mod,result,find_ini):
         cfg['virtual_subparts']=result['cfg'].get('virtual_subparts',{})
         # Commit accepted settings and the matching snapshot together. A rejected
         # proposal never reaches this function. Uncacheable analysis is removed.
-        import copy
-        accepted=copy.deepcopy(result)
+        # Only cfg and the outer mapping are mutated; wrap() constructs its own
+        # plain snapshot recursively. Preserve all other result data without copying.
+        accepted=dict(result)
+        accepted['cfg']=dict(result['cfg'])
         accepted['cfg'].update(cfg); accepted.pop('_proposal',None)
-        keys=analysis_key(mod,find_ini,cfg)
+        # Geometry and detector keys were verified above. Only anatomy settings
+        # change here; publication still independently verifies staged inputs.
+        keys=dict(keys,config_hash=digest([('anatomy', anatomy_settings(cfg))]))
+        prepared=time.perf_counter()
         snapshot=wrap(dict(keys=keys,result=accepted,console=proposal['console'],seconds=proposal['seconds'],created_at=time.time(),detection_version=VERSION)) if proposal['cacheable'] else None
+        wrapped=time.perf_counter()
         from experiment_cache import active, write as write_experiment
         if active(mod):
             # An accepted experimental proposal only changes disposable settings.
@@ -368,4 +376,7 @@ def accept_proposal(mod,result,find_ini):
         else:
             write_sections(mod,{'thicc.json':cfg,'thicc_analysis_cache.json':snapshot},expected_settings=old,check_settings=True,invalidate_morphology_context=True)
         result.clear(); result.update(accepted)
+        finished=time.perf_counter()
+        print('[Proposal 074] validation %.3f s | preparation %.3f s | snapshot %.3f s | publication %.3f s | total %.3f s' % (checked-started,prepared-checked,wrapped-prepared,finished-wrapped,finished-started),flush=True)
+        print('[Patch 074] Startup Auto-Analysis & Proposal Optimization completed.',flush=True)
         return result

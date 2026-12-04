@@ -167,7 +167,6 @@ def stage_analysis(mod, d):
     if storage.is_private(mod) or d['options'].analysis_profile!='production': return None
     directory=storage.mod_cache_dir(mod)
     meta,arrays=_pack(d)
-    _unpack(meta,arrays,d['N'])
     expected=key(mod,d['ini'],d['context_input_cfg'],d['options'])
     from source_versions import assert_unchanged
     version=assert_unchanged()
@@ -175,12 +174,14 @@ def stage_analysis(mod, d):
     try:
         with tempfile.NamedTemporaryFile(dir=directory/'context',prefix='.stage-',suffix='.tmp',delete=False) as f:
             tmp=Path(f.name); np.savez(f,**arrays); f.flush(); os.fsync(f.fileno())
+        # Validate the serialized bytes in the worker before sealing the record.
+        with np.load(tmp,allow_pickle=False) as z: _unpack(meta,z,d['N'])
         checksum=storage.sha256(tmp); rel='context/anatomy-'+checksum+'.npz'
         with storage.lock(directory/'.mod.lock'):
             target=directory/rel
             if not target.is_file() or storage.sha256(target)!=checksum:
                 os.replace(tmp,target)
-            record=dict(schema=SCHEMA,key=expected,source_application_hash=version['application_hash'],file=rel,size=target.stat().st_size,sha256=checksum,created_at=storage.now(),data=meta)
+            record=dict(schema=SCHEMA,key=expected,source_application_hash=version['application_hash'],file=rel,size=target.stat().st_size,sha256=checksum,created_at=storage.now(),data=meta,validated_arrays=True)
             record['integrity']=_seal(record)
         print('[Context 062] Staged numerical context; active manifest unchanged.',flush=True)
         return record
@@ -194,6 +195,7 @@ def publish_analysis(mod, ini, options, old, cfg, wrapper, record, *, accept=Fal
     Immutable staged files allow failure or cancellation to leave the previous
     index and its referenced bytes untouched. No numerical data crosses IPC.
     """
+    started=time.perf_counter()
     if storage.is_private(mod): raise ValueError('Production publication requires a production mod')
     from source_versions import assert_unchanged
     version=assert_unchanged()
@@ -224,6 +226,7 @@ def publish_analysis(mod, ini, options, old, cfg, wrapper, record, *, accept=Fal
                 for child in result['subparts'][parent]:
                     if role_by_leaf.get(child['id'])!=child['role']: raise ValueError('Accepted subpart role mismatch')
             elif role_by_leaf.get(parent)!=role: raise ValueError('Accepted parent role mismatch')
+    checked=time.perf_counter()
     with storage.lock(directory/'.mod.lock'):
         index_path=directory/'cache.json'; index=storage.read_json(index_path,{})
         current=index.get('settings',{})
@@ -232,19 +235,29 @@ def publish_analysis(mod, ini, options, old, cfg, wrapper, record, *, accept=Fal
         path=directory/rel
         if not path.is_file() or path.stat().st_size!=record['size'] or storage.sha256(path)!=checksum:
             raise ValueError('Staged numerical context missing or corrupt')
-        with np.load(path,allow_pickle=False) as z: _unpack(data,z,data['vertices'])
+        verified=time.perf_counter()
+        # Same sealed record and exact SHA-256 bytes as the validated stage.
+        # Only accepted proposals use this shortcut; old records and normal
+        # publication retain the original independent unpack verification.
+        reused=accept and record.get('validated_arrays') is True
+        if not reused:
+            with np.load(path,allow_pickle=False) as z: _unpack(data,z,data['vertices'])
+        unpacked=time.perf_counter()
         committed=dict(record,key=expected); committed['integrity']=_seal(committed)
         previous=index.get(FIELD,{})
         if accept: index['settings']=cfg
         index['analysis']=wrapper
         index[FIELD]=committed
         index.pop('morphology_frame',None)
+        prepared=time.perf_counter()
         storage.atomic_json(index_path,index)
+        written=time.perf_counter()
         # Cleanup only a previously committed sidecar, after publication.
         old_rel=previous.get('file') if isinstance(previous,dict) else None
         if _valid_context_file(old_rel) and old_rel!=rel:
             try: (directory/old_rel).unlink(missing_ok=True)
             except OSError: pass
+    print('[Context 071E] keys/roles %.3f s | lock/read/checksum %.3f s | NPZ unpack %.3f s (%s) | manifest %.3f s | atomic JSON %.3f s | total %.3f s' % (checked-started,verified-checked,unpacked-verified,'validated stage reused' if reused else 'full validation',prepared-unpacked,written-prepared,time.perf_counter()-started),flush=True)
     print('[Context 062] Atomic analysis + numerical context published.',flush=True)
     return True
 

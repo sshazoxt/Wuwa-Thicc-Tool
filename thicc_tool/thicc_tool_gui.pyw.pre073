@@ -1,0 +1,1759 @@
+#! python3.10
+from html import escape
+import codecs,os,sys,json,subprocess,tempfile,pickle,time,shutil,traceback,struct,importlib
+from pathlib import Path
+from cache_storage import read_section, write_section, initialize as initialize_cache
+os.environ['QT_API']='pyside6'
+from PySide6.QtCore import Qt,QTimer,QUrl,QItemSelectionModel
+from PySide6.QtGui import QDesktopServices,QColor,QTextCursor,QActionGroup
+from PySide6.QtWidgets import *
+HERE=os.path.dirname(os.path.abspath(__file__))
+from anatomical_reconstruction import FULL_BODY
+from morphology_defaults import with_advanced_defaults, active_profile, switch_profile
+sys.path.insert(0,HERE)
+from morphology_help import help_label, help_widget, add_help
+class FocusWheelCombo(QComboBox):
+    def wheelEvent(self, event):
+        if self.hasFocus(): super().wheelEvent(event)
+        else: event.ignore()
+
+class FocusWheelSlider(QSlider):
+    def wheelEvent(self, event):
+        if self.hasFocus(): super().wheelEvent(event)
+        else: event.ignore()
+
+class FocusWheelSpin(QDoubleSpinBox):
+    def wheelEvent(self, event):
+        if self.hasFocus(): super().wheelEvent(event)
+        else: event.ignore()
+
+class Messages:
+    def showwarning(self,t,m): QMessageBox.warning(QApplication.activeWindow(),t,m)
+    def showinfo(self,t,m): QMessageBox.information(QApplication.activeWindow(),t,m)
+    def showerror(self,t,m): QMessageBox.critical(QApplication.activeWindow(),t,m)
+    def askyesno(self,t,m): return QMessageBox.question(QApplication.activeWindow(),t,m)==QMessageBox.StandardButton.Yes
+messagebox=Messages()
+class Var:
+    def __init__(self,w): self.w=w
+    def get(self):
+        w=self.w
+        if isinstance(w,QLineEdit): return w.text()
+        if isinstance(w,QComboBox): return w.currentText()
+        if isinstance(w,QCheckBox): return w.isChecked()
+        return w.value()
+    def set(self,v):
+        w=self.w
+        if isinstance(w,QLineEdit): w.setText(str(v))
+        elif isinstance(w,QComboBox): w.setCurrentText(str(v))
+        elif isinstance(w,QCheckBox): w.setChecked(bool(v))
+        else: w.setValue(float(v))
+class Label(QLabel):
+    def config(self,**kw):
+        if 'text' in kw: self.setText(kw['text'])
+        if 'foreground' in kw: self.setStyleSheet('color:'+kw['foreground'])
+class Table(QTableWidget):
+    keys=['name','label','visibility','role','anatomy','region','zmin','zmax','verts']
+    def __init__(self):
+        super().__init__(0,10); self.setHorizontalHeaderLabels(['Part','Label','Status','Role','Anatomy','Region','Z min','Z max','Vertices','']); self.setColumnWidth(9,42); self.horizontalHeader().moveSection(9,1); self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection); self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.verticalHeader().hide(); self.setAlternatingRowColors(True); self.setShowGrid(False); self.verticalHeader().setDefaultSectionSize(34); self.setColumnWidth(0,230); self.setColumnWidth(1,130); self.setColumnWidth(2,86); self.setColumnWidth(3,92); self.setColumnWidth(4,78); self.dark=True; self.setMouseTracking(True)
+    def mousePressEvent(self, event):
+        # Explicit Ctrl+click toggle; leave Shift and ordinary selection to Qt.
+        if (event.button() == Qt.MouseButton.LeftButton
+                and event.modifiers() == Qt.KeyboardModifier.ControlModifier):
+            index = self.indexAt(event.position().toPoint())
+            if index.isValid():
+                self._ctrl_row_press = True
+                model = self.selectionModel()
+                flags = QItemSelectionModel.SelectionFlag
+                model.setCurrentIndex(index, flags.NoUpdate)
+                model.select(index, flags.Toggle | flags.Rows)
+                event.accept()
+                return
+        self._ctrl_row_press = False
+        super().mousePressEvent(event)
+    def mouseReleaseEvent(self, event):
+        if getattr(self, '_ctrl_row_press', False) and event.button() == Qt.MouseButton.LeftButton:
+            self._ctrl_row_press = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+    def mouseDoubleClickEvent(self, event):
+        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+    def selection(self): return sorted({i.row() for i in self.selectedIndexes() if not self.isRowHidden(i.row())})
+    def get_children(self): return list(range(self.rowCount()))
+    def delete(self,*a): self.setRowCount(0)
+    def insert(self,*a,text,values,tags):
+        r=self.rowCount(); self.insertRow(r)
+        for c,v in enumerate((text,*values)): self.setItem(r,c,QTableWidgetItem(str(v)))
+        self.item(r,tags=tags)
+    def item(self,r,which=None,tags=None):
+        if which=='text':
+            item=super().item(r,0)
+            return item.data(Qt.ItemDataRole.UserRole) or item.text()
+        if tags:
+            color=({'skin':'#a8d5aa','garment':'#a9c7ec','frozen':'#b1b1b8'} if self.dark else {'skin':'#237047','garment':'#315f91','frozen':'#66666f'})[tags[0]]; item=super().item(r,3); item.setForeground(QColor(color)); font=item.font(); font.setBold(True); item.setFont(font); return
+        return super().item(r,which)
+    def set(self,r,key,*value):
+        i=super().item(r,self.keys.index(key))
+        if value: i.setText(str(value[0]))
+        return i.text()
+ROLES = {"skin": "Skin", "garment": "Clothing", "frozen": "Frozen"}
+ROLE_KEYS = {v: k for k, v in ROLES.items()}
+
+
+def detection_score_text(ev):
+    """Display partial evidence without inventing an exact final score."""
+    coverage=ev.get('coverage')
+    suffix=f' | Coverage: {100*coverage:.0f}%' if coverage is not None else ''
+    if ev.get('early_exit'):
+        partial=ev.get('partial_score'); bounds=ev.get('score_bounds')
+        score=f'{partial:+.1f} / 100' if partial is not None else 'N/D'
+        interval=f'{bounds[0]:+.1f} to {bounds[1]:+.1f}' if bounds and len(bounds)==2 else 'N/D'
+        return f'Early Exit | Accumulated: {score} | Final range: {interval}'+suffix
+    if ev.get('score') is not None:
+        return f'Score: {ev["score"]:+.1f} / 100'+suffix
+    if ev.get('fixed'):
+        return 'Fixed component rule'
+    return 'Score unavailable'+suffix
+
+
+def detection_proposal_rows(changes,res):
+    """Review actual changes and all proposed Skin parts, including unchanged ones."""
+    changed={row[0] for row in changes}; anatomy=set(res['cfg']['anatomy'])
+    rows=list(changes)
+    for n,role,*_ in res['parts']:
+        if role=='skin' and n not in changed:
+            flag='Yes' if n in anatomy else 'No'
+            source='ARF' if n in res.get('arf_recovered',[]) else 'Weighted / automatic'
+            rows.append((n,'skin','skin',flag,flag,source))
+    # Show Skin first, preserving the original order within each group.
+    rows.sort(key=lambda row: row[2]!='skin')
+    return [(*row,'Changed' if row[0] in changed else 'Unchanged') for row in rows]
+
+SLIDERS = [("butt", "Glutes"), ("hips", "Hips"), ("thighs", "Thighs"), ("calves", "Calves")]
+LANDMARKS = [("ankle", "Ankle"), ("knee", "Knee"), ("crotch", "Crotch"),
+             ("apex", "Glute apex"), ("waist", "Waist"), ("hip_half", "Hip half-width"),
+             ("cy", "Pelvis center (y)")]
+BOUNCE_LABELS = {"normal": "Normal", "soft": "Soft", "medium": "Medium", "extra": "Extra"}
+SETTINGS = os.path.join(HERE, "thicc_tool_settings.json")
+
+
+ABOUT = """Author: sshazoxt
+Indirect co-author / original script: Voidflaq
+
+Geometry editor for Wuthering Waves mods.
+Automatic classification is experimental; manual corrections take priority."""
+MANUAL = """THICC TOOL — USER MANUAL
+
+Select a mod folder containing its INI and Meshes. Click Analyze.
+Skin deforms; Clothing follows the body; Frozen remains unchanged.
+Anatomy is independent of role and visibility. Correct roles manually, then Save and analyze.
+Double-click Part to view its geometry; double-click Label to rename a part. Show / hide changes the INI; refresh the game with F10.
+Select parts and click View 3D geometry to inspect them. Ctrl+click toggles individual rows; Shift+click selects a range. Left drag rotates, right drag pans, and the wheel zooms. Screenshot saves a high-resolution PNG.
+Preview computes deformation without replacing geometry buffers. Apply writes buffers; Restore recovers .orig geometry, not the INI.
+Live Preview is optional and starts 600 ms after a changed slider is released. It stops automatically if the isolated computation exceeds two seconds. Manual Preview prepares a reusable Belly baseline. The viewer remains available on every workspace tab.
+1.0 is the base contribution; 0 disables that contribution. Blank measurements are automatic. Only Normal bounce is implemented.
+Library stores folder references, not copies. Analyze library runs diagnostics sequentially with each mod's saved settings. Cancel stops the batch; completed logs remain.
+Keep backups of your mods."""
+
+class App(QMainWindow):
+    def __init__(self):
+        super().__init__(); self.setWindowTitle('Thicc Tool — WWMI | 2.2.10 · Workspace'); self.resize(1500,900); self.setMinimumSize(1000,650)
+        self.preview_positions=None; self.busy=False; self.job=None; self.analysis=None; self.analyzed_mod=None; self.anatomy=set(); self.auto_lm={}; self.pending_mod=None; self.plot=None; self._populate_viewer=None; self._viewer_has_geometry=False; self._closing=False; self.library=[]; self.batch=None; self.library_last_dir=""
+        try: self._distribution_version=(Path(HERE).parent/'VERSION').read_text(encoding='utf-8-sig').strip()
+        except OSError: self._distribution_version='unknown'
+        self.setWindowTitle('Thicc Tool — WWMI | '+self._distribution_version+' · Workspace')
+        self._update_result={'state':'unchecked','installed':self._distribution_version}; self._update_checking=False
+        self._build(); self._load_settings(); self._setup_live()
+        self._update_poll=QTimer(self); self._update_poll.setInterval(150); self._update_poll.timeout.connect(self._poll_update_check)
+        QTimer.singleShot(1000,self._start_update_check)
+    def _build(self):
+        root=QWidget(); self.setCentralWidget(root); self.main=root; l=QVBoxLayout(root); l.setContentsMargins(16,12,16,12); l.setSpacing(10)
+        def button(layout,text,fn):
+            b=QPushButton(text); b.clicked.connect(lambda checked=False:fn()); layout.addWidget(b); return b
+        def combo(items):
+            w=FocusWheelCombo(); w.setFocusPolicy(Qt.FocusPolicy.StrongFocus); w.addItems(list(items)); return Var(w)
+        def check(text,value=False):
+            w=QCheckBox(text); w.setChecked(value); return Var(w)
+        bar=QHBoxLayout(); l.addLayout(bar); self.mod=Var(QLineEdit()); self.mod.w.setPlaceholderText('Mod folder'); bar.addWidget(self.mod.w,1); button(bar,'Browse…',self.pick); self.analyze_btn=QToolButton(); self.analyze_btn.setText('Analyze'); self.analyze_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup); self.analyze_btn.clicked.connect(lambda checked=False:self.analyze()); am=QMenu(self.analyze_btn); am.addAction('Force analyze',lambda:self.analyze(force=True)); am.addSeparator(); am.addAction('Analyze library',lambda:self.analyze_library()); am.addAction('Force analyze library',lambda:self.analyze_library(force=True)); self.analyze_btn.setMenu(am); bar.addWidget(self.analyze_btn); button(bar,'Library',self.manage_library); button(bar,'Open folder',self.open_folder)
+        vertical=QSplitter(Qt.Orientation.Vertical); l.addWidget(vertical,1); split=QSplitter(Qt.Orientation.Horizontal); vertical.addWidget(split)
+        left=QWidget(); left.setObjectName("workspacePanel"); ll=QVBoxLayout(left); ll.setContentsMargins(12,12,12,12); ll.setSpacing(8); wardrobe_title=QLabel("Wardrobe"); wardrobe_title.setObjectName("sectionHeading"); ll.addWidget(wardrobe_title)
+        warning=QLabel('Weighted automatic classification (002). Hover over Role for score and evidence; review in 3D.'); warning.setWordWrap(True); warning.setObjectName('warning'); ll.addWidget(warning)
+        self.cache_note=QLabel(''); self.cache_note.setWordWrap(True); self.cache_note.hide(); ll.addWidget(self.cache_note); self.mod.w.textChanged.connect(lambda _:self.cache_note.hide())
+        self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(); self._virtual_hidden=set(); self._virtual_base_roles={}
+        self.tree=Table(); ll.addWidget(self.tree,1); self.tree.cellDoubleClicked.connect(self.part_double_clicked); self.tree.cellClicked.connect(self.visibility_clicked); self.tree.horizontalHeaderItem(0).setToolTip("Double-click a Part to view its geometry"); self.tree.horizontalHeaderItem(1).setToolTip("Double-click a Label to rename it")
+        row=QHBoxLayout(); ll.addLayout(row)
+        for k in ROLES: button(row,ROLES[k],lambda k=k:self.set_role(k))
+        button(row,'Show / hide',self.toggle_visibility).setToolTip("Immediately save selected DrawIndexed visibility to the INI")
+        row=QHBoxLayout(); ll.addLayout(row); button(row,'+ Anatomy',lambda:self.set_anatomy(True)); button(row,'− Anatomy',lambda:self.set_anatomy(False)); button(row,'Save and analyze',self.save_anatomy); button(row,'Reset automatic',self.reset_auto)
+        center=QWidget(); center.setObjectName("workspacePanel"); cl=QVBoxLayout(center); cl.setContentsMargins(12,12,12,12); viewer_title=QLabel("3D Viewer · Selected parts"); viewer_title.setObjectName("sectionHeading"); cl.addWidget(viewer_title)
+        row=QHBoxLayout(); cl.addLayout(row); self.viewer_mode=combo(['Current','Original','Preview','Comparison','Displacement']); row.addWidget(self.viewer_mode.w); self.wire=check('Wireframe'); row.addWidget(self.wire.w); button(row,'View 3D geometry',self.view3d).setObjectName('primary')
+        self.viewer_status=QLabel("3D engine: starting…"); self.viewer_status.setWordWrap(True); cl.addWidget(self.viewer_status)
+        self.viewhost=QFrame(); self.viewhost.setObjectName("viewerHost"); self.viewlayout=QVBoxLayout(self.viewhost); self.viewlayout.setContentsMargins(0,0,0,0); self.placeholder=QLabel('Analyze a mod and select one or more parts.'); self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter); self.placeholder.setWordWrap(True); self.viewlayout.addWidget(self.placeholder,1); cl.addWidget(self.viewhost,1)
+        row=QHBoxLayout(); cl.addLayout(row); button(row,'Front',lambda:self.camera('xz')); button(row,'Side',lambda:self.camera('yz')); button(row,'Perspective',lambda:self.camera('iso')); button(row,'Fit',lambda:self.camera('fit')); button(row,'Screenshot',self.viewer_screenshot).setToolTip('Save a high-resolution PNG of the current 3D view.')
+        right=QTabWidget(); right.setObjectName("inspector"); self.workspace_tabs=right; split.addWidget(right); split.addWidget(center); right.addTab(left,"Wardrobe"); shape=QWidget(); sh=QVBoxLayout(shape); sh.setContentsMargins(12,12,12,12); sh.setSpacing(8); scroll=QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame); scroll.setWidget(shape); right.addTab(scroll,'Morphology'); self.morph_engine=combo(['Legacy','Direct Section']); self.morph_engine.w.hide(); self.engine_tabs=QTabBar(); self.engine_tabs.addTab('Legacy'); self.engine_tabs.addTab('ADS'); sh.addWidget(self.engine_tabs); button(sh,'Configuration History',self.configuration_history); button(sh,'Manage Buffers',self.manage_buffers)
+        self.direct_warning=QWidget(); warning_layout=QHBoxLayout(self.direct_warning); warning_layout.setContentsMargins(0,0,0,0); warning_layout.setSpacing(8)
+        warning_icon=QLabel(); warning_icon.setPixmap(self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning).pixmap(20,20)); warning_layout.addWidget(warning_icon,0,Qt.AlignmentFlag.AlignTop)
+        warning_text=QLabel('ADS — adaptive Anny reference curves. Extreme settings may cause deformation or clipping.'); warning_text.setObjectName('warning'); warning_text.setWordWrap(True); warning_layout.addWidget(warning_text,1); sh.addWidget(self.direct_warning); self.direct_warning.hide()
+        self.engine_profiles={}; self._engine_loading=False; self.morph_engine.w.setToolTip('ADS: adaptive C2 Hips and Thighs profiles; Glutes and Calves retain their original fields.'); self.preset=combo(te.PRESETS); self.preset.set('pear'); sh.addWidget(help_label('Base shape','preset')[0]); sh.addWidget(self.preset.w); self.preset.w.currentTextChanged.connect(lambda _:self.apply_preset()); self.amount={}; self.depth_amount={}; self.width_labels={}; self.depth_rows={}
+        for k,t in SLIDERS:
+            if k in ('butt','thighs'):
+                heading=QLabel('Pelvis' if k=='butt' else 'Legs'); heading.setObjectName('sectionHeading'); sh.addWidget(heading)
+            label_row,label=help_label(t,k); sh.addWidget(label_row); self.width_labels[k]=(label,t); row=QHBoxLayout(); sh.addLayout(row); slider=FocusWheelSlider(Qt.Orientation.Horizontal); slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus); slider.setRange(0,500 if k=='hips' else 200); spin=FocusWheelSpin(); spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus); spin.setRange(0,5 if k=='hips' else 2); spin.setDecimals(2); spin.setSingleStep(.05); spin.setValue(1); slider.setValue(100); slider.valueChanged.connect(lambda v,s=spin:s.setValue(v/100)); spin.valueChanged.connect(lambda v,s=slider:s.setValue(round(v*100))); row.addWidget(slider,1); row.addWidget(spin); self.amount[k]=Var(spin)
+            if k in ('hips','thighs'):
+                panel=QWidget(); layout=QVBoxLayout(panel); layout.setContentsMargins(0,0,0,0); layout.addWidget(help_label(t+' Depth (Y)',k+'_y')[0]); r=QHBoxLayout(); layout.addLayout(r)
+                d=FocusWheelSpin(); d.setRange(0,5 if k=='hips' else 2); d.setDecimals(2); d.setSingleStep(.05); sl=FocusWheelSlider(Qt.Orientation.Horizontal); sl.setRange(0,500 if k=='hips' else 200); sl.valueChanged.connect(lambda v,s=d:s.setValue(v/100)); d.valueChanged.connect(lambda v,s=sl:s.setValue(round(v*100))); r.addWidget(sl,1); r.addWidget(d); sh.addWidget(panel); self.depth_amount[k]=Var(d); self.depth_rows[k]=panel; panel.hide()
+        heading=QLabel("Abdomen"); heading.setObjectName("sectionHeading"); sh.addWidget(heading)
+        # Belly basic and advanced share one persisted configuration, not preset amounts.
+        from morphology.belly import LIMITS, basic_parameters
+        row=QHBoxLayout(); sh.addLayout(row); row.addWidget(QLabel('Belly')); add_help(row,'belly'); row.addStretch()
+        self.belly_advanced=QToolButton(); self.belly_advanced.setText('Advanced'); self.belly_advanced.setCheckable(True); self.belly_advanced.setToolTip('Advanced starts from the current basic profile. Returning to Basic uses the universal amount.'); row.addWidget(self.belly_advanced)
+        def belly_control(layout, lo, hi, value, scale=1000):
+            row=QHBoxLayout(); layout.addLayout(row)
+            slider=FocusWheelSlider(Qt.Orientation.Horizontal); slider.setRange(round(lo*scale),round(hi*scale)); slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            spin=FocusWheelSpin(); spin.setRange(lo,hi); spin.setDecimals(2 if scale==100 else 3); spin.setSingleStep(.01); spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            spin.setValue(value); slider.setValue(round(value*scale)); slider.valueChanged.connect(lambda v:spin.setValue(v/scale)); spin.valueChanged.connect(lambda v:slider.setValue(round(v*scale)))
+            row.addWidget(slider,1); row.addWidget(spin); return slider,spin
+        self.belly_slider,self.belly_amount=belly_control(sh,0.,1.,0.,100)
+        self.belly_group=QGroupBox('Belly advanced controls'); bl=QVBoxLayout(self.belly_group); self.belly_controls={}
+        for key,(lo,hi) in LIMITS.items():
+            bl.addWidget(help_label(key.title(),key)[0]); _,spin=belly_control(bl,lo,hi,basic_parameters(0)[key]); self.belly_controls[key]=spin
+        sh.addWidget(self.belly_group); self.belly_group.hide()
+        def belly_mode(advanced):
+            if advanced:
+                for k,v in basic_parameters(self.belly_amount.value()).items(): self.belly_controls[k].setValue(v)
+            self.belly_group.setVisible(advanced); self.belly_slider.setEnabled(not advanced); self.belly_amount.setEnabled(not advanced)
+        self.belly_advanced.toggled.connect(belly_mode)
+        self.advanced_toggle=QToolButton(); self.advanced_toggle.setText('Advanced morphology settings'); self.advanced_toggle.setCheckable(True); self.advanced_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon); self.advanced_toggle.setArrowType(Qt.ArrowType.RightArrow); sh.addWidget(self.advanced_toggle)
+        advanced_body=QWidget(); advanced_layout=QVBoxLayout(advanced_body); advanced_layout.setContentsMargins(0,0,0,0); sh.addWidget(advanced_body); advanced_body.hide()
+        def toggle_advanced(opened):
+            advanced_body.setVisible(opened); self.advanced_toggle.setArrowType(Qt.ArrowType.DownArrow if opened else Qt.ArrowType.RightArrow)
+        self.advanced_toggle.toggled.connect(toggle_advanced)
+        self.relative_silhouette=check('Relative silhouette calibration (experimental)'); advanced_layout.addWidget(help_widget(self.relative_silhouette.w,'relative'))
+        row=QHBoxLayout(); advanced_layout.addLayout(row); row.addWidget(QLabel('Target strength')); add_help(row,'target'); spin=FocusWheelSpin(); spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus); spin.setRange(0,2); spin.setDecimals(2); spin.setSingleStep(.1); spin.setValue(1); row.addWidget(spin); self.silhouette_strength=Var(spin)
+        profile=QGroupBox('Coupled hip-thigh profile (experimental)'); profile.setCheckable(True); profile.setChecked(False)
+        self.hip_profile_group=profile; self.hip_profile={}; pl=QFormLayout(profile)
+        for key,label,lo,hi,default in [('upper','Upper spread',.5,2.5,1.4),('lower','Lower spread',.5,2.5,1.65),('peak','Peak height offset',-.3,.3,0.)]:
+            spin=FocusWheelSpin(); spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus); spin.setRange(lo,hi); spin.setDecimals(2); spin.setSingleStep(.05); spin.setValue(default); pl.addRow(help_label(label,key)[0],spin); self.hip_profile[key]=Var(spin)
+        pl.addRow(help_label('Profile help','coupled')[0]); advanced_layout.addWidget(profile)
+        def engine_options():
+            legacy=self.morph_engine.get()=='Legacy'
+            self.direct_warning.setVisible(not legacy)
+            for k,panel in self.depth_rows.items():
+                panel.setVisible(not legacy); label,title=self.width_labels[k]; label.setText(title if legacy else title+' Width (X)')
+            self.hip_profile_group.setEnabled(legacy)
+            self.relative_silhouette.w.setEnabled(legacy)
+            self.silhouette_strength.w.setEnabled(legacy)
+        self.morph_engine.w.currentTextChanged.connect(lambda _:engine_options())
+        engine_options()
+        self.engine_tabs.currentChanged.connect(self._switch_morphology_engine)
+        self.direction = {}
+        directional = QGroupBox('Directional expansion (experimental)'); directional.setCheckable(True); directional.setChecked(False)
+        dl=QGridLayout(directional); dl.addWidget(QLabel('Region'),0,0); dl.addWidget(QLabel('X · Width'),0,1); dl.addWidget(QLabel('Y · Depth'),0,2)
+        for i,(key,label) in enumerate(SLIDERS,1):
+            dl.addWidget(help_label(label,'direction')[0],i,0); pair=[]
+            for j in (1,2):
+                spin=FocusWheelSpin(); spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus); spin.setRange(0,2); spin.setDecimals(2); spin.setSingleStep(.1); spin.setValue(1); dl.addWidget(spin,i,j); pair.append(Var(spin))
+            self.direction[key]=pair
+        self.direction_group=directional; advanced_layout.addWidget(directional)
+        note=QLabel('1 = unchanged; 0 = no contribution on that axis. Groin fill remains independent. Non-neutral settings skip thigh rounding.'); note.setWordWrap(True); advanced_layout.addWidget(note)
+        self.arm_protection=check("Advanced arm protection (experimental)"); advanced_layout.addWidget(help_widget(self.arm_protection.w,'arms'))
+        self.advanced_clothing=check("Advanced clothing adaptation (experimental)"); advanced_layout.addWidget(help_widget(self.advanced_clothing.w,'clothing'))
+        self.inner=check('Fill inner thigh gap'); self.virtual=check('Morphological groin fold',True); self.rounding=check('Thigh rounding',True)
+        advanced_layout.addWidget(help_widget(self.inner.w,'inner')); self.inner.w.setToolTip("Uses the rounded inner-knee transition.")
+        for v,k in ((self.virtual,'virtual'),(self.rounding,'rounding')): advanced_layout.addWidget(help_widget(v.w,k))
+        self.rounding.w.setToolTip('Legacy thigh rounding is retained but skipped when Direct Thighs is active. Final morphological regularization remains available.')
+        advanced_layout.addWidget(QLabel('1.0 = base contribution · 0 = no contribution')); self.bounce=combo(BOUNCE_LABELS.values()); advanced_layout.addWidget(help_label('Bounce · only Normal available','bounce')[0]); advanced_layout.addWidget(self.bounce.w); self.shading=combo(['Original','Adaptive','Legacy','Geometric']); advanced_layout.addWidget(help_label('Surface shading','shading')[0]); advanced_layout.addWidget(self.shading.w); self.field_mode=combo(['Legacy','Continuous']); advanced_layout.addWidget(help_label('Deformation field','field')[0]); advanced_layout.addWidget(self.field_mode.w); self.taubin=check("Taubin displacement smoothing (experimental)"); advanced_layout.addWidget(help_widget(self.taubin.w,'taubin'))
+        self.final_reg_group=QGroupBox('Final morphological regularization (experimental)'); self.final_reg_group.setCheckable(True); self.final_reg_group.setChecked(False)
+        rl=QFormLayout(self.final_reg_group); self.final_reg_controls={}
+        for key,label,default in [('strength','Strength',0.35),('tolerance','Noise tolerance',0.20)]:
+            spin=FocusWheelSpin(); spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus); spin.setRange(0,1); spin.setDecimals(2); spin.setSingleStep(.05); spin.setValue(default)
+            rl.addRow(help_label(label,key)[0],spin); self.final_reg_controls[key]=Var(spin)
+        rl.addRow(help_label('Regularization help','regularization')[0]); advanced_layout.addWidget(self.final_reg_group); sh.addStretch(); actions=QWidget(); al=QHBoxLayout(actions); al.setContentsMargins(0,0,0,0); al.setSpacing(5); l.addWidget(actions); button(al,'Preview (no buffer writes)',self.preview); button(al,'Apply to mod',self.apply).setObjectName('primary'); button(al,'Restore original',self.restore);
+        for b in actions.findChildren(QPushButton): b.setMinimumHeight(32); b.setStyleSheet('font-size: 12px; padding: 4px 6px;')
+        measures=QWidget(); ml=QFormLayout(measures); right.addTab(measures,'Measurements'); self.lm={}
+        for k,t in LANDMARKS: self.lm[k]=Var(QLineEdit()); self.lm[k].w.setPlaceholderText('Automatic'); ml.addRow(t,self.lm[k].w)
+        self.warn=Label(''); self.warn.setWordWrap(True); ml.addRow(self.warn); split.setSizes([940,470]); right.setMinimumWidth(350); split.setStretchFactor(0,2); split.setStretchFactor(1,1); self.workspace_split=split; self.vertical_split=vertical
+        logbox=QWidget(); logbox.setObjectName("workspacePanel"); logl=QVBoxLayout(logbox); logl.setContentsMargins(12,8,12,10); row=QHBoxLayout(); logl.addLayout(row); log_title=QLabel('Diagnostic log'); log_title.setObjectName('sectionHeading'); row.addWidget(log_title); row.addStretch(); button(row,'Copy',lambda:QApplication.clipboard().setText(self.log.toPlainText())); button(row,'Clear',lambda:self.log.clear()); button(row,'Experiments',self.run_experiment); self.console_toggle=QToolButton(); self.console_toggle.setText('Hide log'); self.console_toggle.setCheckable(True); row.addWidget(self.console_toggle); self.log=QPlainTextEdit(); self.log.setObjectName('diagnosticLog'); self.log.setReadOnly(True); logl.addWidget(self.log); vertical.addWidget(logbox); vertical.setSizes([650,180]); self.console_toggle.toggled.connect(self._toggle_console); self.status=Label('Select a WWMI mod folder.'); self.status.setObjectName('footer'); footer=QHBoxLayout(); l.addLayout(footer); footer.addWidget(self.status,1); brand=QLabel('Thicc Tool · Morphology editor · WWMI'); brand.setObjectName('footerBrand'); self.update_notice=QPushButton('Update available'); self.update_notice.setObjectName('updateNotice'); self.update_notice.setStyleSheet('QPushButton {color:#e8bc75; font-weight:600; padding:3px 8px;}'); self.update_notice.setToolTip('Check the new stable release in About.'); self.update_notice.clicked.connect(lambda checked=False:self.about()); self.update_notice.hide(); footer.addWidget(self.update_notice); footer.addWidget(brand,0,Qt.AlignmentFlag.AlignRight)
+        self.experiment_status=QLabel('Experiments — Ready'); self.experiment_status.setObjectName('footer'); l.addWidget(self.experiment_status)
+        from experiment_workspace import ExperimentWorkspace
+        self.experiments=ExperimentWorkspace(self,HERE,te.find_ini); right.addTab(self.experiments,'Experiments')
+        for title,items in [('File',[('Browse folder',self.pick),('Open folder',self.open_folder),('Exit',self.close)]),('Tools',[('Analyze',self.analyze),('Show / hide',self.toggle_visibility)]),('View',[]),('Help',[('Manual',self.manual),('About',self.about)])]:
+            menu=self.menuBar().addMenu(title)
+            for text,fn in items: menu.addAction(text,fn)
+            if title=='View':
+                theme_menu=menu.addMenu('Theme'); self.theme_group=QActionGroup(self); self.theme_group.setExclusive(True); self.theme_actions={}
+                for mode in ('Dark','Light'):
+                    action=theme_menu.addAction(mode); action.setCheckable(True); self.theme_group.addAction(action); self.theme_actions[mode]=action
+                    action.triggered.connect(lambda checked=False,m=mode:self.set_theme(m))
+        self.live_check=QCheckBox('Live Preview'); self.live_check.setToolTip('Preview after release and 600 ms idle; 2 s computation budget. No writes.'); al.insertWidget(0,self.live_check); self.live_status=QLabel('Live off'); al.insertWidget(1,self.live_status); self.set_theme('Dark'); self._load_morphology_values({})
+    def _adopt_live_cache(self,work):
+        src=Path(work,'belly_baseline.pkl')
+        if src.is_file():
+            try: os.replace(src,self._live_cache)
+            except OSError: pass
+
+    def _toggle_console(self, collapsed):
+        if collapsed:
+            self._console_sizes=self.vertical_split.sizes()
+            self.log.hide(); self.console_toggle.setText('Show log')
+            self.vertical_split.setSizes([sum(self._console_sizes), 45])
+        else:
+            self.log.show(); self.console_toggle.setText('Hide log')
+            self.vertical_split.setSizes(getattr(self,'_console_sizes',[650,180]))
+
+    def _setup_live(self):
+        self._live_cache_dir=tempfile.TemporaryDirectory(prefix="thicc-live-cache-"); self._live_cache=Path(self._live_cache_dir.name,"belly_baseline.pkl")
+        self._live_job=None; self._live_generation=0; self._live_drag=set(); self._live_dirty=False
+        self._live_delay=QTimer(self); self._live_delay.setSingleShot(True); self._live_delay.setInterval(600); self._live_delay.timeout.connect(self._start_live)
+        self._live_poll=QTimer(self); self._live_poll.setInterval(40); self._live_poll.timeout.connect(self._poll_live)
+        self.live_check.toggled.connect(self._live_toggle)
+        page=self.workspace_tabs.widget(1)
+        for w in page.findChildren(QSlider):
+            w.sliderPressed.connect(lambda w=w:self._live_pressed(w))
+            w.sliderReleased.connect(lambda w=w:self._live_released(w))
+            w.valueChanged.connect(self._live_changed)
+        for w in page.findChildren(QDoubleSpinBox): w.valueChanged.connect(self._live_changed)
+        for w in page.findChildren(QComboBox): w.currentTextChanged.connect(self._live_changed)
+        for w in page.findChildren(QCheckBox): w.toggled.connect(self._live_changed)
+        for w in page.findChildren(QGroupBox):
+            if w.isCheckable(): w.toggled.connect(self._live_changed)
+        self.belly_advanced.toggled.connect(self._live_changed)
+        self.mod.w.textChanged.connect(lambda _:self._stop_live())
+        for v in self.lm.values(): v.w.textChanged.connect(self._live_changed)
+
+    def _live_toggle(self, enabled):
+        self._stop_live()
+        self.live_status.setText('Live ready' if enabled else 'Live off')
+
+    def _live_pressed(self,w):
+        self._live_drag.add(w); self._live_delay.stop(); self._live_generation+=1
+        if self._live_job: self._live_dirty=True
+
+    def _live_released(self,w):
+        self._live_drag.discard(w)
+        if self._live_dirty and not self._live_drag and self.live_check.isChecked(): self._live_delay.start()
+
+    def _live_changed(self,*args):
+        if not self.live_check.isChecked() or self.busy or self._closing: return
+        self._live_generation+=1; self._live_dirty=True
+        self._live_delay.stop()
+        if not self._live_drag: self._live_delay.start()
+
+    def _stop_live(self):
+        if not hasattr(self,'_live_delay'): return
+        self._live_delay.stop(); self._live_generation+=1; self._live_dirty=False; self._live_drag.clear()
+        if self._live_job:
+            j=self._live_job
+            if j['proc'].poll() is None:
+                try: j['proc'].terminate()
+                except OSError: pass
+            # Poll until the child exits before removing its workspace.
+        self.live_status.setText('Live ready' if self.live_check.isChecked() else 'Live off')
+
+    def _start_live(self):
+        if not self._live_dirty or self._live_drag or self.busy or not self.live_check.isChecked(): return
+        if self._live_job: return  # latest request waits for the previous process to exit
+        if not self.analysis or not self.analysis.get('ready') or self.analyzed_mod!=os.path.abspath(self.mod.get()):
+            self._live_dirty=False; self.live_status.setText('Analyze first'); return
+        try:
+            from live_preview import signature
+            cfg=self.write_cfg(self.analyzed_mod,dry=True)
+            sig=signature(self.analyzed_mod,self.analysis['ini'],cfg.get('morphology_engine','Legacy'))
+            work=tempfile.mkdtemp(prefix='thicc-live-'); request=Path(work,'request.json')
+            request.write_text(json.dumps(cfg,ensure_ascii=False),encoding='utf-8')
+            exe=sys.executable
+            if os.path.basename(exe).lower()=='pythonw.exe': exe=os.path.join(os.path.dirname(exe),'python.exe')
+            started=time.monotonic()
+            with open(Path(work,'worker.log'),'wb') as stream:
+                proc=subprocess.Popen([exe,'-u',os.path.join(HERE,'live_preview.py'),self.analyzed_mod,work,str(self._live_cache)],stdout=stream,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            self._live_job=dict(proc=proc,work=work,start=started,generation=self._live_generation,mod=self.analyzed_mod,signature=sig,expired=False,config=cfg)
+            self._live_dirty=False; self.live_status.setText('Live computing…'); self._live_poll.start()
+        except Exception:
+            if 'work' in locals(): shutil.rmtree(work,ignore_errors=True)
+            self._live_dirty=False; self.live_status.setText('Live error'); self.say('[Live] '+traceback.format_exc())
+
+    def _poll_live(self):
+        j=self._live_job
+        if not j: self._live_poll.stop(); return
+        elapsed=time.monotonic()-j['start']; proc=j['proc']
+        if proc.poll() is None:
+            if j['generation']!=self._live_generation or elapsed>=2.0:
+                j['expired']=elapsed>=2.0 and j['generation']==self._live_generation
+                try: proc.kill()
+                except OSError: pass
+            return
+        self._live_job=None; self._live_poll.stop()
+        try:
+            current=j['generation']==self._live_generation and not self._live_drag and self.live_check.isChecked() and not self.busy and self.analyzed_mod==j['mod'] and os.path.abspath(self.mod.get())==j['mod'] and self.analysis and self.analysis.get('ready')
+            if not current: return
+            if j['expired'] or elapsed>2.0:
+                self.live_check.setChecked(False); self.live_status.setText('Live >2 s — use Preview'); self.say('[Live] Budget exceeded; automatic preview disabled. Manual Preview remains available.\n'); return
+            if proc.returncode: raise RuntimeError(Path(j['work'],'worker.log').read_text(encoding='utf-8',errors='replace')[-2000:])
+            from live_preview import signature
+            if signature(j['mod'],self.analysis['ini'],j['config'].get('morphology_engine','Legacy'))!=j['signature']:
+                self.live_status.setText('Mod changed — Analyze'); return
+            import numpy as np
+            result=np.load(Path(j['work'],'positions.npy'),allow_pickle=False)
+            self._adopt_live_cache(j['work'])
+            self.preview_positions=result; self.viewer_mode.set('Preview'); self.show_full_body(live=True,live_started=j['start']); self.live_status.setText(f'Live rendering | {elapsed:.2f} s'); self.say(f'[Live] Preview computed in {elapsed:.3f} s (render excluded).\n[Live] amounts={j["config"].get("amounts",{})} belly={j["config"].get("belly_morphology",{})}\n')
+        except Exception:
+            self.live_check.setChecked(False); self.live_status.setText('Live error — use Preview'); self.say('[Live] '+traceback.format_exc())
+        finally:
+            shutil.rmtree(j['work'],ignore_errors=True)
+            if self._live_dirty and not self._live_drag and self.live_check.isChecked() and not self._live_delay.isActive(): self._live_delay.start()
+
+    def set_theme(self,mode):
+        mode=mode if mode in ('Dark','Light') else 'Dark'
+        self.theme_mode=mode; self.theme_actions[mode].setChecked(True)
+        dark=mode=='Dark'
+        bg,panel,field,alt,edge,fg,muted,hover,selected,accent = (
+            ('#171717','#222222','#292929','#252525','#3c3c3c','#ededed','#a7a7a7','#343434','#37475a','#8db7e8') if dark else
+            ('#f0f1f3','#ffffff','#f7f7f8','#fafafa','#d5d8dd','#24262a','#666b73','#e9edf2','#dce9fa','#3069a6'))
+        self.tree.dark=dark
+        self.setStyleSheet(f"""
+            QWidget {{background:{bg};color:{fg};font-family:'Segoe UI';font-size:13px;}}
+            QWidget#workspacePanel,QTabWidget::pane {{background:{panel};border:1px solid {edge};border-radius:10px;}}
+            QLabel,QCheckBox {{background:transparent;}}
+            QLabel#footerBrand {{color:{muted};font-size:12px;font-weight:600;padding:2px;}}
+            QToolTip {{background:{panel};color:{fg};border:1px solid {edge};padding:5px;}}
+            QLabel#sectionHeading {{font-size:15px;font-weight:700;padding:2px 0 5px;}}
+            QLabel#warning {{color:{'#dfb77c' if dark else '#80531b'};font-size:12px;padding:3px 0;}}
+            QLabel#footer {{color:{muted};font-size:12px;padding:5px 2px;}}
+            QLineEdit,QPlainTextEdit,QComboBox,QDoubleSpinBox {{background:{field};border:1px solid {edge};border-radius:6px;padding:5px 8px;}}
+            QLineEdit:focus,QComboBox:focus,QDoubleSpinBox:focus {{border-color:{accent};}}
+            QTableWidget {{background:{panel};alternate-background-color:{alt};border:1px solid {edge};border-radius:7px;selection-background-color:{selected};selection-color:{fg};outline:0;}}
+            QTableWidget::item {{padding:5px 8px;border-bottom:1px solid {edge};}}
+            QTableWidget::item:hover:!selected {{background:{hover};}}
+            QHeaderView::section {{background:{hover};color:{muted};font-weight:600;padding:9px 8px;border:0;border-bottom:1px solid {edge};}}
+            QPushButton,QToolButton {{background:{field};border:1px solid {edge};border-radius:7px;padding:7px 10px;}}
+            QPushButton:hover,QToolButton:hover {{background:{hover};border-color:{accent};}}
+            QPushButton:pressed,QToolButton:pressed {{background:{selected};border-color:{accent};}}
+            QPushButton#primary {{background:#396ca5;color:white;border-color:#507eaf;font-weight:600;}}
+            QPushButton#primary:hover {{background:#487eb9;}}
+            QPushButton#primary:pressed {{background:#2d537f;}}
+            QPushButton:disabled,QToolButton:disabled {{color:{muted};background:{panel};border-color:{edge};}}
+            QToolButton {{padding-right:24px;}}
+            QToolButton::menu-button {{width:18px;border-left:1px solid {edge};}}
+            QToolButton::menu-arrow {{width:8px;height:8px;}}
+            QTabBar::tab {{background:{panel};color:{muted};padding:10px 12px;border-bottom:2px solid transparent;}}
+            QTabBar::tab:selected {{color:{fg};border-bottom:2px solid {accent};font-weight:600;}}
+            QGroupBox {{border:1px solid {edge};border-radius:7px;margin-top:15px;padding:12px 8px 8px;}}
+            QGroupBox::title {{subcontrol-origin:margin;subcontrol-position:top left;left:9px;padding:0 4px;color:{fg};}}
+            QSplitter::handle {{background:{bg};width:7px;height:7px;}}
+            QFrame#viewerHost {{background:{panel};border:1px solid {edge};border-radius:7px;}}
+            QPlainTextEdit#diagnosticLog {{font-family:Consolas,monospace;font-size:12px;background:{field};}}
+            QScrollBar:vertical {{background:{panel};width:11px;margin:0;}}
+            QScrollBar:horizontal {{background:{panel};height:11px;margin:0;}}
+            QScrollBar::handle {{background:{edge};border-radius:5px;min-height:24px;min-width:24px;}}
+            QScrollBar::handle:hover {{background:{muted};}}
+            QScrollBar::add-line,QScrollBar::sub-line {{width:0;height:0;}}
+            QScrollBar::add-page,QScrollBar::sub-page {{background:transparent;}}
+            QSlider::groove:horizontal {{height:5px;background:{edge};border-radius:2px;}}
+            QSlider::handle:horizontal {{background:{accent};width:14px;margin:-5px 0;border-radius:7px;}}
+            QSlider::sub-page:horizontal {{background:{accent};border-radius:2px;}}
+            QProgressBar {{border:1px solid {edge};border-radius:5px;}}
+            QProgressBar::chunk {{background:{accent};}}
+            QToolTip {{background:{hover};color:{fg};border:1px solid {edge};padding:9px;}}
+            QMenu {{background:{panel};border:1px solid {edge};padding:4px;}}
+            QMenu::item:selected {{background:{selected};}}
+        """)
+        for row in self.tree.get_children():
+            role=ROLE_KEYS.get(self.tree.set(row,'role'))
+            if role: self.tree.item(row,tags=(role,))
+            self.refresh_role_tooltip(row)
+
+    def refresh_role_tooltip(self,row):
+        if not self.analysis: return
+        name=self.tree.item(row,'text')
+        ev=self.analysis.get('role_evidence',{}).get(name,{})
+        if not ev: return
+        dark=self.tree.dark
+        fg='#eeeeee' if dark else '#24262a'
+        muted='#b7b7b7' if dark else '#666b73'
+        good='#b4d9b6' if dark else '#237047'
+        bad='#e8a5a5' if dark else '#a32d2d'
+        effective=ROLE_KEYS.get(self.tree.set(row,'role'),self.tree.set(row,'role'))
+        parts=[f'<b>{escape(name)}</b>', f'Auto: {escape(str(ev.get("role")))} &nbsp; | &nbsp; Effective: {escape(effective)}']
+        if name in self.analysis.get('arf_recovered', []):
+            parts.append('ARF: anatomical recovery (original weighted evidence unchanged).')
+        if ev.get('fixed'):
+            parts.append('Fixed component rule (manual role still overrides).')
+        else:
+            strength=ev.get('strength')
+            if strength: parts.append(f'<b>Strength: {escape(str(strength))}</b>')
+            parts.append(escape(detection_score_text(ev)))
+            if ev.get('early_exit'):
+                parts.append('Role and strength guaranteed by remaining vote bounds. Final score not computed.')
+            rows=[]
+            labels={'surface':'Surface','stickman':'Stickman','welded':'Welded','shape':'Shape','height':'Height','naming':'Naming','topology':'Topology','vertices':'Vertices'}
+            skipped=set(ev.get('skipped_detectors',[]))
+            for k,v in ev.get('contributions',{}).items():
+                color=muted if v is None or v==0 else good if v>0 else bad
+                value=('Skipped' if k in skipped else 'N/D') if v is None else f'{v:+.1f}'
+                rows.append(f'<tr><td width="155" style="color:{muted}">{escape(labels.get(k,k))}</td><td align="right" width="65" style="color:{color}">{value}</td></tr>')
+            parts.append('<hr><table cellspacing="4" cellpadding="1">'+''.join(rows)+'</table>')
+            parts.append(f'<span style="color:{muted}">Surface reference: {escape(str(ev.get("surface_source")))}</span>')
+        self.tree.item(row,3).setToolTip(f'<div style="color:{fg};white-space:pre-wrap">'+ '<br>'.join(parts)+'</div>')
+
+    def _virtual_rows(self,parent):
+        ids=set(self._virtual_groups.get(parent,()))
+        return [i for i in self.tree.get_children() if self.tree.item(i,'text') in ids]
+
+    def _virtual_parent_row(self,parent):
+        return next((i for i in self.tree.get_children() if self.tree.item(i,'text')==parent),None)
+
+    def _virtual_expand(self,parent):
+        rows=self._virtual_rows(parent)
+        if not rows:return
+        show=self.tree.isRowHidden(rows[0])
+        self.tree.clearSelection()
+        for row in rows:self.tree.setRowHidden(row,not show)
+        pr=self._virtual_parent_row(parent)
+        if pr is not None:
+            self.tree.selectRow(pr)
+            b=self.tree.cellWidget(pr,9)
+            if b is not None:b.setToolTip(('Collapse' if show else 'Expand')+' virtual subparts')
+
+    def _virtual_summary(self,parent):
+        rows=self._virtual_rows(parent); pr=self._virtual_parent_row(parent)
+        if pr is None or not rows:return
+        roles={self.tree.set(i,'role') for i in rows}
+        anatomy=[self.tree.item(i,'text') in self.anatomy for i in rows]
+        self.tree.set(pr,'role',next(iter(roles)) if len(roles)==1 else 'Mixed')
+        if len(roles)==1:
+            self._virtual_base_roles[parent]=ROLE_KEYS[next(iter(roles))]
+            self.tree.item(pr,tags=(self._virtual_base_roles[parent],))
+        self.tree.set(pr,'anatomy','Yes' if all(anatomy) else 'Partial' if any(anatomy) else 'No')
+        if any(anatomy):self.anatomy.add(parent)
+        else:self.anatomy.discard(parent)
+
+    def _virtual_view_names(self,names):
+        out=[]
+        selected=set(names)
+        for n in names:
+            if n in self._virtual_hidden:continue
+            if self._virtual_parent.get(n) in selected:continue
+            children=self._virtual_groups.get(n,[])
+            if children and any(c in self._virtual_hidden for c in children):
+                out.extend(c for c in children if c not in self._virtual_hidden)
+            else:out.append(n)
+        return list(dict.fromkeys(out))
+
+    def part_double_clicked(self,row,col):
+        if self.busy: return
+        if col == 1:
+            self.edit_label(row,col)
+        elif col == 0 and 0 <= row < self.tree.rowCount():
+            self.tree.clearSelection()
+            self.tree.selectRow(row)
+            self.view3d()
+
+    def say(self,s): self.log.moveCursor(QTextCursor.MoveOperation.End); self.log.insertPlainText(s); self.log.moveCursor(QTextCursor.MoveOperation.End)
+    def camera(self,mode):
+        if self.plot is None:return
+        if mode=='iso':self.plot.view_isometric()
+        elif mode=='fit':self.plot.reset_camera()
+        elif mode=='xz':self.plot.view_xz()
+        else:self.plot.view_yz()
+        self.plot.render()
+    def viewer_screenshot(self):
+        if self.busy: return
+        if self.plot is None or not self._viewer_has_geometry:
+            return messagebox.showinfo('Screenshot','Display geometry first.')
+        name = Path(self.analyzed_mod or 'Thicc Tool').name
+        default = str(Path.home() / (name + '_' + self.viewer_mode.get() + '_' + time.strftime('%Y%m%d_%H%M%S') + '.png'))
+        path, _ = QFileDialog.getSaveFileName(self, 'Save 3D screenshot', default, 'PNG image (*.png)')
+        if not path: return
+        if not path.lower().endswith('.png'): path += '.png'
+        try:
+            # Preserve the viewport aspect ratio and camera; no window resize.
+            import math
+            w, h = self.plot.window_size
+            scale = max(1, math.ceil(2400 / max(1, int(w), int(h))))
+            self.plot.render()
+            image = self.plot.screenshot(path, scale=scale, return_img=True)
+            self.say(f'[Viewer] Screenshot saved: {path} ({image.shape[1]} x {image.shape[0]})\n')
+        except Exception:
+            self.say('[Viewer] Screenshot failed:\n' + traceback.format_exc())
+            messagebox.showerror('Screenshot','Could not save the image. Check the log.')
+
+    def initialize_viewer(self):
+        """Create and warm the embedded graphics context once, on the Qt thread."""
+        if self.plot is not None:return
+        from pyvistaqt import QtInteractor
+        import pyvista as pv
+        from viewer3d import populate
+        plot=None; widget=None
+        try:
+            plot=QtInteractor(parent=self.viewhost, auto_update=False)
+            # PyVista's custom trackball maps right drag to pan, wheel to zoom.
+            plot.enable_custom_trackball_style(left='rotate', middle='pan', right='pan')
+            widget=plot.interactor
+            # Keep the native rendering widget embedded, never a top-level window.
+            if widget.parentWidget() is not self.viewhost:
+                widget.setParent(self.viewhost)
+            if widget.isWindow():
+                widget.setWindowFlags(Qt.WindowType.Widget)
+            self.viewlayout.addWidget(widget,1)
+            self.placeholder.hide()
+            widget.show()
+            self.viewlayout.activate()
+            # Warm the OpenGL context and mesh rendering path before any mod view.
+            plot.set_background('#202733')
+            actor=plot.add_mesh(pv.Sphere(theta_resolution=8, phi_resolution=8),
+                                color='#202733', reset_camera=True, render=False)
+            plot.render()
+            plot.remove_actor(actor, reset_camera=False, render=False)
+            plot.clear()
+            plot.render()
+            self.plot=plot
+            self._populate_viewer=populate
+        except Exception:
+            if widget is not None:
+                self.viewlayout.removeWidget(widget)
+            if plot is not None:
+                try:plot.close()
+                except Exception:pass
+            if widget is not None:widget.deleteLater()
+            self.placeholder.show()
+            raise
+
+    def warmup_viewer(self):
+        """Synchronously prepare the native viewer before the main window is revealed."""
+        if self._closing or self.plot is not None:return
+        self.busy=True
+        self.viewer_status.setText('3D engine: initializing graphics…')
+        self.say('\n[Viewer] Startup warm-up: initializing before window display…\n')
+        started=time.monotonic()
+        try:
+            self.initialize_viewer()
+            from viewer_diagnostics import get_probe
+            get_probe(self).attach(self.plot)
+            self.viewer_status.setText('3D engine: ready — select a part to view.')
+            self.say(f'[Viewer] Startup warm-up ready in {time.monotonic()-started:.2f} s.\n')
+        except Exception:
+            self.viewer_status.setText('3D engine unavailable — View 3D geometry to retry.')
+            self.say('\n[Viewer] Startup warm-up failed:\n'+traceback.format_exc())
+        finally:self.busy=False
+
+    def show_full_body(self,live=False,live_started=None,operation_started=None):
+        viewer_started=time.monotonic()
+        if not self.analysis or not self.tree.rowCount() or self.tree.item(0,'text')!=FULL_BODY:
+            if operation_started is not None: self._morphology_elapsed(operation_started,False)
+            return
+        self.tree.clearSelection(); self.tree.selectRow(0); self.view3d(live=live,live_started=live_started,operation_started=operation_started,_viewer_started=viewer_started)
+
+    def view3d(self,live=False,live_started=None,operation_started=None,_viewer_started=None):
+        total_started=time.monotonic() if _viewer_started is None else _viewer_started
+        if not live: self._stop_live()
+        if self.busy:return
+        if not self.analysis or self.analyzed_mod!=os.path.abspath(self.mod.get()): return messagebox.showinfo('Viewer','Analyze the mod first.')
+        names=[self.tree.item(i,'text') for i in self.tree.selection()]
+        full_body=FULL_BODY in names
+        if full_body:
+            self.say('[Viewer 071] Full Body requested.\n')
+            try:
+                from viewer_full_body import resolve
+                reference,self._full_body_resolution_cache,profile=resolve(
+                    self.analysis['ini'],te.parse_draws,getattr(self,'_full_body_resolution_cache',None))
+                names=reference['active']
+                self.say('[Full Body] %d resolved default draws; %d unknown; %d duplicate ranges skipped.\n'%(len(names),len(reference['uncertain']),len(reference['duplicates'])))
+                self.say('[Viewer 071] Resolution cache: %s | INI fingerprint: %.3f s | parsing: %.3f s | reconstruction: %.3f s\n'%('HIT' if profile['hit'] else 'MISS',profile['fingerprint'],profile['parsing'],profile['reconstruction']))
+                if not profile['hit']:
+                    for component,layout in reference['layouts'].items():
+                        self.say('[Full Body 071] Inferred primary pass %s: %s\n'%(component,layout))
+                    for name in reference['uncertain']:
+                        self.say('[Full Body 071] Unresolved draw: '+name+'\n')
+                    for note in reference['notes']:
+                        self.say('[Full Body 071] '+note+'\n')
+            except Exception as e:
+                self.say('[Full Body] '+str(e)+'\n')
+                self.say('[Viewer 071] TOTAL (resolution failed): %.3f s\n'%(time.monotonic()-total_started))
+                return
+        names=self._virtual_view_names(names)
+        if not names:
+            if full_body:self.say('[Viewer 071] TOTAL (no visible geometry): %.3f s\n'%(time.monotonic()-total_started))
+            return messagebox.showinfo('Viewer','No visible selected parts.')
+        if not live: self.busy=True
+        generation=self._live_generation
+        mod=self.analyzed_mod; ini=self.analysis['ini']; wire=self.wire.get(); mode=self.viewer_mode.get(); preview=self.preview_positions if mode in ('Preview','Comparison','Displacement') else None
+        if mode=='Preview' and preview is None:
+            if not live: self.busy=False; return messagebox.showinfo('Viewer','Run Preview first.')
+            return
+        self.viewer_status.setText('3D engine: loading geometry…')
+        self.say('\n[Viewer] Loading geometry…\n')
+        started=time.monotonic()
+        if full_body:self.say('[Viewer 071] Before geometry: %.3f s | selected parts: %d\n'%(started-total_started,len(names)))
+        def load():
+            if live and (self.busy or generation!=self._live_generation or self._closing): return
+            if live and live_started is not None and time.monotonic()-live_started>=2.0:
+                self.live_check.setChecked(False); self.live_status.setText('Live >2 s — use Preview'); self.say('[Live] Display deadline exceeded before rendering.\n'); return
+            from viewer_diagnostics import get_probe, call
+            probe=get_probe(self)
+            diagnostic=probe.begin('Full Body' if full_body else 'Selected parts')
+            diagnostic['start']=total_started
+            rendered=False
+            load_started=time.monotonic()
+            try:
+                # Retry initialization only if startup warm-up failed.
+                call(diagnostic,'initialize_viewer',self.initialize_viewer)
+                probe.attach(self.plot)
+                initialized=time.monotonic()
+                view_key=(mod,ini,tuple(names),wire)
+                same_view=self._viewer_has_geometry and getattr(self,"_view_key",None)==view_key
+                camera=self.plot.camera_position if same_view else None
+                projection=(self.plot.camera.parallel_projection,self.plot.camera.parallel_scale,self.plot.camera.view_angle) if same_view else None
+                self._viewer_has_geometry=False
+                if live and same_view and getattr(self,'_view_meshes',None) and mode=='Preview':
+                    from viewer3d import update_preview
+                    update_preview(self._view_meshes,preview)
+                else:
+                    self._view_meshes=self._populate_viewer(self.plot,mod,ini,names,wire=wire,mode=mode,preview_positions=preview,diagnostic=diagnostic)
+                self._view_key=view_key
+                self._viewer_has_geometry=True
+                if camera is not None:
+                    self.plot.camera_position=camera
+                    self.plot.camera.parallel_projection,self.plot.camera.parallel_scale,self.plot.camera.view_angle=projection
+                render_started=time.monotonic()
+                call(diagnostic,'plot.render call',self.plot.render)
+                finished=time.monotonic()
+                rendered=True
+                elapsed=finished-total_started
+                if full_body:
+                    self.say('[Viewer 071] Queue: %.3f s | initialization: %.3f s | geometry/actors: %.3f s | final render: %.3f s\n'%(load_started-started,initialized-load_started,render_started-initialized,finished-render_started))
+                    self.say('[Viewer 071] TOTAL: %.3f s\n'%elapsed)
+                    self.say('[Patch 071] Full Body Viewer Profiling completed.\n')
+                self.viewer_status.setText(f'3D engine: ready | {elapsed:.2f} s')
+                self.say(f'[Viewer] Ready in {elapsed:.2f} s.\n')
+                if live and live_started is not None:
+                    total=time.monotonic()-live_started
+                    self.say(f'[Live] End-to-end {total:.3f} s (after debounce).\n')
+                    if total>2.0:
+                        self.live_check.setChecked(False); self.live_status.setText('Live >2 s — use Preview')
+                    else: self.live_status.setText(f'Live ready | {total:.2f} s')
+            except Exception:
+                self.viewer_status.setText('3D engine: error — check diagnostic log.')
+                self.say('\n[Viewer] '+traceback.format_exc())
+                if full_body:self.say('[Viewer 071] TOTAL (render failed): %.3f s\n'%(time.monotonic()-total_started))
+                if live:
+                    self.live_check.setChecked(False); self.live_status.setText('Live viewer error')
+                else: messagebox.showerror('Viewer','Could not display geometry. Check the log.')
+            finally:
+                probe.finish(diagnostic,rendered)
+                if not live: self.busy=False
+                if operation_started is not None: self._morphology_elapsed(operation_started,rendered)
+        QTimer.singleShot(50,load)
+    def run_experiment(self):
+        self.workspace_tabs.setCurrentWidget(self.experiments)
+
+    def start_analysis(self,m,done,force=False): self.launch(m,'diagnose',done,force=force)
+    def _morphology_elapsed(self,started,rendered):
+        elapsed=time.monotonic()-started
+        self.say('[Performance 049G] TOTAL end-to-end: %.3f s%s\n'%(elapsed,'' if rendered else ' (viewer not completed)'))
+
+    def run_task(self,mode,done=None,save=True):
+        started=time.monotonic()
+        self._stop_live()
+        if self.busy:return
+        m=self._check_mod()
+        if not m:return
+        if mode in ('write','restore') and self.experiments.blocks_write(m):
+            return messagebox.showwarning('Experiments','Close Live Belly Lab before writing the same mod.')
+        if save:
+            if not self.analysis or self.analyzed_mod!=os.path.abspath(m):return messagebox.showwarning('Thicc Tool','Analyze the mod before continuing.')
+            if not self.analysis.get('ready'):return messagebox.showwarning('Thicc Tool','Analysis incomplete or Anatomy changed. Review and save/analyze.\n\n'+'\n'.join(self.analysis.get('warnings',[])))
+            try:
+                candidate=self.write_cfg(m,dry=True)
+                if candidate != self.read_cfg(m): self.write_cfg(m)
+            except ValueError as e:return messagebox.showerror('Thicc Tool',str(e))
+        self.launch(m,mode,done,operation_started=started)
+    def select_historical_generation(self,m,mode,cfg,expected):
+        from generated_buffers import historical_candidates, delete_historical, reuse
+        args=(m,te.find_ini(m),cfg,te.DEFAULT_CFG,te.PRESETS,expected)
+        operation='preview' if mode=='dry' else 'apply'
+        deleted=False
+        while True:
+            rows=historical_candidates(*args)
+            if not rows: return ('cancel' if deleted else 'generate'),None
+            labels=[]
+            for gen in rows:
+                size=sum(x['size'] for x in gen['buffers'].values())/1048576
+                labels.append(f"{gen.get('created_at','')} | {gen.get('configuration_name') or 'Unnamed'} | {gen['engine']} | engine {gen['identity']['engine_hash'][:12]} | source {gen.get('application_hash','')[:12]} | {size:.2f} MiB | {gen['uid'][:12]}")
+            dialog=QDialog(self); dialog.setWindowTitle('Historical Generation — 049H')
+            layout=QVBoxLayout(dialog)
+            label=QLabel('No current engine generation matches. Earlier verified generations have the same original geometry, Anatomy and configuration. Select one to reuse explicitly, or generate with the current engine.')
+            label.setWordWrap(True); layout.addWidget(label)
+            items=QListWidget(dialog); items.addItems(labels); items.setCurrentRow(0); layout.addWidget(items)
+            buttons=QHBoxLayout(); layout.addLayout(buttons)
+            choice={}
+            def choose(action):
+                choice['action']=action; choice['index']=items.currentRow(); dialog.accept()
+            for title,action in [('Use for '+operation.title(),'reuse'),('Generate New','generate'),('Delete Selected','delete'),('Cancel','cancel')]:
+                button=QPushButton(title,dialog); button.clicked.connect(lambda checked=False,a=action:choose(a)); buttons.addWidget(button)
+            dialog.resize(1120,320)
+            if dialog.exec()!=QDialog.DialogCode.Accepted: return 'cancel',None
+            action=choice.get('action','cancel')
+            if action in ('generate','cancel'): return action,None
+            index=choice.get('index',-1)
+            if not 0<=index<len(rows): continue
+            gen=rows[index]
+            if action=='delete':
+                if not messagebox.askyesno('Delete historical generation','Delete cached generation '+gen['uid']+'? Installed mod buffers and original backups will not be changed.'):
+                    continue
+                warning=delete_historical(*args,gen['uid'])
+                deleted=True
+                if warning: messagebox.showwarning('Generated Buffers',warning)
+                self.say('[Buffers 049H] Historical generation deleted: '+gen['uid']+'\n')
+                continue
+            if operation=='apply' and not messagebox.askyesno('Apply historical generation','Apply buffers produced by an older engine version? The original geometry and current configuration match, but the result may differ from the current engine.'):
+                continue
+            cached=reuse(*args,operation,historical_uid=gen['uid'])
+            if cached is None: raise ValueError('Selected historical generation is no longer valid. No buffers applied.')
+            return 'reuse',cached
+
+    def launch(self,m,mode,done,force=False,operation_started=None):
+        from source_versions import assert_unchanged
+        try: assert_unchanged()
+        except RuntimeError as e: return messagebox.showerror("Restart required",str(e))
+        if mode=="diagnose" and force:
+            # Retire the baseline even if a terminating Windows worker still
+            # has its old file open. Never let it become eligible again.
+            self._live_generation+=1
+            old=self._live_cache
+            self._live_cache=Path(self._live_cache_dir.name,f'belly_baseline_{self._live_generation}.pkl')
+            try: old.unlink(missing_ok=True)
+            except OSError: pass
+            self.say('[Cache 049B] Temporary morphology baseline invalidated by Force Analyze.\n')
+        try:
+            history_cfg = self.read_cfg(m) if mode in ('dry','write') else None
+            generation_inputs = None
+            if history_cfg is not None:
+                from generated_buffers import dependencies
+                generation_inputs = dependencies(m,te.find_ini(m),history_cfg,te.DEFAULT_CFG,te.PRESETS)
+        except Exception as exc: return messagebox.showerror('Generated Buffers',str(exc))
+        if generation_inputs is not None and done is None:
+            try:
+                from generated_buffers import reuse
+                self.busy=True; self.status.setText('Checking generated buffers…')
+                cached=reuse(m,te.find_ini(m),history_cfg,te.DEFAULT_CFG,te.PRESETS,generation_inputs,'preview' if mode=='dry' else 'apply')
+                historical=False
+                if cached is None:
+                    action,cached=self.select_historical_generation(m,mode,history_cfg,generation_inputs)
+                    if action=='cancel':
+                        self.status.setText('Historical selection cancelled.')
+                        return
+                    historical=action=='reuse'
+            except Exception as exc:
+                self.busy=False; self.status.setText('Cache operation failed.')
+                self.say('[Buffers 049G] '+traceback.format_exc())
+                return messagebox.showerror('Generated Buffers',str(exc))
+            finally: self.busy=False
+            if cached is not None:
+                if operation_started is not None:
+                    self.say('[Performance 049J] Cached lookup + verification + operation: %.3f s\n'%(time.monotonic()-operation_started))
+                gen=cached['generation']; self.cache_note.hide()
+                self.say('\n[Buffers 049H] HISTORICAL HIT: '+gen['uid']+' | '+gen['engine']+' | no worker started.\n' if historical else '\n[Buffers 049G] MORPHOLOGY HIT: '+gen['uid']+' | '+gen['engine']+' | no worker started.\n')
+                self.say('===== BEGIN CACHED MORPHOLOGY OUTPUT (historical) =====\n'+gen.get('console','').rstrip()+'\n===== END CACHED MORPHOLOGY OUTPUT =====\n')
+                if mode=='write':
+                    self.say('[Apply 049G] '+('Verified cached buffers installed.' if cached['installed'] else 'Identical buffers already installed; writing skipped.')+'\n')
+                else: self.say('[Preview 049G] Cached geometry loaded; mod buffers unchanged.\n')
+                if cached['warning']: self.say('[Buffers 049G] '+cached['warning']+'\n')
+                self.preview_positions=cached['preview_positions'] if mode=='dry' else None
+                self.status.setText('Cached Preview ready.' if mode=='dry' else 'Cached buffers applied. Press F10 in game.')
+                self.viewer_mode.set('Comparison')
+                self.show_full_body(operation_started=operation_started)
+                return
+            self.say('[Buffers 049G] MORPHOLOGY MISS: no compatible verified generation. Starting worker.\n')
+        self._save_settings(); work=tempfile.mkdtemp(prefix='thicc-qt-'); result=os.path.join(work,'result.pkl'); log=os.path.join(work,'analysis.log'); exe=sys.executable
+        if os.path.basename(exe).lower()=='pythonw.exe':exe=os.path.join(os.path.dirname(exe),'python.exe')
+        worker_started=time.monotonic()
+        try:
+            with open(log,'wb') as f: proc=subprocess.Popen([exe,'-u',os.path.join(HERE,'analysis_worker.py'),m,result,mode]+(['--force'] if force else []),stdout=f,stderr=subprocess.STDOUT,env={**os.environ,'PYTHONIOENCODING':'utf-8'},creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        except Exception:
+            shutil.rmtree(work,ignore_errors=True);return messagebox.showerror('Process',traceback.format_exc())
+        self.cache_note.hide(); self.status.setStyleSheet(''); self.status.setText('Working…'); self.busy=True; self.job=dict(mod=m,proc=proc,work=work,result=result,log=log,done=done,mode=mode,start=time.monotonic(),cancelled=False,offset=0,decoder=codecs.getincrementaldecoder('utf-8')(errors='replace'),tail='',history_cfg=history_cfg,generation_inputs=generation_inputs,operation_started=operation_started,worker_started=worker_started); self.say('\n'); self.main.setEnabled(False); self.menuBar().setEnabled(False)
+        self.overlay=QDialog(self); self.overlay.setWindowTitle('Thicc Tool'); self.overlay.setWindowModality(Qt.WindowModality.ApplicationModal); self.overlay.setWindowFlags(Qt.WindowType.Dialog|Qt.WindowType.CustomizeWindowHint|Qt.WindowType.WindowTitleHint); p=QVBoxLayout(self.overlay); p.setContentsMargins(28,25,28,25); p.addWidget(QLabel('Analyzing mod…' if mode=='diagnose' else 'Processing geometry…')); self.elapsed=QLabel('0 s'); p.addWidget(QLabel(f"Mod {self.batch['index']}/{self.batch['total']} — {os.path.basename(m)}") if self.batch else QLabel(os.path.basename(m))); p.addWidget(self.elapsed); progress=QProgressBar(); progress.setRange(0,0); p.addWidget(progress); self.cancel_button=QPushButton('Cancel analysis'); self.cancel_button.clicked.connect(self.cancel_analysis); p.addWidget(self.cancel_button); self.cancel_button.setVisible(mode=='diagnose'); self.overlay.reject=lambda:None; self.overlay.resize(380,150); self.overlay.show(); self.timer=QTimer(self); self.timer.timeout.connect(self.poll_analysis); self.timer.start(100)
+    def cancel_analysis(self):
+        j=self.job
+        if not j or j['mode']!='diagnose' or j['cancelled']:return
+        j['cancelled']=True; self.cancel_button.setEnabled(False); self.elapsed.setText('Cancelling…')
+        if j['proc'].poll() is None:j['proc'].terminate()
+    def _display_analysis_output(self,j,chunk,finished):
+        # Worker output remains unchanged on disk and in the unified cache.
+        # Frame historical replay in the GUI, including when the marker is
+        # divided across polling chunks. No detector version bump is needed.
+        text=j.pop('analysis_pending','')+chunk
+        if not finished:
+            split=text.rfind('\n')+1
+            j['analysis_pending']=text[split:]; text=text[:split]
+        marker='[Cache] FULL HIT — complete analysis loaded.'
+        if not j.get('analysis_replay'):
+            lines=text.splitlines(keepends=True)
+            for i,line in enumerate(lines):
+                if line.startswith(marker):
+                    lines[i]=line.rstrip('\r\n')+'\n===== BEGIN CACHED ANALYSIS OUTPUT (historical) =====\n'
+                    text=''.join(lines); j['analysis_replay']=True; break
+        if finished and j.pop('analysis_replay',False):
+            if text and not text.endswith('\n'): text+='\n'
+            text+='===== END CACHED ANALYSIS OUTPUT =====\n'
+        if text: self.say(text)
+    def poll_analysis(self):
+        j=self.job
+        finished=j['proc'].poll() is not None
+        with open(j['log'],'rb') as stream:
+            stream.seek(j['offset']); data=stream.read(); j['offset']=stream.tell()
+        chunk=j['decoder'].decode(data,final=finished)
+        if j['mode']=='diagnose': self._display_analysis_output(j,chunk,finished)
+        elif chunk: self.say(chunk)
+        if chunk: j['tail']=(j['tail']+chunk)[-1500:]
+        if not finished:
+            if not j['cancelled']:self.elapsed.setText(f"{int(time.monotonic()-j['start'])} s elapsed")
+            return
+        worker_finished=time.monotonic()
+        self.timer.stop(); self.overlay.hide(); self.overlay.deleteLater(); self.main.setEnabled(True); self.menuBar().setEnabled(True); self.job=None; self.busy=False
+        try:
+            if j['cancelled']:self.say('\nAnalysis cancelled by user.\n'); self.status.setText('Analysis cancelled.');return
+            if j['proc'].returncode:raise RuntimeError(j['tail'])
+            from source_versions import assert_unchanged
+            assert_unchanged()
+            _diag_post=time.monotonic()
+            with open(j['result'],'rb') as f:res=pickle.load(f)
+            self.say('[Viewer 072] Worker result unpickle: %.3f s\n'%(time.monotonic()-_diag_post))
+            if j['done']:
+                _diag_done=time.monotonic()
+                accepted=j['done'](res)
+                self.say('[Viewer 072] Result adoption / Wardrobe callback: %.3f s\n'%(time.monotonic()-_diag_done))
+                if j['mode']=='diagnose' and accepted is not False:
+                    _diag_done=time.monotonic()
+                    self.analysis_completed(res,j['mod'])
+                    self.say('[Viewer 072] analysis_completed callback: %.3f s\n'%(time.monotonic()-_diag_done))
+            else:
+                if j['mode'] in ('dry','write'):
+                    worker_start=j.get('worker_started',j['start'])
+                    if j.get('operation_started') is not None:
+                        self.say('[Performance 049J] Before worker (settings + lookup): %.3f s\n'%(worker_start-j['operation_started']))
+                    self.say('[Performance 049J] Worker wall time (launch + compute + polling): %.3f s\n'%(worker_finished-worker_start))
+                    post_started=worker_finished
+                self.status.setText({'dry':'Preview ready. Check the log.','write':'Applied. Press F10 in game.','restore':'Original restored.'}[j['mode']])
+                if j['mode']=='dry':
+                    self._adopt_live_cache(j['work'])
+                    self.preview_positions=res.get('preview_positions') if isinstance(res,dict) else None
+                    if self.preview_positions is None:
+                        self.status.setText('Preview unavailable. Check the log.'); return
+                else: self.preview_positions=None
+                if j['mode'] in ('dry','write') and j.get('history_cfg') is not None:
+                    try:
+                        from generated_buffers import save as save_generation
+                        if self.read_cfg(j['mod']) != j['history_cfg']:
+                            raise ValueError('Settings changed during processing; result not attributed to an uncertain configuration.')
+                        console=Path(j['log']).read_text(encoding='utf-8',errors='replace')
+                        row,gen,created=save_generation(j['mod'],te.find_ini(j['mod']),j['history_cfg'],te.DEFAULT_CFG,te.PRESETS,
+                            j['generation_inputs'],res,console,'preview' if j['mode']=='dry' else 'apply')
+                        self.say('[History 049E] Configuration saved: '+(row['name'] or row['uid'][:12])+' | '+row['engine']+'\n')
+                        self.say('[Buffers 049F] '+('Generation saved: ' if created else 'Identical generation retained: ')+gen['uid']+'\n')
+                    except Exception as exc:
+                        self.say('[Buffers 049F] Result completed, generation save failed: '+str(exc)+'\n')
+                        messagebox.showwarning('Generated Buffers','Geometry operation completed, but generation could not be saved: '+str(exc))
+                if j['mode'] in ('dry','write'):
+                    self.say('[Performance 049J] Result adoption + generation storage: %.3f s\n'%(time.monotonic()-post_started))
+                if self.analysis and self.analyzed_mod==os.path.abspath(j['mod']):
+                    self.viewer_mode.set('Current' if j['mode']=='restore' else 'Comparison')
+                    self.show_full_body(operation_started=j.get('operation_started') if j['mode'] in ('dry','write') else None)
+                elif j['mode'] in ('dry','write') and j.get('operation_started') is not None:
+                    self._morphology_elapsed(j['operation_started'],False)
+        except Exception:
+            self.say(traceback.format_exc()); self.status.setText('Error: check the log.');
+            if self.batch is None: messagebox.showerror('Thicc Tool','Process error. Check the log.')
+        finally:
+            shutil.rmtree(j['work'],ignore_errors=True)
+            if self.batch is not None:
+                if j['cancelled']: self.finish_batch(True)
+                else: self.next_library()
+    def completion_popup(self,title,body):
+        try:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        except Exception:
+            QApplication.beep()
+        QApplication.alert(self, 5000)
+        if getattr(self,'completion_box',None) is not None:
+            try: self.completion_box.close()
+            except RuntimeError: pass
+        box=QMessageBox(self); box.setWindowTitle(title); box.setIcon(QMessageBox.Icon.Information)
+        box.setTextFormat(Qt.TextFormat.RichText); box.setText(body); box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint,True); box.setWindowModality(Qt.WindowModality.NonModal)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose,True); box.show()
+        self.completion_box=box
+
+    def analysis_completed(self,res,mod):
+        self.workspace_tabs.setCurrentIndex(0)  # Show Wardrobe after accepted analysis.
+        c=res.get('_cache',{}); source=c.get('source','real'); seconds=c.get('seconds',0)
+        labels={'real':'Real analysis','full_cache':'FULL CACHE','detection_cache':'DETECTION CACHE + new morphology','reclassified':'CACHED DETECTORS + new classification'}
+        label=labels.get(source,source); cached=source!='real'; color='#2e9d70' if cached else '#748ec7'
+        status='Ready' if res.get('ready') else 'Incomplete — review parts'
+        self.cache_note.setText(label + (' — Analyze → Force analyze to rebuild.' if cached else ' — detection recalculated.')); self.cache_note.setStyleSheet('color:#2e9d70' if cached else 'color:#748ec7'); self.cache_note.show()
+        self.status.setStyleSheet('color:#2e9d70' if cached else '')
+        self.status.setText(f'{label} | {seconds:.2f} s | {status}'+(' | Analyze > Force analyze to rebuild' if cached else ''))
+        if self.batch is not None:
+            self.batch['sources'].append(source); return
+        self.completion_popup('Analysis finished',f'<b>Analysis finished</b><br><br>{escape(os.path.basename(mod))}<br><br><b style="color:{color}">{label}</b><br>Time: {seconds:.2f} s<br>{escape(status)}'+('<br><br>Use Analyze → Force analyze to rebuild.' if cached else ''))
+
+    def manage_library(self):
+        if self.busy: return
+        d=QDialog(self); d.setWindowTitle('Mod library'); d.resize(760,380)
+        l=QVBoxLayout(d); l.addWidget(QLabel('Saved mod folders. Removing an entry does not delete files.'))
+        w=QListWidget(); w.addItems(self.library); l.addWidget(w)
+        row=QHBoxLayout(); l.addLayout(row)
+        def add(path=None):
+            start=self.library_last_dir or os.path.dirname(self.mod.get()) or os.path.expanduser('~')
+            if not os.path.isdir(start): start=os.path.expanduser('~')
+            path=path or QFileDialog.getExistingDirectory(d,'Add mod folder',start)
+            if not path:return
+            path=os.path.abspath(path)
+            if not self.valid_folder(path):return QMessageBox.warning(d,'Library','Select a valid mod folder containing Meshes/Position.buf.')
+            self.library_last_dir=os.path.dirname(path)
+            if not any(os.path.normcase(x)==os.path.normcase(path) for x in self.library):
+                self.library.append(path); w.addItem(path)
+            self._save_settings()
+        def remove():
+            i=w.currentRow()
+            if i>=0:self.library.pop(i); w.takeItem(i); self._save_settings()
+        def load():
+            i=w.currentRow()
+            if i>=0: self.mod.set(self.library[i]); d.accept(); self.analyze(False)
+        for name,fn in [('Add folder',lambda:add()),('Add current',lambda:add(self.mod.get())),('Remove',remove),('Open and analyze',load),('Close',d.accept)]:
+            b=QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
+        w.itemDoubleClicked.connect(lambda _:load()); d.exec()
+    def valid_folder(self,m):
+        return any(os.path.isfile(os.path.join(m,'Meshes',n)) for n in ('Position.buf','Position.buf.orig'))
+    def analyze_library(self,force=False):
+        self._stop_live()
+        if self.busy:return
+        if not self.library:return self.manage_library()
+        self.batch={'paths':list(self.library),'total':len(self.library),'index':0,'original':self.mod.get(),'force':force,'sources':[]}
+        self.say('\n=== LIBRARY ANALYSIS ===\n'); self.next_library()
+    def next_library(self):
+        b=self.batch
+        if b is None:return
+        while b['paths']:
+            m=b['paths'].pop(0); b['index']+=1
+            self.say(f"\n=== Mod {b['index']}/{b['total']}: {m} ===\n")
+            if not self.valid_folder(m): self.say('Skipped: missing geometry buffers.\n'); continue
+            self.mod.set(m); self.analyze(False,force=b['force'])
+            if self.busy:return
+            self.say('Could not start analysis.\n')
+        self.finish_batch(False)
+    def finish_batch(self,cancelled):
+        original=self.batch["original"] if self.batch else ""
+        sources=self.batch.get("sources",[]) if self.batch else []
+        total=self.batch.get('total',0) if self.batch else 0
+        self.batch=None
+        if self.analyzed_mod:self.mod.set(self.analyzed_mod)
+        elif original:self.mod.set(original)
+        msg='Library analysis cancelled.' if cancelled else 'Library analysis finished. Review the diagnostic log.'
+        self.say('\n'+msg+'\n'); self.status.setText(msg); self._save_settings()
+        if not cancelled:
+            real=sources.count('real'); cached=len(sources)-real
+            self.completion_popup('Library analysis finished',f'<b>Library analysis finished</b><br>Completed: {len(sources)} / {total}<br>Failed or skipped: {total-len(sources)}<br>Real: {real}<br><b style="color:#2e9d70">Cached: {cached}</b>')
+    def analyze_saved(self):
+        old=self.analysis; self.analysis=None
+        try:self.analyze()
+        finally:self.analysis=old
+    def manual(self): self.show_text('Manual',MANUAL)
+    def _start_update_check(self):
+        if self._update_checking or self._closing: return
+        import threading, queue
+        self._update_checking=True
+        self._update_result={'state':'checking','installed':self._distribution_version}
+        self._update_queue=queue.Queue()
+        def check_worker():
+            try:
+                from importlib import util
+                spec=util.spec_from_file_location('thicc_release_updater',Path(HERE).parent/'update_manager.py')
+                updater=util.module_from_spec(spec); spec.loader.exec_module(updater)
+                result=updater.check(Path(HERE).parent)
+            except Exception as e:
+                result={'state':'error','installed':self._distribution_version,'error':str(e)}
+            self._update_queue.put(result)
+        threading.Thread(target=check_worker,daemon=True).start()
+        self._update_poll.start()
+
+    def _poll_update_check(self):
+        import queue
+        try: result=self._update_queue.get_nowait()
+        except queue.Empty:return
+        self._update_poll.stop(); self._update_checking=False; self._update_result=result
+        available=result.get('state')=='available'
+        self.update_notice.setText('Update available — '+result.get('latest',''))
+        self.update_notice.setVisible(available)
+        if available: self.say('\n[Updates] Stable release '+result['latest']+' available. Open Help > About to update.\n')
+
+    def _update_status_text(self):
+        r=self._update_result; state=r.get('state')
+        if state=='checking': return 'Checking GitHub Releases…'
+        if state=='available': return 'New version available: '+r['latest']
+        if state=='current': return 'Installed version is up to date. Latest release: '+r['latest']
+        if state=='none': return 'No stable GitHub release has been published yet.'
+        if state=='error': return 'Could not check for updates: '+r.get('error','Unknown error')
+        return 'Not checked yet.'
+
+    def _launch_release_update(self):
+        r=self._update_result
+        if r.get('state')!='available': return
+        if self.busy or self.experiments.run:
+            return messagebox.showinfo('Updates','Finish the current operation before updating.')
+        root=Path(HERE).parent
+        if (root/'.git').exists() or not r.get('installable') or not (Path(HERE)/'.venv'/'Scripts'/'python.exe').is_file():
+            QDesktopServices.openUrl(QUrl(r.get('url','https://github.com/sshazoxt/Wuwa-Thicc-Tool/releases'))); return
+        if not messagebox.askyesno('Thicc Tool — Update', 'Close Thicc Tool and open the update launcher? Saved settings and cache will be preserved. Save any unsaved morphology edits first.'):
+            return
+        try:
+            ps=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
+            env=dict(os.environ); env.pop('THICC_SESSION_SOURCE_HASH',None); env.pop('THICC_READY_FILE',None)
+            subprocess.Popen([str(ps),'-NoProfile','-ExecutionPolicy','Bypass','-STA','-WindowStyle','Hidden','-File',str(root/'update_launcher.ps1'),'-WaitPid',str(os.getpid()),'-RequestedTag',r['tag']],cwd=str(root),env=env,creationflags=getattr(subprocess,'CREATE_NEW_PROCESS_GROUP',0)|getattr(subprocess,'DETACHED_PROCESS',0))
+            self.close()
+        except Exception as e: messagebox.showerror('Updates',str(e))
+
+    def about(self):
+        info='Thicc Tool '+self._distribution_version+' Workspace / engine '+te.VERSION+'\nPython: '+sys.version+'\nExecutable: '+sys.executable
+        for name in ('numpy','scipy','PySide6','pyvista','pyvistaqt','vtk'):
+            try:info+='\n'+name+': '+str(getattr(importlib.import_module(name),'__version__','Available'))
+            except Exception as e:info+='\n'+name+': '+str(e)
+        try:
+            env_cache=json.loads(Path(HERE,'thicc_environment_cache.json').read_text(encoding='utf-8'))
+            info+='\nEnvironment cache: '+str(env_cache.get('status','unknown'))+' | '+str(env_cache.get('validated_utc',''))
+        except Exception:
+            info+='\nEnvironment cache: not available (direct launch or not yet validated)'
+        info+='\nVirtual environment: '+str(sys.prefix!=sys.base_prefix)
+        d=QDialog(self); d.setWindowTitle('About — Thicc Tool'); l=QVBoxLayout(d)
+        box=QPlainTextEdit(info+'\n\n'+ABOUT); box.setReadOnly(True); l.addWidget(box,2)
+        group=QGroupBox('Updates · Stable GitHub Releases'); gl=QVBoxLayout(group); l.addWidget(group,1)
+        label=QLabel(); label.setTextFormat(Qt.TextFormat.PlainText); label.setWordWrap(True); gl.addWidget(label)
+        notes=QPlainTextEdit(); notes.setReadOnly(True); notes.setPlaceholderText('Release notes will appear here.'); gl.addWidget(notes)
+        row=QHBoxLayout(); gl.addLayout(row)
+        check=QPushButton('Check for updates'); check.clicked.connect(lambda checked=False:self._start_update_check()); row.addWidget(check)
+        releases=QPushButton('GitHub Releases'); releases.clicked.connect(lambda checked=False:QDesktopServices.openUrl(QUrl('https://github.com/sshazoxt/Wuwa-Thicc-Tool/releases'))); row.addWidget(releases)
+        install=QPushButton('Update now'); install.setObjectName('primary'); row.addWidget(install)
+        def refresh():
+            r=self._update_result; label.setText('Installed: '+self._distribution_version+' | '+self._update_status_text())
+            check.setEnabled(not self._update_checking); install.setEnabled(r.get('state')=='available')
+            automatic=r.get('installable') and not (Path(HERE).parent/'.git').exists() and (Path(HERE)/'.venv'/'Scripts'/'python.exe').is_file()
+            install.setText('Update now' if automatic else 'Open release page')
+            text=r.get('notes','')
+            if notes.toPlainText()!=text: notes.setPlainText(text)
+        def update():
+            d.accept(); QTimer.singleShot(0,self._launch_release_update)
+        install.clicked.connect(update); refresh(); timer=QTimer(d); timer.timeout.connect(refresh); timer.start(200)
+        if self._update_result.get('state')=='unchecked': self._start_update_check()
+        d.resize(760,690); d.exec(); timer.stop()
+    def show_text(self,title,text):
+        d=QDialog(self); d.setWindowTitle(title); l=QVBoxLayout(d); box=QPlainTextEdit(text); box.setReadOnly(True); l.addWidget(box); d.resize(760,540); d.exec()
+    def closeEvent(self,event):
+        if self.busy:event.ignore();return
+        if self.experiments.run:
+            messagebox.showinfo('Experiments','Finish or cancel the experiment run before closing Thicc Tool.'); event.ignore(); return
+        self._stop_live(); self._save_settings(); self._closing=True
+        if self._live_job:
+            j=self._live_job; j["proc"].kill(); j["proc"].wait(); shutil.rmtree(j["work"],ignore_errors=True); self._live_job=None
+        self._live_cache_dir.cleanup()
+        if self.plot is not None:self.plot.close()
+        event.accept()
+    def _load_settings(self):
+        try:
+            s = json.load(open(SETTINGS, encoding="utf-8"))
+            self.library_last_dir=s.get("library_last_dir", ""); self.mod.set(s.get("last_mod", "")); self.library=list(dict.fromkeys(x for x in s.get("library",[]) if isinstance(x,str)))
+            if s.get("workspace_sizes"): self.workspace_split.setSizes(s["workspace_sizes"])
+            if s.get("vertical_sizes"): self.vertical_split.setSizes(s["vertical_sizes"])
+            self.console_toggle.setChecked(bool(s.get("console_collapsed",False)))
+            self.set_theme(s.get("theme","Dark"))
+        except Exception:
+            pass
+        self.workspace_tabs.setCurrentIndex(0)  # Wardrobe is always the startup page.
+        self.apply_preset()
+
+    def _save_settings(self):
+        try:
+            json.dump({"last_mod": self.mod.get(), "library": self.library, "library_last_dir": self.library_last_dir, "workspace_sizes": self.workspace_split.sizes(), "vertical_sizes": self.vertical_split.sizes(), "console_collapsed": self.console_toggle.isChecked(), "theme": self.theme_mode}, open(SETTINGS, "w", encoding="utf-8"))
+        except Exception:
+            pass
+
+    def apply_preset(self):
+        for k, v in te.PRESETS[self.preset.get()].items():
+            self.amount[k].set(v)
+            if k in self.depth_amount and self.morph_engine.get()=="Direct Section": self.depth_amount[k].set(v)
+
+    def pick(self):
+        if self.busy:
+            return
+        d = QFileDialog.getExistingDirectory(self, "Select the mod folder", self.mod.get() or os.path.expanduser("~"))
+        if d:
+            self.mod.set(os.path.normpath(d))
+            self.analyze()
+
+    def open_folder(self):
+        if os.path.isdir(self.mod.get()):
+            os.startfile(self.mod.get())
+
+    def _check_mod(self):
+        m = self.mod.get().strip()
+        if not os.path.isfile(os.path.join(m, "Meshes", "Position.buf")) and \
+                not os.path.isfile(os.path.join(m, "Meshes", "Position.buf.orig")):
+            messagebox.showwarning("Thicc Tool", "This folder does not contain Meshes\\Position.buf.\n"
+                                   "Select the mod folder containing the INI and Meshes folder.")
+            return None
+        return m
+
+    def read_cfg(self, m):
+        cfg = read_section(m, "thicc.json", {})
+        try:
+            te.normalize_legacy_part_names(cfg, te.parse_draws(te.find_ini(m)))
+        except (OSError, ValueError, SystemExit):
+            pass
+        return cfg
+
+    def _morphology_values(self):
+        cfg={}
+        cfg["bounce"] = next(k for k, v in BOUNCE_LABELS.items() if v == self.bounce.get())
+        cfg["surface_shading"] = self.shading.get()
+        cfg["morphology_engine"] = self.morph_engine.get()
+        cfg["deformation_field"] = self.field_mode.get()
+        cfg["displacement_smoothing"] = self.taubin.get()
+        cfg["final_regularization"] = dict(enabled=self.final_reg_group.isChecked(), **{k:v.get() for k,v in self.final_reg_controls.items()})
+        cfg["advanced_arm_protection"] = bool(self.arm_protection.get())
+        cfg["advanced_clothing"] = bool(self.advanced_clothing.get())
+        cfg["coupled_hips"] = self.hip_profile_group.isChecked()
+        cfg["hip_profile"] = {k:v.get() for k,v in self.hip_profile.items()}
+        cfg["relative_silhouette"] = bool(self.relative_silhouette.get())
+        cfg["silhouette_strength"] = self.silhouette_strength.get()
+        cfg["directional_enabled"] = self.direction_group.isChecked()
+        cfg["directional_values"] = {k:[v.get() for v in pair] for k,pair in self.direction.items()}
+        cfg["directional_expansion"] = cfg["directional_values"] if cfg["directional_enabled"] else {}
+        cfg["preset"] = self.preset.get()
+        base = te.PRESETS[self.preset.get()]
+        cfg["amounts"] = {k: round(self.amount[k].get(), 2) for k, _ in SLIDERS
+                          if abs(self.amount[k].get() - base[k]) > 1e-6}
+        cfg["inner_fill"] = bool(self.inner.get())
+        cfg["inner_gap_mode"] = "Rounded transition"
+        from morphology.belly import basic_parameters, parameters
+        belly_values = {k:v.value() for k,v in self.belly_controls.items()} if self.belly_advanced.isChecked() else basic_parameters(self.belly_amount.value())
+        cfg["belly_morphology"] = dict(amount=self.belly_amount.value(), advanced=self.belly_advanced.isChecked(), **belly_values)
+        parameters(cfg["belly_morphology"])
+        cfg["virtual_inguinal"] = bool(self.virtual.get())
+        cfg["surface_rounding"] = bool(self.rounding.get())
+        cfg["direct_depth"] = {k:v.get() for k,v in self.depth_amount.items()} if self.morph_engine.get()=="Direct Section" else {}
+        return cfg
+    def _load_morphology_values(self,cfg):
+        cfg=with_advanced_defaults(cfg,self.morph_engine.get())
+        self.shading.set(cfg.get("surface_shading", "Original"))
+        self.field_mode.set(cfg.get("deformation_field", "Legacy"))
+        self.taubin.set(bool(cfg.get("displacement_smoothing", False)))
+        reg=cfg.get("final_regularization", {})
+        self.final_reg_group.setChecked(bool(reg.get("enabled", False)))
+        for k,v in self.final_reg_controls.items(): v.set(reg.get(k, {"strength":0.35,"tolerance":0.20}[k]))
+        self.arm_protection.set(bool(cfg.get("advanced_arm_protection", False)))
+        self.advanced_clothing.set(bool(cfg.get("advanced_clothing", False)))
+        self.hip_profile_group.setChecked(bool(cfg.get("coupled_hips",False)))
+        for k,v in self.hip_profile.items(): v.set(cfg.get("hip_profile",{}).get(k,{"upper":1.4,"lower":1.65,"peak":0.}[k]))
+        self.relative_silhouette.set(bool(cfg.get("relative_silhouette", False)))
+        self.silhouette_strength.set(cfg.get("silhouette_strength", 1.0))
+        self.direction_group.setChecked(bool(cfg.get("directional_enabled", False)))
+        for key,pair in self.direction.items():
+            for control,value in zip(pair,cfg.get("directional_values", {}).get(key,[1,1])): control.set(value)
+        self.bounce.set(BOUNCE_LABELS.get(cfg.get("bounce", "normal"), "Normal"))
+        self.preset.set(cfg.get("preset") if cfg.get("preset") in te.PRESETS else "pear")
+        self.apply_preset()
+        for k, v in cfg.get("amounts", {}).items():
+            if k in self.amount:
+                self.amount[k].set(v)
+        self.inner.set(bool(cfg.get("inner_fill", False)))
+        from morphology.belly import basic_parameters
+        belly=cfg.get("belly_morphology", {})
+        self.belly_advanced.setChecked(False)
+        self.belly_amount.setValue(belly.get("amount",0.))
+        self.belly_advanced.setChecked(bool(belly.get("advanced",False)))
+        for k,v in basic_parameters(self.belly_amount.value()).items(): self.belly_controls[k].setValue(belly.get(k,v))
+        self.virtual.set(bool(cfg.get("virtual_inguinal", True)))
+        self.rounding.set(bool(cfg.get("surface_rounding", True)))
+        for k,v in self.depth_amount.items(): v.set(cfg.get("direct_depth",{}).get(k,self.amount[k].get()))
+    def _switch_morphology_engine(self,index):
+        if self._engine_loading: return
+        engine=('Legacy','Direct Section')[index]
+        old=self.morph_engine.get()
+        if old==engine: return
+        self._stop_live()
+        self.engine_profiles[old]=self._morphology_values()
+        self._engine_loading=True
+        try:
+            self.morph_engine.set(engine)
+            target=switch_profile(self.engine_profiles,self.engine_profiles[old],engine)
+            self._load_morphology_values(target)
+        finally: self._engine_loading=False
+        self.preview_positions=None
+        self.viewer_mode.set('Current')
+        self._stop_live()
+        self._live_changed()
+
+    def write_cfg(self, m, dry=False):
+        cfg = self.read_cfg(m)
+        active=self._morphology_values()
+        self.engine_profiles[self.morph_engine.get()]=active
+        cfg.update(active)
+        cfg["engine_profiles"]=dict(self.engine_profiles)
+        cfg.pop("waist_morphology",None)
+        if self.analysis and self.analyzed_mod == os.path.abspath(m):
+            roles = {self.tree.item(i, "text"): ROLE_KEYS.get(self.tree.set(i, "role"),self._virtual_base_roles.get(self.tree.item(i,"text"),'garment'))
+                     for i in self.tree.get_children() if self.tree.item(i,"text")!=FULL_BODY and self.tree.item(i,"text") not in self._virtual_parent}
+            cfg['virtual_subparts']={n:{self.tree.item(i,'text'):dict(role=ROLE_KEYS[self.tree.set(i,'role')],anatomy=self.tree.item(i,'text') in self.anatomy)
+                                        for i in self._virtual_rows(n)} for n in self._virtual_active if n in self._virtual_groups}
+            cfg["anatomy"] = [n for n in roles if n in self.anatomy]
+            cfg["skin"] = [n for n, r in roles.items() if r == "skin"]
+            cfg["freeze"] = [n for n, r in roles.items() if r == "frozen"]
+            cfg["move"] = [n for n, r in roles.items() if r == "garment"]
+        lm = {}
+        for k, _ in LANDMARKS:
+            s = self.lm[k].get().strip().replace(",", ".")
+            if not s:
+                continue
+            try:
+                v = float(s)
+            except ValueError:
+                raise ValueError("Invalid measurement in '%s': %s" % (k, s))
+            if k not in self.auto_lm or abs(v - self.auto_lm[k]) > 0.05:
+                lm[k] = v
+        cfg["landmarks"] = {**{k: v for k, v in cfg.get("landmarks", {}).items() if k not in self.lm}, **lm}
+        if dry: return cfg
+        write_section(m, "thicc.json", cfg)
+
+    def analyze(self, save_current=True, force=False):
+        self._stop_live()
+        if self.busy:
+            return
+        m = self._check_mod()
+        if not m:
+            return
+        if not force and save_current and self.analysis and self.analyzed_mod == os.path.abspath(m):
+            try:
+                candidate=self.write_cfg(m,dry=True)
+                if candidate != self.read_cfg(m): self.write_cfg(m)
+            except ValueError as e:
+                messagebox.showerror("Thicc Tool", str(e)); return
+        self.pending_mod = None
+        def done(res):
+            if not res:
+                return False
+            if force:
+                from detection_cache import accept_proposal
+                saved=self.read_cfg(m)
+                old_roles={n:r for k,r in (('skin','skin'),('freeze','frozen'),('move','garment')) for n in saved.get(k,[])}
+                old_anatomy=set(saved.get('anatomy',[])); new_anatomy=set(res['cfg']['anatomy'])
+                changes=[]
+                for n,role,*_ in res['parts']:
+                    old=old_roles.get(n,'automatic')
+                    if old!=role or (n in old_anatomy)!=(n in new_anatomy):
+                        changes.append((n,old,role,'Yes' if n in old_anatomy else 'No','Yes' if n in new_anatomy else 'No','ARF' if n in res.get('arf_recovered',[]) else 'Weighted / automatic'))
+                current_names={row[0] for row in res['parts']}
+                for n in sorted((set(old_roles)|old_anatomy)-current_names):
+                    changes.append((n,old_roles.get(n,'automatic'),'Removed','Yes' if n in old_anatomy else 'No','No','Missing draw'))
+                if saved.get('virtual_subparts',{})!=res['cfg'].get('virtual_subparts',{}):
+                    changes.append(('Virtual subparts','—','—','—','—','New island classification'))
+                skin_names=[n for n,role,*_ in res['parts'] if role=='skin']
+                self.say('\n[Force analyze] Proposed Skin (%d): %s\n' % (len(skin_names), ', '.join(skin_names) or 'None'))
+                if not res.get('ready'):
+                    self.say('\n[Force analyze] Proposed anatomy is incomplete: '+ '; '.join(res.get('warnings',[]))+'\n')
+                if read_section(m, "thicc.json") is not None and changes and not self.confirm_detection_changes(changes,res):
+                    self.say('\n[Force analyze] Saved configuration retained.\n'); self.status.setText('Automatic proposal rejected — saved configuration unchanged.'); return False
+                _diag_accept=time.monotonic()
+                accept_proposal(m,res,te.find_ini)
+                self.say('[Viewer 072] accept_proposal: %.3f s\n'%(time.monotonic()-_diag_accept))
+                self.say('\n[Force analyze] Accepted configuration saved; analysis reused.\n')
+            _diag_clear=time.monotonic()
+            if self.plot is not None:self.plot.clear(); self.plot.render()
+            self.say('[Viewer 072] Clear previous scene: %.3f s\n'%(time.monotonic()-_diag_clear))
+            _diag_tree=time.monotonic()
+            self.analysis = res
+            self._viewer_has_geometry=False
+            self.preview_positions=None
+            self.analyzed_mod = os.path.abspath(m)
+            self.anatomy = set(res["cfg"].get("anatomy", []))
+            self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(res.get('split_parents',[])); self._virtual_hidden=set(); self._virtual_base_roles={}
+            self.tree.delete(*self.tree.get_children())
+            self.tree.insert('', 'end', text=FULL_BODY, values=('Default INI assembly','Virtual','View only','—','—','—','—','—'),tags=('frozen',))
+            self.tree.item(0,0).setToolTip('Read-only assembled default configuration; not saved as a real part.')
+            for n, role, z0, z1, nv, reg in res["parts"]:
+                self.tree.insert("", "end", text=n,
+                                 values=(res["cfg"].get("labels", {}).get(n, ""), "Visible" if res["draw_meta"][n]["visible"] else "Hidden", ROLES[role], "Yes" if n in self.anatomy else "No", reg or "-", "%.1f" % z0, "%.1f" % z1, nv),
+                                 tags=(role,))
+                parent_row=self.tree.rowCount()-1
+                self.tree.item(parent_row,2).setToolTip("Click to show/hide immediately in the INI")
+                self.refresh_role_tooltip(parent_row)
+                specs=res.get('subparts',{}).get(n,[])
+                if specs:
+                    self._virtual_base_roles[n]=role
+                    self._virtual_groups[n]=[c['id'] for c in specs]
+                    button=QToolButton(); button.setStyleSheet('padding: 0px;'); button.setText('⋯'); button.setToolTip('Expand virtual subparts'); button.clicked.connect(lambda checked=False,parent=n:self._virtual_expand(parent)); self.tree.setCellWidget(parent_row,9,button)
+                    for c in specs:
+                        key=c['id']; self._virtual_parent[key]=n
+                        if c['anatomy']:self.anatomy.add(key)
+                        self.tree.insert('', 'end', text='    Island %03d'%c['number'],
+                            values=(res['cfg'].get('labels',{}).get(key,''),'Visible',ROLES[c['role']], 'Yes' if c['anatomy'] else 'No',c.get('region') or '-',f"{c['zmin']:.1f}",f"{c['zmax']:.1f}",c['vertices']),tags=(c['role'],))
+                        row=self.tree.rowCount()-1
+                        self.tree.item(row,0).setData(Qt.ItemDataRole.UserRole,key)
+                        self.tree.item(row,0).setToolTip(key+' | '+c['classification']+' | Show/Hide: viewer only')
+                        self.tree.item(row,2).setToolTip('Click to show/hide in the 3D viewer only')
+                        self.tree.item(row,3).setToolTip('Virtual subpart: '+c['classification']+' (anatomical candidate, not a material score).')
+                        self.tree.setRowHidden(row,True)
+                    self._virtual_summary(n)
+            self.say('[Viewer 072] Wardrobe construction: %.3f s | rows=%d\n'%(time.monotonic()-_diag_tree,self.tree.rowCount()))
+            _diag_config=time.monotonic()
+            cfg = res["cfg"]
+            self._engine_loading=True
+            try:
+                self.engine_profiles=dict(cfg.get("engine_profiles",{}))
+                engine=cfg.get("morphology_engine","Legacy")
+                if engine not in ("Legacy","Direct Section"): engine="Legacy"
+                self.morph_engine.set(engine); self.engine_tabs.setCurrentIndex(0 if engine=="Legacy" else 1)
+                self._load_morphology_values(active_profile(cfg,engine))
+                self.engine_profiles[engine]=self._morphology_values()
+            finally: self._engine_loading=False
+            over = cfg.get("landmarks", {})
+            L = res["landmarks"]
+            self.auto_lm = res.get("natural", L)
+            for k, _ in LANDMARKS:
+                value = over.get(k, L.get(k))
+                self.lm[k].set(str(value) if value is not None else "")
+            status = {"complete":"Skeleton reconstructed", "old_format":"Legacy format: local bone indices", "incomplete":"Unified skeleton incomplete", "failed":"Could not reconstruct unified skeleton", "pending":"Anatomy pending"}.get(res.get("skeleton_status"), "Unknown status")
+            self.warn.config(foreground="#18733c" if res.get("ready") else "#b00000", text=status + "\n" + "\n".join("Warning: " + w for w in res["warnings"]))
+            self.status.config(text="Analysis ready." if res.get("ready") else "Analysis incomplete: review parts and analyze again.")
+            self.analysis_ui_baseline=self.write_cfg(m,dry=True)
+            self.say('[Viewer 072] Configuration / baseline: %.3f s\n'%(time.monotonic()-_diag_config))
+            self._stop_live()  # loading saved values is not a user edit
+            if self.batch is None:
+                self.viewer_mode.set("Current"); QTimer.singleShot(0,self.show_full_body)
+            return True
+        self.start_analysis(m, done, force=force)
+
+    def confirm_detection_changes(self,changes,res):
+        dlg=QDialog(self); dlg.setWindowTitle('Automatic detection changes'); layout=QVBoxLayout(dlg)
+        skin_names=[n for n,role,*_ in res['parts'] if role=='skin']
+        evs=res.get('role_evidence',{})
+        auto_skin=sum(ev.get('role')=='skin' for ev in evs.values())
+        label=QLabel('Force analyze found %d changed parts. Automatic Skin: %d. Proposed effective Skin: %d. Replace saved classification and Anatomy?' % (len(changes),auto_skin,len(skin_names))); label.setWordWrap(True); layout.addWidget(label)
+        skin_summary=QLabel('Proposed Skin (including unchanged): '+(', '.join(skin_names) or 'None')); skin_summary.setTextFormat(Qt.TextFormat.PlainText); skin_summary.setWordWrap(True); layout.addWidget(skin_summary)
+        if not res.get('ready'):
+            warning=QLabel('New analysis is incomplete: '+ '; '.join(res.get('warnings',[]))); warning.setWordWrap(True); layout.addWidget(warning)
+        rows=detection_proposal_rows(changes,res)
+        table=QTableWidget(len(rows),9); table.setHorizontalHeaderLabels(['Part','Saved role','Proposed role','Saved anatomy','Proposed anatomy','Source','Change','Weighted role','Weighted evidence']); table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        for i,row in enumerate(rows):
+            ev=evs.get(row[0],{})
+            values=(*row,ev.get('role','—'),detection_score_text(ev) if ev else '—')
+            for j,value in enumerate(values):
+                item=QTableWidgetItem(str(value)); item.setToolTip(str(value)); table.setItem(i,j,item)
+        table.resizeColumnsToContents(); table.setColumnWidth(0,min(table.columnWidth(0),280)); table.setColumnWidth(8,min(table.columnWidth(8),440)); table.horizontalHeader().setStretchLastSection(True); layout.addWidget(table)
+        buttons=QDialogButtonBox(); accept=buttons.addButton('Accept changes',QDialogButtonBox.ButtonRole.AcceptRole); reject=buttons.addButton('Keep saved',QDialogButtonBox.ButtonRole.RejectRole); reject.setDefault(True); buttons.accepted.connect(dlg.accept); buttons.rejected.connect(dlg.reject); layout.addWidget(buttons); dlg.resize(1180,520)
+        return dlg.exec()==QDialog.DialogCode.Accepted
+
+    def visibility_clicked(self, row, col):
+        # A normal click on Status is an immediate action on that row only.
+        # Ctrl/Shift remain selection modifiers, not visibility commands.
+        if col != 2 or not 0 <= row < self.tree.rowCount(): return
+        if QApplication.keyboardModifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier): return
+        if self.tree.item(row, 'text') == FULL_BODY: return
+        self.toggle_visibility(rows=[row])
+
+    def toggle_visibility(self, rows=None):
+        if self.busy or not self.analysis or not self.analyzed_mod:
+            return
+        if os.path.abspath(self.mod.get()) != self.analyzed_mod:
+            messagebox.showwarning("Wardrobe", "Analyze this folder first.")
+            return
+        rows = [i for i in (self.tree.selection() if rows is None else rows)
+                if self.tree.item(i, 'text') != FULL_BODY]
+        if not rows:
+            messagebox.showinfo("Wardrobe", "Select one or more parts.")
+            return
+        children = [i for i in rows if self.tree.item(i, 'text') in self._virtual_parent]
+        physical = [i for i in rows if i not in children]
+        # Commit real DrawIndexed changes first. A failed write must not alter
+        # the table, virtual visibility, or report a successful operation.
+        if physical:
+            meta = self.analysis['draw_meta']
+            ini = self.analysis['ini']
+            try:
+                selected = {self.tree.item(i, 'text'): meta[self.tree.item(i, 'text')] for i in physical}
+                visible = not any(v['visible'] for v in selected.values())
+                self._stop_live()
+                new = te.set_visibility(ini, selected, visible)
+            except (ValueError, OSError, KeyError) as e:
+                self.say('[Wardrobe] ERROR: INI visibility not saved: '+str(e)+'\n')
+                self.status.config(text='Visibility not saved.')
+                messagebox.showerror('Wardrobe', str(e)); return
+            self.analysis['draw_meta'] = new
+            for i in self.tree.get_children():
+                n = self.tree.item(i, 'text')
+                if n in new and n not in self._virtual_parent and n != FULL_BODY:
+                    self.tree.set(i, 'visibility', 'Visible' if new[n]['visible'] else 'Hidden')
+            for n, old in selected.items():
+                state = 'SHOW' if visible else 'HIDE'
+                if old['visible'] == visible:
+                    self.say(f'[Wardrobe] {state} | {n} | already in requested state\n')
+                else:
+                    self.say(f'[Wardrobe] {state} | {n} | {new[n]["draw"]}\n')
+            self.say('[Wardrobe] INI saved: '+str(ini)+' | Press F10 in game.\n')
+            self.status.config(text='Visibility saved in INI. Press F10 in game.')
+        if children:
+            names = [self.tree.item(i, 'text') for i in children]
+            show = all(n in self._virtual_hidden for n in names)
+            for i,n in zip(children,names):
+                if show: self._virtual_hidden.discard(n)
+                else: self._virtual_hidden.add(n)
+                self.tree.set(i, 'visibility', 'Visible' if show else 'Hidden')
+                self.say('[Wardrobe] '+('SHOW' if show else 'HIDE')+' | '+n+' | viewer only (INI unchanged for this island)\n')
+            self._viewer_has_geometry=False
+            if self.plot is not None: self.plot.clear(); self.plot.render()
+            if not physical: self.status.config(text='Virtual visibility changed in viewer only.')
+            QTimer.singleShot(0,self.show_full_body)
+
+    def edit_label(self, row, col):
+        self._stop_live()
+        if self.busy or col != 1 or not self.analyzed_mod: return
+        if self.analyzed_mod != os.path.abspath(self.mod.get()): return
+        if self.tree.item(row,"text")==FULL_BODY:return
+        value, ok = QInputDialog.getText(self, "Label", "Custom name:", text=self.tree.set(row,"label"))
+        if not ok: return
+        cfg=self.read_cfg(self.analyzed_mod); labels=cfg.setdefault("labels",{}); name=self.tree.item(row,"text")
+        if value.strip(): labels[name]=value.strip()
+        else: labels.pop(name,None)
+        write_section(self.analyzed_mod, "thicc.json", cfg)
+        self.tree.set(row,"label",value.strip())
+
+    def set_role(self, role):
+        self._stop_live()
+        if self.busy or self.analyzed_mod != os.path.abspath(self.mod.get()): return
+        sel = [i for i in self.tree.selection() if self.tree.item(i,"text")!=FULL_BODY]
+        if not sel:
+            messagebox.showinfo("Thicc Tool", "Select one or more parts in the table.")
+            return
+        if self.analysis: self.analysis["ready"] = False
+        affected=set()
+        for i in sel:
+            n=self.tree.item(i,'text')
+            if n in self._virtual_parent:
+                parent=self._virtual_parent[n]; self._virtual_active.add(parent); affected.add(parent)
+            elif n in self._virtual_groups:
+                self._virtual_base_roles[n]=role; affected.add(n)
+                for j in self._virtual_rows(n):
+                    self.tree.set(j,'role',ROLES[role]);self.tree.item(j,tags=(role,))
+            self.tree.set(i, "role", ROLES[role])
+            self.tree.item(i, tags=(role,))
+            self.refresh_role_tooltip(i)
+        for parent in affected:self._virtual_summary(parent)
+
+    def set_anatomy(self, include):
+        self._stop_live()
+        if self.busy or self.analyzed_mod != os.path.abspath(self.mod.get()):
+            return
+        rows=[i for i in self.tree.selection() if self.tree.item(i,"text")!=FULL_BODY]
+        if not rows:return
+        if self.analysis: self.analysis["ready"] = False
+        affected=set()
+        for i in rows:
+            n = self.tree.item(i, "text")
+            if n in self._virtual_parent:
+                parent=self._virtual_parent[n];self._virtual_active.add(parent);affected.add(parent)
+            elif n in self._virtual_groups:
+                affected.add(n)
+                for j in self._virtual_rows(n):
+                    key=self.tree.item(j,'text')
+                    if include:self.anatomy.add(key)
+                    else:self.anatomy.discard(key)
+                    self.tree.set(j,'anatomy','Yes' if include else 'No')
+            if include:self.anatomy.add(n)
+            else:self.anatomy.discard(n)
+            self.tree.set(i, "anatomy", "Yes" if include else "No")
+        for parent in affected:self._virtual_summary(parent)
+
+    def save_anatomy(self):
+        self._stop_live()
+        if self.busy:
+            return
+        m = self._check_mod()
+        if not m or os.path.abspath(m) not in (self.analyzed_mod, getattr(self, "pending_mod", None)):
+            return
+        if not self.anatomy:
+            messagebox.showwarning("Thicc Tool", "Select at least one anatomical part.")
+            return
+        cfg = self.read_cfg(m)
+        cfg["anatomy"] = [self.tree.item(i, "text") for i in self.tree.get_children()
+                          if self.tree.item(i, "text") in self.anatomy]
+        if self.analysis:
+            try:
+                self.write_cfg(m)
+                cfg = self.read_cfg(m)
+            except ValueError as e:
+                messagebox.showerror("Thicc Tool", str(e))
+                return
+        write_section(m, "thicc.json", cfg)
+        self.analyze_saved()
+
+    def reset_auto(self):
+        self._stop_live()
+        if self.busy:
+            return
+        m = self._check_mod()
+        if not m:
+            return
+        cfg = self.read_cfg(m)
+        for k in ("skin", "freeze", "move", "anatomy"):
+            cfg[k] = []
+        cfg.pop('virtual_subparts',None)
+        cfg["landmarks"] = {}
+        write_section(m, "thicc.json", cfg)
+        self.analyze_saved()
+
+    def configuration_history(self):
+        if self.busy: return
+        m=self._check_mod()
+        if not m or not self.analysis or self.analyzed_mod!=os.path.abspath(m):
+            return messagebox.showwarning('Configuration History','Analyze the mod first.')
+        self._stop_live()
+        from morphology_history_dialog import show_history
+        try: show_history(self,m,te)
+        except Exception as exc: messagebox.showerror('Configuration History',str(exc))
+
+    def manage_buffers(self):
+        if self.busy: return
+        m=self._check_mod()
+        if not m or not self.analysis or self.analyzed_mod!=os.path.abspath(m):
+            return messagebox.showwarning('Manage Buffers','Analyze the mod first.')
+        self._stop_live()
+        from morphology_history_dialog import show_buffers
+        try: show_buffers(self,m,te)
+        except Exception as exc: messagebox.showerror('Manage Buffers',str(exc))
+
+    def use_history_buffer(self, m, row, uid, operation):
+        started=time.monotonic(); self._stop_live()
+        if self.busy or self.analyzed_mod!=os.path.abspath(m) or os.path.abspath(self.mod.get())!=os.path.abspath(m):
+            raise ValueError('Mod changed or application busy.')
+        if not self.analysis or not self.analysis.get('ready'):
+            raise ValueError('Analysis incomplete or Anatomy changed. Save/analyze first.')
+        if operation=='apply' and self.experiments.blocks_write(m):
+            raise ValueError('Close Live Belly Lab before writing the same mod.')
+        from generated_buffers import inventory, dependencies, reuse
+        import morphology_history as history
+        ini=te.find_ini(m)
+        options=inventory(m,ini,self.write_cfg(m,dry=True),te.DEFAULT_CFG,te.PRESETS,row['uid'])
+        item=next((x for x in options if x['generation']['uid']==uid and x['compatible']),None)
+        if item is None: raise ValueError('Selected buffer is missing, corrupt or incompatible.')
+        if operation=='apply' and not messagebox.askyesno('Apply selected generation',
+                'Install the exact selected Position.buf and Vector.buf?\n'+uid+'\n'+item['status']+' engine generation. Original backups are preserved.'):
+            return False
+        self.load_history_parameters(item['row']['parameters'])
+        cfg=self.write_cfg(m,dry=True)
+        if history.configuration_hash(history.parameters(cfg,te.DEFAULT_CFG,te.PRESETS))!=row['configuration_hash']:
+            raise ValueError('Saved settings cannot be represented exactly by current controls; no buffers installed.')
+        write_section(m,'thicc.json',cfg)
+        expected=dependencies(m,ini,cfg,te.DEFAULT_CFG,te.PRESETS)
+        self.busy=True
+        try: cached=reuse(m,ini,cfg,te.DEFAULT_CFG,te.PRESETS,expected,operation,selected_uid=uid)
+        finally: self.busy=False
+        if cached is None: raise ValueError('Selected generation is no longer compatible; no worker started.')
+        gen=cached['generation']; self.cache_note.hide()
+        self.say('\n[Buffers 049I] SELECTED HIT: '+gen['uid']+' | '+gen['engine']+' | no worker started.\n')
+        self.say('===== BEGIN CACHED MORPHOLOGY OUTPUT (historical) =====\n'+gen.get('console','').rstrip()+'\n===== END CACHED MORPHOLOGY OUTPUT =====\n')
+        if cached['warning']: self.say(cached['warning']+'\n')
+        if operation=='apply': self.say('[Apply 049I] '+('Verified cached buffers installed.' if cached['installed'] else 'Identical buffers already installed; writing skipped.')+'\n')
+        self.preview_positions=cached['preview_positions'] if operation=='preview' else None
+        self.status.setText('Selected Preview ready.' if operation=='preview' else 'Selected buffers applied. Press F10 in game.')
+        self.viewer_mode.set('Comparison'); self.show_full_body(operation_started=started)
+        return True
+
+    def load_history_parameters(self, params):
+        # History restores morphology only. Current Wardrobe and Measurements
+        # remain authoritative, even if the original geometry has changed.
+        self._stop_live()
+        old_engine=self.morph_engine.get()
+        self.engine_profiles[old_engine]=self._morphology_values()
+        engine=params['morphology_engine']
+        self._engine_loading=True
+        try:
+            self.morph_engine.set(engine)
+            self.engine_tabs.setCurrentIndex(0 if engine=='Legacy' else 1)
+            self._load_morphology_values(params)
+            self.engine_profiles[engine]=self._morphology_values()
+        finally: self._engine_loading=False
+        # Preserve hidden/advanced parameters that have no dedicated control.
+        from morphology_history import EXCLUDED
+        cfg={k:v for k,v in self.read_cfg(self.analyzed_mod).items() if k in EXCLUDED}
+        cfg.update(params)
+        cfg.update(self._morphology_values())
+        cfg['engine_profiles']=dict(self.engine_profiles)
+        write_section(self.analyzed_mod,'thicc.json',cfg)
+        self.preview_positions=None
+        self.viewer_mode.set('Current')
+        self._stop_live()
+        self.status.setText('Historical configuration loaded. Run Preview or Apply.')
+
+    def preview(self):
+        self.run_task("dry")
+
+    def apply(self):
+        if messagebox.askyesno("Thicc Tool", "Will modify Meshes\\Position.buf y Vector.buf de:\n\n%s\n\n"
+                               "Original is backed up (.orig). Continue?" % self.mod.get()):
+            self.run_task("write")
+
+    def restore(self):
+        m = self._check_mod()
+        if not m:
+            return
+        if not os.path.isfile(os.path.join(m, "Meshes", "Position.buf.orig")):
+            messagebox.showinfo("Thicc Tool", "This mod has no .orig backup.")
+            return
+        if messagebox.askyesno("Thicc Tool", "Restore original Position.buf and Vector.buf?"):
+            self.run_task("restore", save=False)
+
+def notify_launcher(status, **details):
+    path=os.environ.get('THICC_READY_FILE')
+    if not path:
+        return
+    try:
+        target=Path(path)
+        temp=target.with_suffix('.tmp')
+        temp.write_text(json.dumps({'status':status, **details}),encoding='utf-8')
+        os.replace(temp,target)
+    except OSError:
+        pass
+
+if __name__=='__main__':
+    app=QApplication(sys.argv)
+    try:
+        import thicc_edit as te
+        initialize_cache()
+        from source_versions import session
+        version=session(publish=True,pin=True)
+        window=App()
+        window.say("[Version 049B] Source: "+version["application_hash"][:12]+"\n")
+        # Build and embed VTK while the top-level window is not visible.
+        # WA_DontShowOnScreen permits Qt to prepare the widget hierarchy without
+        # mapping the main window to the desktop during the initial render.
+        window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        try:
+            window.warmup_viewer()
+            window.show()
+            app.processEvents()
+            if window.plot is not None:
+                try:
+                    window.plot.render()
+                    app.processEvents()
+                except Exception:
+                    window.say('\n[Viewer] Pre-display render warning:\n'+traceback.format_exc())
+        finally:
+            window.hide()
+            window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
+        window.show()
+        QTimer.singleShot(0, lambda: notify_launcher('ready', viewer='ready' if window.plot is not None else 'unavailable; retry in tool'))
+        sys.exit(app.exec())
+    except Exception:
+        error=traceback.format_exc(); notify_launcher('error',message=error); Path(HERE,'gui_error.log').write_text(error,encoding='utf-8'); QMessageBox.critical(None,'Thicc Tool',error); sys.exit(1)

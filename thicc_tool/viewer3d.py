@@ -52,38 +52,43 @@ def geometry(mod,ini,names,original=False,mode=None,preview_positions=None,inclu
 def displacement(p,o):
     return np.linalg.norm(p.astype(np.float64)-o.astype(np.float64),axis=1)
 
-def populate(plot,mod,ini,names,wire=False,original=False,mode=None,preview_positions=None,load_textures=False):
+def populate(plot,mod,ini,names,wire=False,original=False,mode=None,preview_positions=None,load_textures=False,diagnostic=None):
     import pyvista as pv
+    if diagnostic is not None:
+        from viewer_diagnostics import call
+    else:
+        def call(p,label,fn,*args,**kwargs):return fn(*args,**kwargs)
     mode=mode or ('Original' if original else 'Current')
-    data=geometry(mod,ini,names,mode=mode,preview_positions=preview_positions,include_ids=True)
+    data=call(diagnostic,'geometry / buffers / memberships',geometry,mod,ini,names,mode=mode,preview_positions=preview_positions,include_ids=True)
     if not data: raise ValueError("No resolved geometry in the default configuration.")
-    controller=_texture_controller(plot)
-    if controller is not None: controller.begin(mod,ini,mode,wire)
-    plot.clear(); plot.set_background('#202733')
+    controller=call(diagnostic,'texture controller lookup / creation',_texture_controller,plot)
+    if controller is not None: call(diagnostic,'texture controller begin',controller.begin,mod,ini,mode,wire)
+    call(diagnostic,'plot.clear',plot.clear); call(diagnostic,'set_background',plot.set_background,'#202733')
     style='wireframe' if wire else 'surface'
     maximum=max((float(displacement(p,o).max()) for _,p,_,o,_ in data),default=0) if mode=='Displacement' else 0
     handles=[]; texture_parts=[]
     for i,(name,p,t,o,ids) in enumerate(data):
         faces=np.column_stack((np.full(len(t),3),t)).ravel()
-        def mesh(points): return pv.PolyData(points,faces)
+        def mesh(points): return call(diagnostic,'PolyData '+name,pv.PolyData,points,faces)
+        def add_mesh(*args,**kwargs):return call(diagnostic,'add_mesh '+name,plot.add_mesh,*args,**kwargs)
         if mode=='Comparison':
-            plot.add_mesh(mesh(p),color='#ed6a62',opacity=.55,style=style,label=('Preview' if preview_positions is not None else 'Current') if i==0 else None)
-            plot.add_mesh(mesh(o),color='#69a5ee',opacity=.40,style='wireframe',label='Original' if i==0 else None)
+            add_mesh(mesh(p),color='#ed6a62',opacity=.55,style=style,label=('Preview' if preview_positions is not None else 'Current') if i==0 else None)
+            add_mesh(mesh(o),color='#69a5ee',opacity=.40,style='wireframe',label='Original' if i==0 else None)
         elif mode=='Displacement':
             d=displacement(p,o); m=mesh(p); m['Displacement']=d
-            plot.add_mesh(m,scalars='Displacement',cmap='inferno',clim=(0,maximum or 1),style=style,show_scalar_bar=i==0,scalar_bar_args={'title':'Displacement (model units)'})
+            add_mesh(m,scalars='Displacement',cmap='inferno',clim=(0,maximum or 1),style=style,show_scalar_bar=i==0,scalar_bar_args={'title':'Displacement (model units)'})
         else:
             m=mesh(o if mode=='Original' else p)
             color=['#b7c9dd','#e6af85','#8dcbb5','#c4a7e7'][i%4]
-            actor=plot.add_mesh(m,copy_mesh=False,color=color,style=style,label=name)
+            actor=add_mesh(m,copy_mesh=False,color=color,style=style,label=name)
             texture_parts.append((name,ids,m,actor,color))
             if mode in ('Current','Preview'): handles.append((ids,m))
     if mode=='Displacement': plot.add_text(f'Maximum: {maximum:.4f} model units',font_size=10)
-    elif mode=='Comparison' or len(data)<=12: plot.add_legend()
+    elif mode=='Comparison' or len(data)<=12: call(diagnostic,'add_legend',plot.add_legend)
     else: plot.add_text(f'{len(data)} resolved parts',font_size=10)
-    plot.add_axes(); plot.view_isometric(); plot.reset_camera()
+    call(diagnostic,'add_axes',plot.add_axes); call(diagnostic,'view_isometric',plot.view_isometric); call(diagnostic,'reset_camera',plot.reset_camera)
     if controller is not None:
-        controller.finish(texture_parts)
+        call(diagnostic,'texture controller finish',controller.finish,texture_parts)
     elif load_textures and texture_mode_allowed(mode,wire):
         apply_view_textures(mod,ini,texture_parts,TextureCache(),lambda msg: print(msg,flush=True))
     return handles
