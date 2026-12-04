@@ -1,0 +1,3 @@
+# Patch 068 — Progressive Individual Stickman Precheck
+
+Based on experiment 93 (12 PASS, 1 inconclusive; 325/335 graphs avoided; 14.36% measured aggregate Analyze reduction). Production Fast only, Debug and Research unchanged. Global Stickman and cache consumer contract 067 unchanged. No cache invalidation or migration. Force Analyze to observe new timings. Negative prechecks retain zero vote and omit seeds/region fractions. Invalid inputs fall back to original processing. The prepared graph uses the original connectivity arithmetic and a private callable namespace for label_bones, without changing module globals. This avoids replacing skeleton.py; future changes to its graph algorithm must also update this helper. No version bump.

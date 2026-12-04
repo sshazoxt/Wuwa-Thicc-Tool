@@ -357,5 +357,9 @@ def plan(P, faces, comp, roles, anatomy, active, cfg, bi, bw, unified, measure):
             if role=='skin' or (anat and role!='frozen' and kind=='foot_candidate'):
                 if not (anat and kind=='arm_candidate'):reference.append(k)
             if anat and kind=='arm_candidate':arms.append(k)
-    return dict(children=children,policies=policies,faces=leaf_faces,parent=leaf_parent,
-                roles=leaf_roles,anatomy=leaf_anatomy,reference=reference,arms=arms)
+    result = dict(children=children,policies=policies,faces=leaf_faces,parent=leaf_parent,
+                  roles=leaf_roles,anatomy=leaf_anatomy,reference=reference,arms=arms)
+    # 070: only after the original 048B recognition and saved overrides.
+    # The fallback borrows this exact partition, never re-welds the model.
+    from island_recovery import recover
+    return recover(P, faces, comp, roles, active, cfg, bi, bw, unified, measure, groups, result)

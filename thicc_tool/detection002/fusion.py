@@ -6,6 +6,7 @@ import re
 import time
 import numpy as np
 from . import legacy_geometry as lg, skeleton, shape_recognition, surface_evidence
+from . import stickman_precheck
 from wwmi_role_evidence import _island_evidence, welded_island_evidence
 
 WEIGHTS = dict(surface=40., stickman=25., welded=12., shape=8., height=6.,
@@ -19,6 +20,11 @@ BOUNDS = dict(surface=(-1.,1.), stickman=(0.,1.), welded=(-.5,1.),
 class Quiet:
     def write(self, s): return len(s)
     def flush(self): pass
+
+
+def body_name(name):
+    """069: explicit Body marker takes precedence over conflicting name hints."""
+    return "body" in name.casefold()
 
 
 def classify_part(component_id, evidence, weights=None):
@@ -160,6 +166,8 @@ def evaluate(P, faces, comp, ini, meta, bones_path, load_bones, verbose=False, c
     verbose = context.options.debug
     mode=context.options.effective_detection_mode
     fast=mode=='fast'
+    use_precheck=fast and not verbose and context.options.analysis_profile=='production'
+    precheck_stats=dict(geometry=0,centroid=0,full=0,fallback=0,seconds=0.)
     V={n:context.vertex_ids(n) for n in names}
     body=[n for n in names if comp[n]>=3]; face=[n for n in names if comp[n]==2]
     filtered=face+body
@@ -173,7 +181,7 @@ def evaluate(P, faces, comp, ini, meta, bones_path, load_bones, verbose=False, c
     print('Mode:',mode,'| Weights:',WEIGHTS,'| face Zmax:',H,'| fixed 0/1/2 excluded')
     raw=[]; evidence={}; details={}; pending={}; resolved={}; calls=dict(surface=0,stickman=0,welded=0,topology=0,shape=0)
     for n in body:
-        lo,hi,nv=info[n]; named=bool(lg.SKIN_RE.search(n)); excluded=bool(lg.NOT_SKIN_RE.search(n) or lg.FREEZE_RE.search(n))
+        lo,hi,nv=info[n]; named=body_name(n) or bool(lg.SKIN_RE.search(n)); excluded=not body_name(n) and bool(lg.NOT_SKIN_RE.search(n) or lg.FREEZE_RE.search(n))
         height=bool(H>0 and lo<.15*H and hi>.70*H)
         if not excluded and (named or (height and nv>3000)): raw.append(n)
         evidence[n]=dict(surface=None,stickman=None,welded=None,shape=None,height=float(height),naming=-1. if excluded else float(named),topology=None,vertices=float(nv>3000))
@@ -181,7 +189,7 @@ def evaluate(P, faces, comp, ini, meta, bones_path, load_bones, verbose=False, c
         pending[n]={'surface','stickman','welded','shape','topology'}
     if raw:
         lo=min(info[n][0] for n in raw)
-        raw += [n for n in body if n not in raw and info[n][0]<.12*H and info[n][1]>lo-.04*H and info[n][1]<.65*H and not lg.NOT_SKIN_RE.search(n)]
+        raw += [n for n in body if n not in raw and info[n][0]<.12*H and info[n][1]>lo-.04*H and info[n][1]<.65*H and (body_name(n) or not lg.NOT_SKIN_RE.search(n))]
     for n in body: details[n]['raw_skin']=n in raw
 
     def exit_if_safe(n):
@@ -227,10 +235,13 @@ def evaluate(P, faces, comp, ini, meta, bones_path, load_bones, verbose=False, c
         bi,bw=context.bones(bones_path,N,load_bones); vg=os.path.join(bones_path,'BlendRemapVertexVG.buf')
         unified=os.path.isfile(vg) and os.path.getsize(vg)==N*bi.shape[1]*2
     except Exception as ex: print('[Detection] Bone data unavailable:',ex)
-    def stick(ns, anchor=False):
+    def stick(ns, anchor=False, prepared=None):
         v=union(ns); mask=np.zeros(N,bool); mask[v]=True; fm=np.zeros(N,bool); fm[np.intersect1d(faceids,v)]=True
         with contextlib.redirect_stdout(Quiet()):
-            r,s=skeleton.label_bones(P,bi,bw,H,vertex_mask=mask,triangles=triangles(ns),face_mask=fm if anchor else None)
+            if prepared is not None and not anchor:
+                r,s=stickman_precheck.label_prepared(P,bi,bw,H,mask,triangles(ns),prepared)
+            else:
+                r,s=skeleton.label_bones(P,bi,bw,H,vertex_mask=mask,triangles=triangles(ns),face_mask=fm if anchor else None)
         rw=skeleton.region_weights(bi,bw,r) if anchor else skeleton.region_weights(bi[v],bw[v],r); seeds=s['seeds']; C=s['centroid']
         good=all(seeds.get(k) is not None for k in ('foot_r','foot_l','head','hand_r','hand_l'))
         if good:
@@ -240,7 +251,25 @@ def evaluate(P, faces, comp, ini, meta, bones_path, load_bones, verbose=False, c
         if bi is not None and H>0:
             calls['stickman']+=1
             try:
-                rw,s,good=stick([n]); fractions={k:float(x.mean()) for k,x in rw.items()}
+                prepared=None
+                if use_precheck:
+                    t0=time.perf_counter()
+                    try:
+                        ids=union([n])
+                        reason,prepared=stickman_precheck.precheck(P[ids],bi[ids],bw[ids],H)
+                    except (ValueError,IndexError,FloatingPointError,OverflowError):
+                        reason,prepared=None,None
+                        precheck_stats['fallback']+=1
+                    finally:
+                        precheck_stats['seconds']+=time.perf_counter()-t0
+                    if reason:
+                        precheck_stats[reason.split(':',1)[0]]+=1
+                        details[n].update(stickman_complete=False)
+                        evidence[n]['stickman']=0.0
+                        pending[n].discard('stickman')
+                        return
+                    precheck_stats['full']+=1
+                rw,s,good=stick([n],prepared=prepared); fractions={k:float(x.mean()) for k,x in rw.items()}
                 details[n].update(stickman_complete=good,stickman_regions=fractions,stickman_seeds=s['seeds']); evidence[n]['stickman']=float(good)
             except Exception as ex: print('[Detection] individual Stickman',n,ex)
         pending[n].discard('stickman')
@@ -329,6 +358,8 @@ def evaluate(P, faces, comp, ini, meta, bones_path, load_bones, verbose=False, c
         if n in resolved: print('  Early Exit | range=%s | accumulated=%s | skipped=%s'%(f['score_bounds'],f['partial_score'],f['skipped_detectors']))
         if n in evidence:
             print('  raw=%s veto=%s | indexed=%s/%s welded=%s/%s | shape=%s | stickman_complete=%s | surface_all=%s surface_raw=%s source=%s' % (f.get('raw_skin'),f.get('veto_auto_skin'),f.get('islands'),f.get('dominant_fraction'),f.get('welded_islands'),f.get('welded_dominant_fraction'),f.get('shape',{}).get('label'),f.get('stickman_complete'),f.get('surface_all'),f.get('surface_raw'),f.get('surface_source')))
+    if use_precheck:
+        print('[Patch 068] Individual Stickman Precheck | geometry=%d | centroid=%d | full=%d | fallback=%d | %.3fs'%(precheck_stats['geometry'],precheck_stats['centroid'],precheck_stats['full'],precheck_stats['fallback'],precheck_stats['seconds']),flush=True)
     print('[Detection] Early exits: %d/%d | Calls: %s | Namespace: %s'%(len(resolved),len(body),calls,'global' if unified else 'local/unknown'))
     print('===== END WEIGHTED DETECTION | %.3fs =====\n'%(time.perf_counter()-start),flush=True)
     return final
