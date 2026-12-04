@@ -26,7 +26,7 @@ UI_ONLY = {'thicc_tool_gui.pyw', 'viewer3d.py', 'morphology_help.py',
            'environment_check.py', 'experiment_parameters.py', 'experiment_runner.py',
            'experiment_worker.py', 'experiment_workspace.py', 'library_experiment_analysis.py',
            'test_runner.py', 'morphology_defaults.py', 'morphology/__init__.py', 'morphology/engine.py', 'morphology/regional.py', 'morphology/viewer.py',
-           'live_preview.py', 'analysis_worker.py', 'morphology_history.py', 'morphology_history_dialog.py', 'generated_buffers.py'}
+           'live_preview.py', 'analysis_worker.py', 'morphology_history.py', 'morphology_history_dialog.py', 'generated_buffers.py', 'morphology_library.py', 'morphology_reuse_ui.py'}
 DETECTION = {'analysis_context.py', 'wwmi_role_evidence.py', 'wwmi_structure.py',
              'skeleton.py', 'shape_recognition.py', 'surface_classifier.py',
              'surface_evidence.py', 'surface_profile.py', 'surface_relations.py',
@@ -252,7 +252,15 @@ def session(*, publish=False, pin=False):
             raise RuntimeError('Thicc Tool source differs from the GUI session. Close and restart Thicc Tool.')
         _SESSION, _STAMPS = version, snapshot
     assert_unchanged()
-    if pin: os.environ[SESSION_ENV] = _SESSION['application_hash']
+    if pin:
+        os.environ[SESSION_ENV] = _SESSION['application_hash']
+        # The existing GUI pins the session before constructing App. Bind the
+        # 064E UI adapter there; workers and headless consumers never install it.
+        main=sys.modules.get('__main__')
+        if Path(getattr(main,'__file__','') or '').name.lower()=='thicc_tool_gui.pyw':
+            from morphology_reuse_ui import install
+            install(main.App,main.te)
+
     if publish: register(_SESSION)
     return _SESSION
 

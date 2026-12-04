@@ -1,7 +1,12 @@
-"""049A: centralized per-mod storage; private experiment snapshots stay isolated.
+"""067: consumer-contract compatibility for production analysis/context.
 
-049C stores all administrative sections in one per-mod cache.json. Never use the
-central original backup as an automatic recovery source in this phase.
+064B universal identity, non-destructive migration and shared derived cache.
+
+Instance settings and 062 transactional indexes remain independent. Immutable
+derived snapshots are shared by verified content and compatible data contracts.
+Detector/classifier/analysis code hashes are provenance, not production
+acceptance criteria. Raw detector evidence and private experiments remain strict.
+Never change installed meshes or INI while identifying or migrating a mod.
 """
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -12,6 +17,8 @@ from pathlib import Path
 import shutil
 import tempfile
 import time
+import threading
+import zipfile
 
 CACHE_ROOT = Path(__file__).resolve().parent.parent / 'cache'
 SCHEMA = 1
@@ -19,6 +26,11 @@ MOD_JSON = ('thicc.json', 'thicc_detection_cache.json', 'thicc_analysis_cache.js
             'thicc_shape_cache.json', '.thicc_surface_cache.json')
 PRIVATE_MARKER = '.thicc-private-snapshot'
 ORIGINAL_FILES = ('Position.buf', 'Vector.buf')
+IDENTITY_SCHEMA = 1
+STRUCTURE_FILES = ('Index.buf', 'Blend.buf', 'BlendRemapVertexVG.buf')
+_HASH_MEMO = {}
+_HASH_LOCK = threading.RLock()
+_READY = set()
 
 
 def now():
@@ -35,6 +47,65 @@ def sha256(path):
 
 def canonical_path(mod):
     return os.path.normcase(str(Path(mod).resolve()))
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     ensure_ascii=False, allow_nan=False).encode('utf-8')).hexdigest()
+
+
+def _stamp(path):
+    s = path.stat()
+    return (s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_dev, s.st_ino)
+
+
+def _identity_record(path):
+    path = Path(path)
+    if path.is_symlink():
+        raise ValueError('Symlink buffer is not supported for universal identity: ' + str(path))
+    key = canonical_path(path)
+    before = _stamp(path)
+    with _HASH_LOCK:
+        old = _HASH_MEMO.get(key)
+        if old is not None and old[0] == before:
+            return {'size': before[0], 'sha256': old[1]}
+    digest = sha256(path)
+    if _stamp(path) != before:
+        raise ValueError('Buffer changed while computing identity: ' + str(path))
+    with _HASH_LOCK:
+        _HASH_MEMO[key] = (before, digest)
+    return {'size': before[0], 'sha256': digest}
+
+
+def mod_identity(mod):
+    """Identity of original .buf content; relative names, not absolute paths."""
+    mod = Path(mod).resolve()
+    mesh = mod / 'Meshes'
+    if not mesh.is_dir():
+        raise ValueError('Not a mod folder: ' + str(mod))
+    if is_private(mod):
+        return {'uid': _digest(['private', canonical_path(mod)]), 'private': True}
+    flags = [(mesh / (n + '.orig')).is_file() for n in ORIGINAL_FILES]
+    records = {}
+    for p in sorted(mesh.rglob('*'), key=lambda x: x.relative_to(mesh).as_posix().casefold()):
+        if not p.is_file() or p.suffix.lower() != '.buf':
+            continue
+        name = p.relative_to(mesh).as_posix().casefold()
+        if name in records:
+            raise ValueError('Ambiguous buffer name: ' + name)
+        source = p
+        if name in ('position.buf', 'vector.buf') and all(flags):
+            source = p.with_name(p.name + '.orig')
+        records[name] = _identity_record(source)
+    if not all(n.casefold() in records for n in ORIGINAL_FILES):
+        raise ValueError('Position/Vector buffer pair is missing: ' + str(mesh))
+    incomplete = any(flags) and not all(flags)
+    manifest = {'schema': IDENTITY_SCHEMA, 'buffers': records}
+    # A half-original pair is not a proven shared identity. Keep it isolated.
+    if incomplete:
+        manifest['incomplete_original_pair'] = canonical_path(mod)
+    return {'uid': _digest(manifest), 'manifest': manifest,
+            'original_pair': 'incomplete' if incomplete else ('orig' if all(flags) else 'baseline')}
 
 
 @contextmanager
@@ -66,8 +137,10 @@ def lock(path):
         finally:
             stream.seek(0)
             if os.name == 'nt':
+                import msvcrt
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
             else:
+                import fcntl
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
@@ -84,6 +157,13 @@ def atomic_json(path, data):
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
+    if path.name == 'cache.json' and isinstance(data, dict) and data.get('universal_mod_id'):
+        try:
+            _publish_shared_index(path.parent, data)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            # The 062 local transaction is already committed. Sharing is an
+            # optional acceleration, not a reason to undo or misreport it.
+            print('[Shared Cache 064B] Local commit preserved; publication deferred:', str(exc), flush=True)
 
 
 def read_json(path, default):
@@ -138,7 +218,6 @@ def _copy_verified(source, target, expected=None):
             out.flush(); os.fsync(out.fileno())
         if sha256(tmp) != expected or sha256(source) != expected:
             raise RuntimeError('Source changed during verified copy: ' + str(source))
-        # All callers hold the per-mod lock; never overwrite an existing copy.
         if target.exists():
             if sha256(target) != expected:
                 raise ValueError('Cache destination changed: ' + str(target))
@@ -150,105 +229,1080 @@ def _copy_verified(source, target, expected=None):
         tmp.unlink(missing_ok=True)
 
 
+SECTIONS = dict(zip(MOD_JSON, ('settings', 'detection', 'analysis', 'shape', 'surface')))
+INDEX_SCHEMA = 1
+
+
 def _migrate(mod, directory):
-    for name in MOD_JSON:
-        source, target = mod / name, directory / name
+    """Import local JSON once by content; leave original legacy files untouched."""
+    path = directory / 'cache.json'
+    meta = read_json(path, {})
+    seen = meta.setdefault('legacy_local_imports', {})
+    changed = False
+    for name, section in SECTIONS.items():
+        source = Path(mod) / name
         if not source.is_file():
             continue
         digest = sha256(source)
-        if target.exists() and sha256(target) != digest:
-            # The central file is authoritative. Preserve the conflicting legacy
-            # file verbatim for manual review rather than silently replacing it.
-            target = directory / 'migration_conflicts' / digest / name
-            print('[Cache 049A] Legacy conflict preserved:', target, flush=True)
+        if digest in seen.get(name, []):
+            continue
+        target = directory / 'legacy_local' / digest / name
         _copy_verified(source, target, digest)
-        if sha256(source) != digest:
-            raise RuntimeError('Legacy JSON changed during migration: ' + str(source))
-        source.unlink()
-        print('[Cache 049A] Migrated:', name, '->', target, flush=True)
+        try:
+            value = read_json(target, {})
+            json.dumps(value, allow_nan=False)
+        except (ValueError, TypeError, OSError):
+            value = None
+        if value is not None and section not in meta:
+            meta[section] = value
+        elif value is not None and meta.get(section) != value:
+            print('[Migration 064A] Local conflict preserved:', target, flush=True)
+        seen.setdefault(name, []).append(digest)
+        changed = True
+        print('[Migration 064A] Local legacy JSON preserved:', name, flush=True)
+    if changed:
+        atomic_json(path, meta)
+
+
+def _merge_legacy(directory, meta=None):
+    """Import pre-049C wrappers without deleting or overriding prior data."""
+    path = directory / 'cache.json'
+    if meta is None:
+        meta = read_json(path, {})
+    if meta.get('index_schema', INDEX_SCHEMA) != INDEX_SCHEMA:
+        raise ValueError('Unsupported unified cache schema: ' + str(path))
+    changed = 'index_schema' not in meta
+    meta['index_schema'] = INDEX_SCHEMA
+    seen = meta.setdefault('legacy_section_imports', {})
+    for name, section in SECTIONS.items():
+        old = directory / name
+        if not old.is_file():
+            continue
+        checksum = sha256(old)
+        if checksum in seen.get(name, []):
+            continue
+        _copy_verified(old, directory/'legacy_local'/checksum/name, checksum)
+        try:
+            value = read_json(old, {})
+            json.dumps(value, allow_nan=False)
+        except (ValueError, TypeError, OSError):
+            value = None
+        if value is not None and section not in meta:
+            meta[section] = value
+        elif value is not None and meta[section] != value:
+            print('[Migration 064A] Central legacy conflict preserved:', old, flush=True)
+        seen.setdefault(name, []).append(checksum)
+        changed = True
+    if changed:
+        atomic_json(path, meta)
+
+
+def _valid_legacy_uid(uid):
+    return isinstance(uid, str) and len(uid) == 32 and all(c in '0123456789abcdef' for c in uid)
+
+
+def _legacy_evidence(meta, identity):
+    """Compare the subset of geometry recorded by the old schema.
+
+    A legacy record cannot prove unrecorded buffers. Such matches remain
+    labelled partial, and existing cache readers still verify dependencies.
+    """
+    records = identity['manifest']['buffers']
+    original = {n: records[n.casefold()] for n in ORIGINAL_FILES}
+    structure = {n: records.get(n.casefold()) for n in STRUCTURE_FILES}
+    revisions = []
+    old = meta.get('original_revisions', {})
+    if isinstance(old, dict):
+        for r in old.values():
+            if isinstance(r, dict):
+                revisions.append((r.get('files'), r.get('structure')))
+    history = meta.get('morphology_history', [])
+    if isinstance(history, list):
+        for row in history:
+            if not isinstance(row, dict):
+                continue
+            for gen in row.get('generations', []):
+                if not isinstance(gen, dict):
+                    continue
+                source = gen.get('source', {})
+                if isinstance(source, dict):
+                    revisions.append((source.get('original'), source.get('structure')))
+    usable = [(a, b) for a, b in revisions if isinstance(a, dict) and
+              all(n in a for n in ORIGINAL_FILES) and isinstance(b, dict)]
+    if not usable:
+        return 'unknown'
+    for a, b in usable:
+        if a == original and all(b.get(n) == structure[n] for n in STRUCTURE_FILES):
+            return 'partial'
+    return 'different'
+
+
+def _copy_cache_tree(source, target):
+    """Verified copy of persistent cache data. Locks/temp are not payloads."""
+    source, target = Path(source), Path(target)
+    for p in sorted(source.rglob('*')):
+        rel = p.relative_to(source)
+        if any(part == 'temp' or part.endswith('.lock') or part.endswith('.tmp') for part in rel.parts):
+            continue
+        if p.is_symlink():
+            raise ValueError('Unsafe cache symlink: ' + str(p))
+        if p.is_file():
+            _copy_verified(p, target / rel)
+
+
+def _archive_legacy(root, universal, uid, identity, canonical):
+    """Preserve all matching legacy directories under one identity.
+
+    Old directories and registry entries remain untouched. The archive is
+    committed with a marker only after all persistent files were verified.
+    """
+    candidates = []
+    with lock(root/'.registry.lock'):
+        registry = read_json(root/'registry.json', {})
+    old_entries = dict(registry.get('mods', {}))
+    # Also discover unregistered old directories (e.g. an interrupted update).
+    for p in (root/'mods').iterdir():
+        if _valid_legacy_uid(p.name) and p.is_dir() and not p.is_symlink() and p.name not in old_entries:
+            try:
+                m = read_json(p/'cache.json', {})
+                old_entries[p.name] = {'canonical_path': m.get('canonical_path'), 'path': m.get('mod_path')}
+            except (OSError, ValueError):
+                continue
+    for old_uid, entry in sorted(old_entries.items()):
+        if not _valid_legacy_uid(old_uid) or not isinstance(entry, dict):
+            continue
+        source = root/'mods'/old_uid
+        if not source.is_dir() or source.is_symlink():
+            continue
+        old_path = entry.get('canonical_path') or entry.get('path')
+        same_path = old_path == canonical
+        try:
+            with lock(source/'.mod.lock'):
+                meta = read_json(source/'cache.json', {})
+                evidence = _legacy_evidence(meta, identity)
+                if evidence == 'different' or (evidence == 'unknown' and not same_path):
+                    continue
+                if old_path and (Path(old_path)/'Meshes').is_dir():
+                    # Even matching old subset is insufficient when full content
+                    # of a still-existing other copy proves it differs.
+                    try:
+                        full = mod_identity(old_path)
+                    except (OSError, ValueError):
+                        full = None
+                    if full and full['uid'] != uid:
+                        continue
+                    if full and full['uid'] == uid and evidence == 'partial':
+                        evidence = 'full-current-path'
+                if evidence == 'unknown' and not same_path:
+                    continue
+                if identity['original_pair'] == 'incomplete' and not same_path:
+                    continue
+                archive = universal/'legacy'/old_uid
+                marker = archive/'migration.json'
+                if not marker.exists():
+                    archive.parent.mkdir(parents=True, exist_ok=True)
+                    stage = Path(tempfile.mkdtemp(prefix='.migration-', dir=archive.parent))
+                    try:
+                        _copy_cache_tree(source, stage)
+                        atomic_json(stage/'migration.json', {'source_uid': old_uid, 'source_path': old_path,
+                                                             'evidence': evidence, 'migrated_at': now()})
+                        if archive.exists():
+                            # Preserve an incomplete older archive rather than overwrite it.
+                            prior = Path(tempfile.mkdtemp(prefix='.incomplete-', dir=archive.parent))
+                            prior.rmdir()
+                            archive.rename(prior)
+                        stage.rename(archive)
+                    finally:
+                        if stage.exists():
+                            shutil.rmtree(stage)
+                    print('[Migration 064A] Preserved legacy cache:', old_uid, '('+evidence+')', flush=True)
+                candidates.append((old_uid, old_path, archive, evidence))
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            print('[Migration 064A] Legacy cache retained; migration deferred:', old_uid, str(exc), flush=True)
+    return candidates
+
+
+def _initial_instance(universal, directory, identity, canonical, mod, candidates):
+    """Keep distinct settings and old histories. Seed a new physical instance.
+
+    Prefer exact prior path, then an already-known identical instance, then
+    one unambiguous legacy archive. Never choose between conflicting settings.
+    """
+    path = directory/'cache.json'
+    if path.exists():
+        return
+    exact = [a for a in candidates if a[1] == canonical]
+    source = exact[0][2] if len(exact) == 1 else None
+    prior = []
+    provenance = exact[0][3] if source else None
+    if source is None and identity['original_pair'] != 'incomplete':
+        prior = []
+        for p in sorted((universal/'instances').glob('*/cache.json')):
+            if p.parent == directory:
+                continue
+            try:
+                m = read_json(p, {})
+                if m.get('universal_mod_id') == identity['uid']:
+                    prior.append((p.parent, m))
+            except (OSError, ValueError):
+                continue
+        if len(prior) == 1:
+            source, provenance = prior[0][0], 'same-universal-identity'
+        elif prior and all(isinstance(m.get('settings'), dict) and m.get('settings') == prior[0][1].get('settings') for _, m in prior):
+            # Multiple copies with identical settings are unambiguous.
+            source, provenance = prior[0][0], 'same-universal-settings'
+        elif not prior and len(candidates) == 1:
+            source, provenance = candidates[0][2], candidates[0][3]
+        elif len(prior) > 1 or len(candidates) > 1:
+            print('[Migration 064A] Multiple prior instances preserved; no arbitrary settings selected.', flush=True)
+    directory.mkdir(parents=True, exist_ok=True)
+    meta = {}
+    if source is not None:
+        with lock(source/'.mod.lock'):
+            try:
+                meta = read_json(source/'cache.json', {})
+                # Copy payload before publishing cache.json, so interruption is
+                # resumable without exposing references to missing files.
+                for p in sorted(source.rglob('*')) if provenance != 'unknown' else ():
+                    rel = p.relative_to(source)
+                    if rel.as_posix() in ('cache.json', 'migration.json') or any(
+                            x == 'temp' or x.endswith('.lock') or x.endswith('.tmp') for x in rel.parts):
+                        continue
+                    if p.is_symlink():
+                        raise ValueError('Unsafe cache symlink: ' + str(p))
+                    if p.is_file():
+                        _copy_verified(p, directory/rel)
+            except (ValueError, TypeError) as exc:
+                print('[Migration 064A] Prior metadata retained at source:', str(exc), flush=True)
+                raise
+        # Unknown same-path data may contain unverified geometry/history. Keep
+        # the complete old cache in the archive; recover only current settings.
+        if provenance == 'unknown':
+            # Settings-only history is harmless to restore; never expose a
+            # generation without enough original geometry evidence.
+            old_history = meta.get('morphology_history', [])
+            settings_only = [r for r in old_history if isinstance(r, dict) and not r.get('generations')] if isinstance(old_history, list) else []
+            meta = {k: v for k, v in meta.items() if k == 'settings'}
+            meta['morphology_history'] = settings_only
+    if source is None and identity['original_pair'] != 'incomplete' and prior:
+        anatomical_keys = ('skin', 'freeze', 'move', 'anatomy', 'virtual_subparts', 'landmarks')
+        common = []
+        for _, prior_meta in prior:
+            settings = prior_meta.get('settings')
+            if not isinstance(settings, dict):
+                common = []; break
+            common.append({k: settings.get(k, {} if k in ('virtual_subparts', 'landmarks') else []) for k in anatomical_keys})
+        if common and all(value == common[0] for value in common):
+            meta['settings'] = common[0]
+            print('[Migration 064B] Common anatomical settings recovered; conflicting morphology settings preserved in source instances.', flush=True)
+    instance_uid = directory.name
+    meta.update(schema=SCHEMA, mod_uid=instance_uid, universal_mod_id=identity['uid'],
+                mod_path=str(mod), canonical_path=canonical, display_name=mod.name,
+                identity_schema=IDENTITY_SCHEMA)
+    meta.setdefault('created_at', now())
+    meta.setdefault('original_revisions', {})
+    meta.setdefault('morphology_history', [])
+    if source is not None:
+        meta['migration_064a'] = {'source': str(source), 'evidence': provenance, 'at': now()}
+    atomic_json(path, meta)
+    print('[Identity 064A] Instance:', instance_uid, '|', mod, flush=True)
+    if source is not None:
+        print('[Migration 064A] Settings recovered:', int(isinstance(meta.get('settings'), dict)),
+              '| configurations:', len(meta.get('morphology_history', [])), flush=True)
 
 
 def mod_cache_dir(mod):
     mod = Path(mod).resolve()
     if is_private(mod):
         return mod
-    if not (mod / 'Meshes').is_dir():
-        raise ValueError('Not a mod folder: ' + str(mod))
     root = initialize()
     canonical = canonical_path(mod)
-    # Stable for this canonical location; never merge two copies just by name.
-    uid = hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]
-    directory = root / 'mods' / uid
-    directory.mkdir(parents=True, exist_ok=True)
-    meta_path = directory / 'cache.json'
-    with lock(directory / '.mod.lock'):
-        meta = read_json(meta_path, {'schema': SCHEMA, 'mod_uid': uid,
-                                   'mod_path': str(mod), 'canonical_path': canonical,
-                                   'display_name': mod.name, 'created_at': now(),
-                                   'original_revisions': {}, 'morphology_history': []})
-        if meta.get('schema') != SCHEMA or meta.get('canonical_path') != canonical or meta.get('mod_uid') != uid:
-            raise ValueError('Cache identity mismatch: ' + str(directory))
-        if not meta_path.exists():
-            atomic_json(meta_path, meta)
-        for name in ('original', 'buffers', 'context', 'temp'):
-            (directory / name).mkdir(exist_ok=True)
-        _migrate(mod, directory)
-        _merge_legacy(directory, meta)
-    with lock(root / '.registry.lock'):
-        path = root / 'registry.json'; registry = read_json(path, {})
-        entry = registry['mods'].get(uid)
-        if entry is not None and entry.get('canonical_path') != canonical:
-            raise ValueError('Registry identity collision: ' + uid)
-        if entry is None:
-            registry['mods'][uid] = {'name': mod.name, 'path': str(mod),
-                                      'canonical_path': canonical, 'registered_at': now()}
-            atomic_json(path, registry)
+    identity = mod_identity(mod)
+    uid = identity['uid']
+    instance_uid = hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]
+    universal = root/'mods'/uid
+    directory = universal/'instances'/instance_uid
+    key = (str(root), uid, instance_uid)
+    if key in _READY and (directory/'cache.json').is_file():
+        return directory
+    universal.mkdir(parents=True, exist_ok=True)
+    with lock(universal/'.identity.lock'):
+        manifest_path = universal/'identity.json'
+        current = read_json(manifest_path, {})
+        if current and current.get('manifest') != identity['manifest']:
+            raise ValueError('Universal mod identity collision: ' + uid)
+        if not current:
+            atomic_json(manifest_path, {'uid': uid, 'manifest': identity['manifest'], 'created_at': now()})
+        (universal/'instances').mkdir(exist_ok=True)
+        # Registry is read under its own lock before legacy directories are
+        # locked. No code holds registry lock while waiting on a mod lock.
+        # Existing instances are already migrated; a new instance triggers a
+        # fresh scan of old directories, including those discovered since then.
+        candidates = [] if (directory/'cache.json').is_file() else _archive_legacy(root, universal, uid, identity, canonical)
+        directory.mkdir(parents=True, exist_ok=True)
+        with lock(directory/'.mod.lock'):
+            _initial_instance(universal, directory, identity, canonical, mod, candidates)
+            meta = read_json(directory/'cache.json', {})
+            if meta.get('universal_mod_id') != uid or meta.get('canonical_path') != canonical:
+                raise ValueError('Cache instance identity mismatch: ' + str(directory))
+            for name in ('original', 'buffers', 'context', 'temp'):
+                (directory/name).mkdir(exist_ok=True)
+            _merge_legacy(directory, meta)
+            _migrate(mod, directory)
+            try:
+                _publish_shared_index(directory, read_json(directory/'cache.json', {}))
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+                print('[Shared Cache 064B] Existing instance retained; import deferred:', str(exc), flush=True)
+        with lock(root/'.registry.lock'):
+            registry = read_json(root/'registry.json', {})
+            identities = registry.setdefault('identities', {})
+            entry = identities.setdefault(uid, {'manifest': identity['manifest'], 'created_at': now(), 'instances': {}})
+            if entry.get('manifest') != identity['manifest']:
+                raise ValueError('Registry universal identity mismatch: ' + uid)
+            entry.setdefault('instances', {})[instance_uid] = {'path': str(mod), 'canonical_path': canonical,
+                                                               'name': mod.name, 'last_seen': now()}
+            atomic_json(root/'registry.json', registry)
+        print('[Identity 064A] Universal Mod ID:', uid, '| originals:', identity['original_pair'], flush=True)
+        print('[Patch 064A] Universal Mod Identity & Safe Migration completed.', flush=True)
+        print('[Patch 064B] Shared Cache & Instance Management completed.', flush=True)
+        print('[Patch 067] Consumer Contract Analysis & Context Cache completed.', flush=True)
+        _READY.add(key)
     return directory
 
 
-# The original wrapper schemas remain intact inside their sections. The
-# registry and protected-original metadata keep their 049A schema.
-SECTIONS = dict(zip(MOD_JSON, ('settings', 'detection', 'analysis', 'shape', 'surface')))
-INDEX_SCHEMA = 1
+
+# 064B: shared immutable snapshots. The per-instance index remains the
+# transactional writer used by 062. Only derived records cross instances;
+# current settings, original files and installed buffers never do.
+_SHARED_PUBLISHED = set()
+_SHARED_EXPECTED = {}
+_SHARED_SECTION_NAMES = ('detection', 'analysis', 'morphology_context', 'morphology_frame')
+
+# 067 — The consumer contract is a REQUIRED DATA inventory, not a code hash.
+# Extend these sets whenever a new mandatory Wardrobe or morphology input is
+# introduced. Extend morphology_context._pack/_unpack at the same time for
+# new numerical data. A changed meaning/layout of an existing value requires
+# a schema change in the producing/consuming module, not a detector version bump.
+# Optional diagnostic evidence and optional derived frames are not required to
+# regenerate an already accepted Wardrobe/anatomy snapshot.
+ANALYSIS_REQUIRED_FIELDS = frozenset((
+    'parts', 'cfg', 'landmarks', 'natural', 'draw_meta', 'role_evidence',
+    'ready', 'subparts', 'split_parents', 'full_body', 'ini', 'warnings',
+    'height', 'stickman', 'skeleton_status',
+))
+CONTEXT_REQUIRED_FIELDS = frozenset((
+    'names', 'draws', 'child_parent', 'skin', 'garments', 'frozen',
+    'auto_frozen', 'morphology_refs', 'reference', 'height', 'landmarks',
+    'natural', 'arm_note', 'stickman', 'anatomy_names', 'effective_anatomy',
+    'virtual_subparts', 'profile', 'central_axis_available',
+    'central_axis_stickman_complete', 'vertices',
+))
+CONTEXT_REQUIRED_ARRAYS = frozenset((
+    'skin_v', 'skin_core', 'skin_tri', 'armw', 'central_axis',
+))
+REQUIRED_LANDMARKS = frozenset((
+    'ankle', 'knee', 'crotch', 'apex', 'apex_y', 'waist', 'hip_half', 'hip_z', 'cy',
+))
+_CODE_PROVENANCE_067 = frozenset(('detectors_hash', 'classifier_hash', 'analysis_hash'))
+# Key comparison at the storage boundary keeps the existing worker API and
+# engine hash protocol intact. The record still retains its actual origin.
+_CONTRACT_SECTIONS_067 = frozenset(('analysis', 'morphology_context', 'morphology_frame'))
+_CONTEXT_CHECKS_067 = set()
 
 
-def _merge_legacy(directory, meta=None):
-    """Caller owns .mod.lock. Commit first, verify, then remove old files."""
-    path = directory / 'cache.json'
-    if meta is None: meta = read_json(path, {})
-    if meta.get('index_schema', INDEX_SCHEMA) != INDEX_SCHEMA:
-        raise ValueError('Unsupported unified cache schema: ' + str(path))
-    changed = 'index_schema' not in meta
-    if not changed and not any((directory/name).is_file() for name in SECTIONS): return
-    meta['index_schema'] = INDEX_SCHEMA
-    pending = []
-    for name, section in SECTIONS.items():
-        old = directory / name
-        if not old.is_file(): continue
-        checksum = sha256(old)
+def _contract_key(section, keys):
+    if not isinstance(keys, dict):
+        return None
+    if section not in _CONTRACT_SECTIONS_067 or 'experiment_ini_hash' in keys:
+        return dict(keys)
+    # Keep EVERY other dependency, including new keys introduced in future.
+    # Never discard actual input geometry, anatomy settings, or schema.
+    return {k: v for k, v in keys.items()
+            if k not in _CODE_PROVENANCE_067 and k != 'mod_path'}
+
+
+def _compatible_record(section, record, expected):
+    keys = _shared_key(section, record)
+    return keys is not None and _contract_key(section, keys) == _contract_key(section, expected)
+
+
+def _require_fields(value, names, label):
+    if not isinstance(value, dict):
+        raise ValueError(label + ' is not a valid mapping')
+    missing = sorted(set(names) - set(value))
+    if missing:
+        raise ValueError(label + ' missing required data: ' + ', '.join(missing))
+
+
+def _validate_landmarks(value, label):
+    import math
+    _require_fields(value, REQUIRED_LANDMARKS, label)
+    if any(isinstance(value[n], bool) or not isinstance(value[n], (float, int))
+           or not math.isfinite(value[n]) for n in REQUIRED_LANDMARKS):
+        raise ValueError(label + ' contains invalid numerical data')
+
+
+def _validate_analysis_067(result, metadata):
+    import math
+    _require_fields(result, ANALYSIS_REQUIRED_FIELDS, 'Wardrobe/analysis')
+    if result['ready'] is not True:
+        raise ValueError('Analysis is not ready; incomplete anatomy is not a reusable result')
+    for n in ('cfg', 'draw_meta', 'role_evidence', 'subparts', 'full_body'):
+        if not isinstance(result[n], dict):
+            raise ValueError('Invalid analysis field: ' + n)
+    for n in ('parts', 'split_parents', 'warnings'):
+        if not isinstance(result[n], list):
+            raise ValueError('Invalid analysis field: ' + n)
+    names = []
+    for row in result['parts']:
+        if not isinstance(row, (list, tuple)) or len(row) != 6 or row[1] not in ('skin', 'garment', 'frozen'):
+            raise ValueError('Invalid Wardrobe part record')
+        names.append(row[0])
+        if not all(isinstance(v, (float, int)) and not isinstance(v, bool) and math.isfinite(v) for v in row[2:5]):
+            raise ValueError('Invalid Wardrobe part measurements')
+    if len(names) != len(set(names)) or set(names) != set(metadata) or not names:
+        raise ValueError('Wardrobe part inventory differs from current geometry')
+    if set(result['draw_meta']) != set(metadata):
+        raise ValueError('Wardrobe draw metadata inventory differs')
+    if not set(result['split_parents']) <= set(names):
+        raise ValueError('Invalid virtual subpart parents')
+    for parent in result['split_parents']:
+        children = result['subparts'].get(parent)
+        if not isinstance(children, list) or not children:
+            raise ValueError('Missing split-part data: ' + parent)
+        for child in children:
+            _require_fields(child, ('id', 'role', 'anatomy', 'zmin', 'zmax', 'vertices'), 'Virtual subpart')
+            if child['role'] not in ('skin', 'garment', 'frozen'):
+                raise ValueError('Invalid virtual subpart role')
+    _validate_landmarks(result['landmarks'], 'Analysis landmarks')
+    _validate_landmarks(result['natural'], 'Analysis natural landmarks')
+    if not isinstance(result['height'], (float, int)) or not math.isfinite(result['height']) or result['height'] <= 0:
+        raise ValueError('Invalid analysis height')
+    if not isinstance(result['stickman'], bool):
+        raise ValueError('Invalid analysis Stickman state')
+    _require_fields(result['cfg'], ('anatomy', 'virtual_subparts'), 'Analysis settings')
+    if not isinstance(result['cfg']['anatomy'], list) or not isinstance(result['cfg']['virtual_subparts'], dict):
+        raise ValueError('Invalid analysis anatomy inventory')
+    return True
+
+
+def _context_agrees_with_analysis(record, result):
+    if result is None:
+        return
+    data = record['data']
+    cfg = result['cfg']
+    if (data['effective_anatomy'] != cfg['anatomy'] or
+            data['virtual_subparts'] != cfg['virtual_subparts'] or
+            data['landmarks'] != result['landmarks'] or
+            data['natural'] != result['natural'] or
+            data['height'] != result['height'] or
+            data['stickman'] != result['stickman']):
+        raise ValueError('Context measurements/anatomy do not belong to the cached Wardrobe')
+    roles = {n: role for role, group in (('skin', 'skin'), ('garment', 'garments'), ('frozen', 'frozen'))
+             for n in data[group]}
+    if set(data['child_parent'].values()) != {row[0] for row in result['parts']}:
+        raise ValueError('Context leaf inventory does not match Wardrobe')
+    for row in result['parts']:
+        parent, role = row[:2]
+        if parent in result['split_parents']:
+            for child in result['subparts'][parent]:
+                if roles.get(child['id']) != child['role']:
+                    raise ValueError('Context virtual subpart role differs: ' + child['id'])
+        elif roles.get(parent) != role:
+            raise ValueError('Context role differs: ' + parent)
+
+
+def _validate_context_067(record, path, vertices, result=None):
+    # Use the actual consumer decoder in addition to the explicit contract.
+    # This catches new mandatory arrays/metadata, wrong types, index bounds,
+    # shapes, non-finite data and semantic layout checks implemented there.
+    import numpy as np
+    from morphology_context import _unpack
+    data = record.get('data')
+    _require_fields(data, CONTEXT_REQUIRED_FIELDS, 'Numerical context')
+    if data['profile'] != 'production':
+        raise ValueError('Non-production context cannot satisfy production Analyze')
+    if type(vertices) is not int or vertices <= 0 or data['vertices'] != vertices:
+        raise ValueError('Context vertex count differs from original Position.buf')
+    _validate_landmarks(data['landmarks'], 'Context landmarks')
+    _validate_landmarks(data['natural'], 'Context natural landmarks')
+    _context_agrees_with_analysis(record, result)
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != record['size']:
+        raise ValueError('Context sidecar missing or invalid size')
+    # Memoize only completed validation of a specific immutable payload +
+    # metadata + file stamp. Any changed bytes/metadata invalidate this memo.
+    stamp = _stamp(path)
+    signature = (str(path.resolve()), stamp, record['sha256'], _digest(data), vertices,
+                 tuple(sorted(CONTEXT_REQUIRED_FIELDS)), tuple(sorted(CONTEXT_REQUIRED_ARRAYS)), id(_unpack))
+    if signature in _CONTEXT_CHECKS_067:
+        return True
+    if sha256(path) != record['sha256']:
+        raise ValueError('Context sidecar SHA-256 mismatch')
+    with np.load(path, allow_pickle=False) as z:
+        missing = sorted(CONTEXT_REQUIRED_ARRAYS - set(z.files))
+        if missing:
+            raise ValueError('Numerical context missing required arrays: ' + ', '.join(missing))
+        _unpack(data, z, vertices)
+    if _stamp(path) != stamp:
+        raise ValueError('Context sidecar changed during validation')
+    if len(_CONTEXT_CHECKS_067) >= 256:
+        _CONTEXT_CHECKS_067.clear()
+    _CONTEXT_CHECKS_067.add(signature)
+    return True
+
+
+def _bind_context_067(record, expected):
+    from copy import deepcopy
+    if record.get('key') == expected:
+        return record
+    # This is an API compatibility binding only, NOT a claim that the old
+    # snapshot was computed with the current detector. Keep actual origin.
+    bound = deepcopy(record)
+    bound.setdefault('compatibility_origin_key_067', deepcopy(record['key']))
+    bound['key'] = dict(expected)
+    bound['integrity'] = _context_integrity(bound)
+    return bound
+
+
+def _universal_directory(directory, meta=None):
+    directory = Path(directory)
+    if directory.parent.name != 'instances':
+        return None
+    universal = directory.parent.parent
+    if len(universal.name) != 64 or any(c not in '0123456789abcdef' for c in universal.name):
+        return None
+    if universal.parent != CACHE_ROOT / 'mods':
+        return None
+    if meta is not None and meta.get('universal_mod_id') != universal.name:
+        return None
+    return universal
+
+
+def _canonical_bytes(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'),
+                      ensure_ascii=False, allow_nan=False).encode('utf-8')
+
+
+def _wrapper_integrity(payload):
+    # Exact detection_cache.digest([('payload', payload)]) protocol.
+    return hashlib.sha256(_canonical_bytes('payload') + b'\0' +
+                          _canonical_bytes(payload) + b'\0').hexdigest()
+
+
+def _context_integrity(record):
+    return _digest({k: v for k, v in record.items() if k != 'integrity'})
+
+
+def _hex64(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+
+def _shared_key(section, record):
+    """Validate the sealed record and return its original key protocol."""
+    if not isinstance(record, dict):
+        return None
+    try:
+        if section in ('analysis', 'detection'):
+            payload = record.get('payload')
+            from detection_cache import SCHEMA as analysis_schema
+            if record.get('schema') != analysis_schema or not isinstance(payload, dict):
+                return None
+            if record.get('integrity') != _wrapper_integrity(payload):
+                return None
+            if section == 'analysis':
+                keys = payload.get('keys')
+                if not isinstance(keys, dict) or not isinstance(payload.get('result'), dict):
+                    return None
+                keys = {k: v for k, v in keys.items() if k != 'mod_path'}
+                if not all(_hex64(keys.get(k)) for k in ('mesh_hash', 'config_hash')):
+                    return None
+                return keys
+            keys = {k: payload.get(k) for k in ('mesh_hash', 'detectors_hash')}
+            if not all(_hex64(v) for v in keys.values()) or not isinstance(payload.get('parts'), dict):
+                return None
+            return keys
+        if section in ('morphology_context', 'morphology_frame'):
+            from morphology_context import SCHEMA as context_schema
+            if record.get('schema') != context_schema or record.get('integrity') != _context_integrity(record):
+                return None
+            if not _hex64(record.get('sha256')) or not isinstance(record.get('size'), int) or record['size'] <= 0:
+                return None
+            rel = record.get('file')
+            if section == 'morphology_frame':
+                if rel != 'context/frame.npz' or not _hex64(record.get('parent_sha256')):
+                    return None
+            elif rel not in ('context/anatomy.npz', 'context/anatomy-' + record['sha256'] + '.npz'):
+                return None
+            keys = record.get('key')
+            if not isinstance(keys, dict) or keys.get('schema') != context_schema:
+                return None
+            if not all(_hex64(keys.get(k)) for k in ('mesh_hash', 'settings_hash')):
+                return None
+            return keys
+    except (ImportError, ValueError, TypeError, KeyError):
+        return None
+    return None
+
+
+def _shared_bucket(universal, section, keys):
+    stable = section in _CONTRACT_SECTIONS_067 and 'experiment_ini_hash' not in keys
+    token = _digest(_contract_key(section, keys))
+    return universal / 'shared_cache' / section / (('067-' if stable else '') + token)
+
+
+def _record_stamp(section, record):
+    if section in ('analysis', 'detection'):
+        value = record.get('payload', {}).get('created_at', 0)
         try:
-            value = read_json(old, {})
-            # Reject non-standard NaN/Infinity before committing.
-            json.dumps(value, allow_nan=False)
-        except (ValueError, TypeError, OSError):
-            _copy_verified(old, directory/'migration_conflicts'/checksum/name, checksum)
-            pending.append((old, checksum, None, None)); continue
-        if section in meta and meta[section] != value:
-            _copy_verified(old, directory/'migration_conflicts'/checksum/name, checksum)
-            pending.append((old, checksum, None, None)); continue
-        if section not in meta:
-            meta[section] = value; changed = True
-        pending.append((old, checksum, section, value))
-    if changed: atomic_json(path, meta)
-    verified = read_json(path, {})
-    for old, checksum, section, value in pending:
-        if section is not None and verified.get(section) != value:
-            raise RuntimeError('Unified cache migration verification failed: ' + str(old))
-        if sha256(old) != checksum:
-            raise RuntimeError('Legacy file changed during migration: ' + str(old))
-        old.unlink()
-        print('[Cache 049C] Unified:', old.name, '->', section or 'migration_conflicts', flush=True)
+            return float(value)
+        except (ValueError, TypeError):
+            return 0.0
+    try:
+        return datetime.fromisoformat(record.get('created_at', '')).timestamp()
+    except (ValueError, TypeError):
+        return 0.0
 
+
+def _publish_shared_record(universal, directory, section, record):
+    keys = _shared_key(section, record)
+    if keys is None or 'experiment_ini_hash' in keys:
+        return False
+    token = record['integrity']
+    target = _shared_bucket(universal, section, keys) / (token + '.json')
+    if target.is_file():
+        return True
+    # Immutable shared files; lock order is always instance -> shared. No
+    # shared reader holds the shared lock while opening an instance lock.
+    with lock(universal / 'shared_cache' / '.shared.lock'):
+        if target.is_file():
+            return True
+        if section in ('morphology_context', 'morphology_frame'):
+            source = directory / record['file']
+            if not source.is_file() or source.is_symlink() or source.stat().st_size != record['size']:
+                return False
+            _copy_verified(source, universal / 'shared_cache' / 'payloads' / (record['sha256'] + '.npz'), record['sha256'])
+        atomic_json(target, record)
+    return True
+
+
+def _publish_shared_index(directory, meta):
+    universal = _universal_directory(directory, meta)
+    if universal is None:
+        return
+    # The 064A half-original identity is deliberately isolated. It must not
+    # be promoted to a shared identity or used to seed another instance.
+    identity = read_json(universal / 'identity.json', {}).get('manifest', {})
+    if 'incomplete_original_pair' in identity:
+        return
+    for section in _SHARED_SECTION_NAMES:
+        record = meta.get(section)
+        if not isinstance(record, dict):
+            continue
+        token = record.get('integrity')
+        if not _hex64(token):
+            continue
+        memo = (str(universal), section, token)
+        if memo in _SHARED_PUBLISHED:
+            continue
+        if _publish_shared_record(universal, Path(directory), section, record):
+            _SHARED_PUBLISHED.add(memo)
+
+
+def _import_shared_peers(directory):
+    """Lazy one-time import per instance revision; 064A data stays in place."""
+    universal = _universal_directory(directory)
+    if universal is None:
+        return
+    for parent in ('instances', 'legacy'):
+        for path in sorted((universal / parent).glob('*/cache.json')):
+            if path.parent == directory or path.is_symlink() or path.parent.is_symlink():
+                continue
+            try:
+                # Never hold the current instance lock while reading a peer.
+                # A peer may publish simultaneously; atomic JSON is the commit.
+                with lock(path.parent / '.mod.lock'):
+                    stamp = _stamp(path)
+                    memo = ('peer', str(path), stamp)
+                    if memo in _SHARED_PUBLISHED:
+                        continue
+                    peer = read_json(path, {})
+                    if parent == 'instances' and peer.get('universal_mod_id') != universal.name:
+                        continue
+                    if parent == 'legacy':
+                        marker = read_json(path.parent / 'migration.json', {})
+                        if marker.get('evidence') not in ('partial', 'full-current-path'):
+                            continue
+                    for section in _SHARED_SECTION_NAMES:
+                        record = peer.get(section)
+                        if not isinstance(record, dict):
+                            continue
+                        token = record.get('integrity')
+                        if not _hex64(token):
+                            continue
+                        record_memo = (str(universal), section, token)
+                        if record_memo not in _SHARED_PUBLISHED:
+                            if _publish_shared_record(universal, path.parent, section, record):
+                                _SHARED_PUBLISHED.add(record_memo)
+                    _SHARED_PUBLISHED.add(memo)
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                print('[Shared Cache 064B] Peer retained; import skipped:', str(exc), flush=True)
+
+
+def _shared_records(directory, section, keys, *, legacy=False):
+    universal = _universal_directory(directory)
+    if universal is None:
+        return []
+    bucket = _shared_bucket(universal, section, keys)
+    if legacy:
+        if section not in _CONTRACT_SECTIONS_067:
+            return []
+        # Old 064B buckets contain the exact detector/code hashes. Read them
+        # only when normal candidates cannot satisfy the current contract.
+        # Never purge or modify the old archive.
+        paths = (p for p in bucket.parent.glob('*/*.json')
+                 if _hex64(p.parent.name) and not p.parent.is_symlink())
+    else:
+        paths = bucket.glob('*.json')
+    out = []
+    for p in paths:
+        if p.is_symlink():
+            continue
+        try:
+            record = read_json(p, {})
+            if p.stem == record.get('integrity') and _compatible_record(section, record, keys):
+                out.append(record)
+        except (OSError, ValueError, TypeError):
+            continue
+    out.sort(key=lambda r: _record_stamp(section, r), reverse=True)
+    return out
+
+
+def _candidate_records_067(directory, section, expected, local=None, cutoff=0):
+    # Prefer an accepted local result to any other copy's analysis. Never let
+    # a newer detector on another instance silently replace valid Wardrobe.
+    seen = set()
+    def eligible(record):
+        if not _compatible_record(section, record, expected):
+            return False
+        if cutoff and _record_stamp(section, record) <= cutoff:
+            return False
+        token = record['integrity']
+        if token in seen:
+            return False
+        seen.add(token)
+        return True
+    if eligible(local):
+        yield local
+        # The same sealed sidecar record can have two physical payloads.
+        # If the local bytes failed validation, still try the shared copy.
+        if section in ('morphology_context', 'morphology_frame'):
+            seen.discard(local['integrity'])
+    for legacy in (False, True):
+        for record in _shared_records(directory, section, expected, legacy=legacy):
+            if eligible(record):
+                yield record
+
+
+def _expected_shared(mod, cfg):
+    """Use the production key builders, not a second detection algorithm.
+
+    Reuse the expensive raw mesh digest inside this storage layer when the
+    original content and semantic DrawIndexed inventory are unchanged.
+    """
+    import detection_cache as dc
+    from analysis_context import AnalysisOptions
+    from source_versions import detection_keys
+    from thicc_edit import find_ini, DEFAULT_CFG, normalize_legacy_part_names, parse_draws
+    from morphology_context import SCHEMA as context_schema, ANATOMICAL_SETTINGS
+    from copy import deepcopy
+    mod = Path(mod).resolve()
+    ini = str(find_ini(str(mod)))
+    options = AnalysisOptions()
+    signature = dc.ini_geometry_signature(ini)
+    code = detection_keys(options.effective_detection_mode, options.debug)
+    identity = mod_identity(mod)
+    fingerprint = (identity['uid'], _digest(signature), _digest(code),
+                   options.effective_detection_mode, bool(options.debug), options.analysis_profile)
+    with _HASH_LOCK:
+        base = _SHARED_EXPECTED.get(fingerprint)
+    if base is None:
+        base = dc.hashes(mod, ini, options)
+        with _HASH_LOCK:
+            _SHARED_EXPECTED[fingerprint] = dict(base)
+    base = dict(base)
+    analysis = dict(base, config_hash=dc.digest([('anatomy', dc.anatomy_settings(cfg))]), mod_path=str(mod))
+    normalized = deepcopy(DEFAULT_CFG)
+    normalized.update(deepcopy(cfg or {}))
+    normalize_legacy_part_names(normalized, parse_draws(ini, {}, {}))
+    anatomical = {k: normalized.get(k, {} if k in ('virtual_subparts', 'landmarks') else [])
+                  for k in ANATOMICAL_SETTINGS}
+    context = dict(schema=context_schema, **base, settings_hash=_digest(anatomical))
+    return ini, options, analysis, context
+
+
+def _rebind_analysis(record, expected, ini):
+    """Rebind only after input identity and required consumer data match.
+
+    Wardrobe must never write to the source instance's INI or use stale line
+    offsets/visibility flags. Historical console remains historical.
+    """
+    from copy import deepcopy
+    from thicc_edit import parse_draws
+    from anatomical_reconstruction import reconstruct
+    keys = {k: v for k, v in expected.items() if k != 'mod_path'}
+    if not _compatible_record('analysis', record, keys):
+        return None
+    candidate = deepcopy(record)
+    payload = candidate['payload']
+    result = payload['result']
+    if not isinstance(payload.get('console'), str):
+        raise ValueError('Missing analysis console payload')
+    metadata = {}
+    parse_draws(ini, {}, metadata)
+    _validate_analysis_067(result, metadata)
+    old_meta = result.get('draw_meta', {})
+    if not isinstance(old_meta, dict) or set(metadata) != set(old_meta):
+        return None
+    # The geometry key ignores visibility and unrelated INI edits by design.
+    # Refresh the cheap assembly resolver, but do not reclassify user roles.
+    full_body = reconstruct(ini, metadata)
+    old_body = result.get('full_body', {})
+    if not isinstance(old_body, dict):
+        return None
+    # Guard/default changes affecting draws visible in both snapshots may
+    # change ARF's reference assembly. Do not reuse such a full snapshot.
+    common_visible = {n for n in metadata if metadata[n].get('visible', True) and old_meta[n].get('visible', True)}
+    for field in ('active', 'uncertain'):
+        if (set(old_body.get(field, [])) & common_visible) != (set(full_body.get(field, [])) & common_visible):
+            return None
+    result['ini'] = str(ini)
+    result['draw_meta'] = metadata
+    result['full_body'] = full_body
+    if payload['keys'] != expected:
+        payload.setdefault('compatibility_origin_keys_067', deepcopy(payload['keys']))
+    payload['keys'] = dict(expected)
+    candidate['integrity'] = _wrapper_integrity(payload)
+    return candidate
+
+
+def _verified_context_payload(universal, record):
+    p = universal / 'shared_cache' / 'payloads' / (record['sha256'] + '.npz')
+    try:
+        if not p.is_file() or p.is_symlink() or p.stat().st_size != record['size'] or sha256(p) != record['sha256']:
+            return None
+        return p
+    except OSError:
+        return None
+
+
+def _restore_context_payload_067(source, target, directory, checksum):
+    """Restore a verified derived sidecar; preserve a damaged local copy."""
+    if target.is_symlink():
+        raise ValueError('Unsafe local context sidecar symlink')
+    if not target.exists() or sha256(target) == checksum:
+        _copy_verified(source, target, checksum)
+        return
+    previous = sha256(target)
+    _copy_verified(target, directory / 'shared_previous' / previous / target.name, previous)
+    fd, name = tempfile.mkstemp(prefix='.context-067-', suffix='.tmp', dir=target.parent)
+    os.close(fd)
+    staged = Path(name)
+    staged.unlink()
+    try:
+        _copy_verified(source, staged, checksum)
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
+    print('[Context 067] Corrupt local sidecar archived; verified shared bytes restored.', flush=True)
+
+
+def _restore_shared_context(directory, expected, *, force=False, vertices=None, analysis_result=None):
+    """Activate a validated consumer-compatible context for the current API.
+
+    The local 062 writer remains transactional. Old code versions are kept as
+    provenance. Check actual numerical data before a full Analyze HIT.
+    Optional leg frames can be rebuilt without re-running part detection.
+    """
+    from copy import deepcopy
+    import numpy as np
+    from morphology_context import _read_frame
+    universal = _universal_directory(directory)
+    if universal is None or force:
+        return False
+    with lock(directory / '.mod.lock'):
+        index_path = directory / 'cache.json'
+        index = read_json(index_path, {})
+        local = index.get('morphology_context')
+        cutoff = index.get('shared_cache_invalidated', {})
+        parent = None
+        changed = False
+        for record in _candidate_records_067(directory, 'morphology_context', expected,
+                                              local, cutoff.get('morphology_context', 0)):
+            try:
+                if record is local:
+                    source = directory / record['file']
+                else:
+                    source = _verified_context_payload(universal, record)
+                    if source is None:
+                        raise ValueError('Shared context sidecar missing or corrupt')
+                _validate_context_067(record, source, vertices, analysis_result)
+                candidate = _bind_context_067(record, expected)
+                if record is not local:
+                    candidate = deepcopy(candidate)
+                    candidate['file'] = 'context/anatomy-' + record['sha256'] + '.npz'
+                    candidate['integrity'] = _context_integrity(candidate)
+                    _restore_context_payload_067(source, directory / candidate['file'], directory, record['sha256'])
+                    print('[Context 064B] Shared anatomy restored:', record['sha256'][:12], flush=True)
+                if candidate != local:
+                    index['morphology_context'] = candidate
+                    # A frame remains eligible only for identical parent bytes.
+                    if not isinstance(local, dict) or local.get('sha256') != candidate['sha256']:
+                        index.pop('morphology_frame', None)
+                    changed = True
+                parent = candidate
+                if record.get('key') != expected:
+                    print('[Context 067] CONTRACT HIT: required anatomy data present; detector/code revision ignored.', flush=True)
+                break
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, EOFError, RuntimeError, IndexError, OverflowError, zipfile.BadZipFile) as exc:
+                print('[Context 067] Candidate rejected:', str(exc), flush=True)
+                continue
+        if parent is None:
+            print('[Context 067] CONTRACT MISS: required compatible numerical data unavailable.', flush=True)
+            return False
+        frame = index.get('morphology_frame')
+        local_frame = directory / 'context' / 'frame.npz'
+        staged = rollback = None
+        installed = False
+        frame_selected = False
+        try:
+            for record in _candidate_records_067(directory, 'morphology_frame', expected,
+                                                  frame, cutoff.get('morphology_frame', 0)):
+                if record.get('parent_sha256') != parent['sha256']:
+                    continue
+                try:
+                    source = local_frame if record is frame else _verified_context_payload(universal, record)
+                    if source is None or source.is_symlink() or not source.is_file() or source.stat().st_size != record['size'] or sha256(source) != record['sha256']:
+                        raise ValueError('Frame sidecar missing or corrupt')
+                    with np.load(source, allow_pickle=False) as z:
+                        _read_frame(record['groups'], z)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, EOFError, RuntimeError, IndexError, OverflowError, zipfile.BadZipFile) as exc:
+                    print('[Context 067] Optional frame rejected:', str(exc), flush=True)
+                    continue
+                bound = _bind_context_067(record, expected)
+                if record is not frame:
+                    if local_frame.is_file():
+                        checksum = sha256(local_frame)
+                        rollback = directory / 'shared_previous' / checksum / 'frame.npz'
+                        _copy_verified(local_frame, rollback, checksum)
+                    fd, name = tempfile.mkstemp(prefix='.frame-067-', suffix='.tmp', dir=local_frame.parent)
+                    os.close(fd)
+                    staged = Path(name)
+                    staged.unlink()
+                    _copy_verified(source, staged, record['sha256'])
+                    os.replace(staged, local_frame)
+                    installed = True
+                    print('[Context 064B] Shared leg frame restored:', record['sha256'][:12], flush=True)
+                if bound != frame:
+                    index['morphology_frame'] = bound
+                    changed = True
+                if record.get('key') != expected:
+                    print('[Context 067] FRAME CONTRACT HIT: existing axes and roots retained.', flush=True)
+                frame_selected = True
+                break
+            if not frame_selected and frame is not None:
+                index.pop('morphology_frame', None)
+                changed = True
+                print('[Context 067] Optional frame unavailable; will be rebuilt by morphology only.', flush=True)
+            if changed:
+                atomic_json(index_path, index)
+        except BaseException:
+            if installed:
+                if rollback is not None:
+                    fd, name = tempfile.mkstemp(prefix='.frame-rollback-', suffix='.tmp', dir=local_frame.parent)
+                    os.close(fd)
+                    tmp = Path(name)
+                    try:
+                        shutil.copyfile(rollback, tmp)
+                        os.replace(tmp, local_frame)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                else:
+                    local_frame.unlink(missing_ok=True)
+            raise
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+        return True
+
+
+def _read_shared_section(mod, directory, section, local, cfg, invalidated=None):
+    universal = _universal_directory(directory)
+    if universal is None:
+        return local
+    try:
+        identity = read_json(universal / 'identity.json', {}).get('manifest', {})
+        if 'incomplete_original_pair' in identity:
+            # Do not activate unverified cross-version/peer records for half
+            # original pairs. Normal analysis owns the recovery decision.
+            return {} if section == 'analysis' else local
+        ini, options, expected, context = _expected_shared(mod, cfg)
+        keys = ({k: v for k, v in expected.items() if k != 'mod_path'} if section == 'analysis'
+                else {k: expected[k] for k in ('mesh_hash', 'detectors_hash')})
+        _import_shared_peers(directory)
+        cutoff = (invalidated or {}).get(section, 0)
+        if section == 'analysis':
+            mesh = Path(mod) / 'Meshes'
+            pos = mesh / 'Position.buf.orig'
+            if not pos.is_file():
+                pos = mesh / 'Position.buf'
+            size = pos.stat().st_size
+            if size <= 0 or size % 12:
+                raise ValueError('Invalid original Position.buf layout')
+            for record in _candidate_records_067(directory, section, keys, local, cutoff):
+                try:
+                    rebound = _rebind_analysis(record, expected, ini)
+                    if rebound is None:
+                        raise ValueError('Current draw inventory or active assembly differs')
+                    if not _restore_shared_context(directory, context, vertices=size//12,
+                                                   analysis_result=rebound['payload']['result']):
+                        raise ValueError('Required numerical context unavailable')
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, EOFError, RuntimeError, IndexError, OverflowError, zipfile.BadZipFile) as exc:
+                    print('[Cache 067] Candidate rejected:', str(exc), flush=True)
+                    continue
+                old_keys = record['payload']['keys']
+                changed = sorted(k for k in _CODE_PROVENANCE_067 if old_keys.get(k) != expected.get(k))
+                print('[Cache 067] CONTRACT HIT — Wardrobe and required morphology data verified; accepted analysis retained.', flush=True)
+                if changed:
+                    print('[Cache 067] Ignored detector/code changes:', ', '.join(changed), flush=True)
+                if record is not local or old_keys.get('mod_path') != expected['mod_path']:
+                    print('[Cache 064B] SHARED FULL HIT — universal identity and data contract match.', flush=True)
+                return rebound
+            # Never fall through to a legacy exact-key hit after a contract
+            # failure. diagnose() must rebuild, preserving accepted Wardrobe.
+            if local and not _compatible_record(section, local, keys):
+                old_keys = (local.get('payload') or {}).get('keys', {})
+                differences = sorted(k for k in set(_contract_key(section, old_keys) or {}) | set(_contract_key(section, keys) or {})
+                                     if (_contract_key(section, old_keys) or {}).get(k) != (_contract_key(section, keys) or {}).get(k))
+                if differences:
+                    print('[Cache 067] Input dependencies changed:', ', '.join(differences), flush=True)
+            print('[Cache 067] CONTRACT MISS — missing, incompatible, invalid or explicitly invalidated required data.', flush=True)
+            return {}
+        # Raw detector evidence is only used when a genuine analysis is needed.
+        # Keep its exact classifier/detector keys: a Force Analyze or experiment
+        # must be able to evaluate the current detection algorithms faithfully.
+        for record in _candidate_records_067(directory, section, keys, local, cutoff):
+            if options.effective_detection_mode == 'fast' and record['payload'].get('classifier_hash') != expected['classifier_hash']:
+                continue
+            if record is not local:
+                print('[Cache 064B] SHARED DETECTION HIT — universal identity and detector key match.', flush=True)
+            return record
+        # Respect explicit invalidation even if a raw local record survived.
+        if cutoff:
+            return {}
+        return local
+    except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, IndexError) as exc:
+        print('[Shared Cache 067] Lookup unavailable:', str(exc), flush=True)
+        return {} if section == 'analysis' else local
 
 def cache_path(mod, name):
     """Legacy filesystem paths are supported ONLY for private snapshots."""
@@ -262,10 +1316,15 @@ def read_section(mod, name, default=None):
     if is_private(mod): return read_json(cache_path(mod, name), default)
     directory = mod_cache_dir(mod)
     with lock(directory/'.mod.lock'):
-        value = read_json(directory/'cache.json', {}).get(section, default)
+        meta = read_json(directory/'cache.json', {})
+        value = meta.get(section, default)
         if value is not None and not isinstance(value, dict):
             raise ValueError('Invalid cache section: ' + section)
-        return value
+        cfg = meta.get('settings', {})
+        invalidated = meta.get('shared_cache_invalidated', {})
+    if section in ('analysis', 'detection'):
+        return _read_shared_section(mod, directory, section, value, cfg, invalidated)
+    return value
 
 
 def write_sections(mod, updates, *, expected_settings=None, check_settings=False, invalidate_morphology_context=False):
@@ -288,15 +1347,19 @@ def write_sections(mod, updates, *, expected_settings=None, check_settings=False
             raise ValueError('Settings changed during analysis')
         for name, value in updates.items():
             section = SECTIONS[name]
-            if value is None: meta.pop(section, None)
-            else: meta[section] = value
+            if value is None:
+                meta.pop(section, None)
+                if section in _SHARED_SECTION_NAMES:
+                    meta.setdefault('shared_cache_invalidated', {})[section] = time.time()
+            else:
+                meta[section] = value
         if invalidate_morphology_context:
             meta.pop('morphology_context',None)
             meta.pop('morphology_frame',None)
+            invalidated = meta.setdefault('shared_cache_invalidated', {})
+            invalidated['morphology_context'] = invalidated['morphology_frame'] = time.time()
         atomic_json(path, meta)
         if invalidate_morphology_context:
-            # The manifest is authoritative. Old unreferenced sidecars are safe
-            # even if Windows temporarily prevents removal.
             for filename in ('anatomy.npz','frame.npz'):
                 try: (directory/'context'/filename).unlink(missing_ok=True)
                 except OSError as exc: print('[Context 049D] Old sidecar cleanup deferred:',exc,flush=True)
@@ -324,6 +1387,54 @@ def _file_record(path):
     return {'sha256': sha256(path), 'size': Path(path).stat().st_size}
 
 
+def _known_baseline_mismatch(mod):
+    """Preserve 049A's protection after moving to content-based storage.
+
+    If this path previously held the same indexed/skinned structure with a
+    different protected original pair, missing .orig files are ambiguous.
+    A new identity must not silently treat a known modified pair as pristine.
+    """
+    mesh = Path(mod)/'Meshes'
+    if any((mesh/(n+'.orig')).is_file() for n in ORIGINAL_FILES):
+        return False
+    identity = mod_identity(mod)
+    records = identity['manifest']['buffers']
+    current = {n: records[n.casefold()] for n in ORIGINAL_FILES}
+    structure = {n: records.get(n.casefold()) for n in STRUCTURE_FILES}
+    canonical = canonical_path(mod)
+    instance = hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]
+    root = CACHE_ROOT
+    paths = [root/'mods'/instance/'cache.json']
+    registry = read_json(root/'registry.json', {})
+    for uid, entry in registry.get('identities', {}).items():
+        if uid == identity['uid'] or not isinstance(entry, dict):
+            continue
+        if instance in entry.get('instances', {}):
+            paths.append(root/'mods'/uid/'instances'/instance/'cache.json')
+    matched = False
+    for path in paths:
+        try:
+            data = read_json(path, {})
+        except (OSError, ValueError):
+            continue
+        revisions = data.get('original_revisions', {})
+        if not isinstance(revisions, dict):
+            continue
+        for rev in revisions.values():
+            if not isinstance(rev, dict):
+                continue
+            files, previous_structure = rev.get('files'), rev.get('structure')
+            if not isinstance(files, dict) or not isinstance(previous_structure, dict):
+                continue
+            if not all(n in files for n in ORIGINAL_FILES):
+                continue
+            if all(previous_structure.get(n) == structure[n] for n in STRUCTURE_FILES):
+                if files == current:
+                    return False
+                matched = True
+    return matched
+
+
 def backup_originals(mod, *, required=False):
     """Create a protected Position/Vector pair once per source revision.
 
@@ -336,6 +1447,12 @@ def backup_originals(mod, *, required=False):
         return None
     directory = mod_cache_dir(mod)
     mesh = mod / 'Meshes'
+    if _known_baseline_mismatch(mod):
+        reason = 'Known original geometry differs and .orig is absent; original backup not created.'
+        print('[Cache 064A] '+reason, flush=True)
+        if required:
+            raise ValueError(reason)
+        return None
     with lock(directory / '.mod.lock'):
         meta_path = directory / 'cache.json'; meta = read_json(meta_path, {})
         revisions = meta.setdefault('original_revisions', {})
@@ -362,13 +1479,12 @@ def backup_originals(mod, *, required=False):
         finally:
             del positions
         records = {n: _file_record(p) for n, p in zip(ORIGINAL_FILES, sources)}
-        structure = {n: _file_record(mesh / n) for n in ('Index.buf', 'Blend.buf', 'BlendRemapVertexVG.buf') if (mesh / n).is_file()}
+        structure = {n: _file_record(mesh / n) for n in STRUCTURE_FILES if (mesh / n).is_file()}
         revision = hashlib.sha256(json.dumps([records, structure], sort_keys=True).encode('utf-8')).hexdigest()
         if revision not in revisions and revisions and not all(flags):
             return unavailable('Current buffers differ from a protected original revision and .orig is absent; automatic recovery is not implemented.')
         target = directory / 'original' / revision
         if revision in revisions:
-            # A damaged central backup is not silently repaired or replaced.
             for n, record in records.items():
                 p = target / n
                 if not p.is_file() or _file_record(p) != record:

@@ -1,5 +1,7 @@
-"""049F/G: immutable complete generations and verified direct reuse."""
+"""049F/G / 064D: verified generation reuse and session-only capture."""
 from copy import deepcopy
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -15,6 +17,14 @@ import morphology_history as history
 SCHEMA = 1
 FILES = ('Position.buf', 'Vector.buf')
 STRUCTURE = ('Index.buf', 'Blend.buf', 'BlendRemapVertexVG.buf')
+_DEFER_NORMAL_REUSE = ContextVar('thicc_064e_gui_selection', default=False)
+
+@contextmanager
+def defer_normal_reuse():
+    token=_DEFER_NORMAL_REUSE.set(True)
+    try: yield
+    finally: _DEFER_NORMAL_REUSE.reset(token)
+
 
 
 def digest(value):
@@ -129,67 +139,44 @@ def _output(result, expected):
 
 
 def save(mod, ini, cfg, defaults, presets, expected, result, console, operation):
-    """Commit files and history together. Identical valid generations are reused."""
+    """064D: retain worker output in memory, never auto-save a library entry."""
     if operation not in ('preview','apply') or storage.is_private(mod):
-        raise ValueError('Invalid persistent generation operation')
+        raise ValueError('Invalid generation operation')
     if dependencies(mod,ini,cfg,defaults,presets)!=expected:
-        raise ValueError('Source or code changed during morphology; generation not recorded')
+        raise ValueError('Source or code changed during morphology; result not recorded')
     data=_output(result,expected)
     records={n:{'size':len(b),'sha256':hashlib.sha256(b).hexdigest()} for n,b in data.items()}
     directory=storage.mod_cache_dir(mod)
     params=history.parameters(cfg,defaults,presets)
+    from morphology_library import capture_generated, remember_applied, tool_version, revalidate_generated
     with storage.lock(directory/'.mod.lock'):
-        path=directory/'cache.json'; meta=storage.read_json(path,{})
+        meta=storage.read_json(directory/'cache.json',{})
         if meta.get('settings',{})!=cfg:
-            raise ValueError('Settings changed during morphology; generation not recorded')
-        if operation=='apply':
-            for n in FILES:
-                if file_record(Path(mod)/'Meshes'/n)!=records[n]:
-                    raise ValueError('Applied buffer differs from generated output: '+n)
-        if (directory/'buffers').is_symlink() or (directory/'temp').is_symlink():
-            raise ValueError('Unexpected generation repository symlink; save blocked')
-        rows=history._history(meta)
-        row=history._upsert(rows,params,operation)
-        existing=next((g for g in row['generations'] if g.get('key')==expected['key'] and
-                       g.get('identity')==expected['identity'] and g.get('source')==expected['source'] and
-                       g.get('configuration_uid')==row['uid'] and g.get('engine')==params['morphology_engine'] and
-                       g.get('buffers')==records and verify(directory,g)),None)
-        if existing is not None:
-            existing['last_used']=storage.now(); existing['last_operation']=operation
-            storage.atomic_json(path,meta)
-            return deepcopy(row),deepcopy(existing),False
-        uid=uuid4().hex; folder=directory/'buffers'/uid
-        staging=directory/'temp'/('generation-'+uid)
-        staging.mkdir()
-        published=False
-        try:
-            for n,b in data.items():
-                target=staging/n
-                with target.open('xb') as stream:
-                    stream.write(b); stream.flush(); os.fsync(stream.fileno())
-                if file_record(target)!=records[n]: raise IOError('Generation verification failed: '+n)
-            # Check again before publication. Original files and INI are external.
-            if dependencies(mod,ini,cfg,defaults,presets)!=expected:
-                raise ValueError('Source changed before generation publication')
-            if folder.exists(): raise FileExistsError(str(folder))
-            staging.rename(folder); published=True
-            stamp=storage.now()
-            gen={'schema':SCHEMA,'uid':uid,'created_at':stamp,'last_used':stamp,
-                 'last_operation':operation,'status':'complete','favorite':False,
-                 'configuration_uid':row['uid'],'engine':params['morphology_engine'],
-                 'identity':expected['identity'],'key':expected['key'],
-                 'source':expected['source'],'application_hash':expected['application_hash'],
-                 'versions':expected['versions'],'settings_hash':expected['settings_hash'],
-                 'buffers':records,'console':str(console)}
-            if not verify(directory,gen): raise IOError('Published generation failed verification')
-            row['generations'].append(gen)
-            storage.atomic_json(path,meta)
-            return deepcopy(row),deepcopy(gen),True
-        except BaseException:
-            # Never delete an already committed generation on ambiguous failures.
-            # Unreferenced directories are safe and can be inspected by 049I.
-            if not published: shutil.rmtree(staging,ignore_errors=True)
-            raise
+            raise ValueError('Settings changed during morphology; result not recorded')
+        if operation=='apply' and any(file_record(Path(mod)/'Meshes'/n)!=records[n] for n in FILES):
+            raise ValueError('Applied buffer differs from generated output')
+    stamp=storage.now(); uid=uuid4().hex
+    row={'uid':uid,'name':'Session only (not saved)','engine':params['morphology_engine'],
+         'configuration_hash':history.configuration_hash(params),'parameters':params}
+    gen={'schema':SCHEMA,'uid':uid,'created_at':stamp,'last_used':stamp,
+         'last_operation':operation,'status':'complete','configuration_uid':uid,
+         'engine':params['morphology_engine'],'identity':expected['identity'],
+         'key':expected['key'],'source':expected['source'],'application_hash':expected['application_hash'],
+         'versions':expected['versions'],'settings_hash':expected['settings_hash'],
+         'tool_version':tool_version(),'buffers':records,'console':str(console)}
+    captured=capture_generated(mod,row,gen,data)
+    if operation=='apply': remember_applied(mod,captured)
+    try: gen['_065_diagnostics']=revalidate_generated(mod,row,gen,data)
+    except (OSError,ValueError,KeyError,TypeError,RuntimeError) as exc:
+        gen['_065_diagnostics']=['[Library 065] Revalidation unavailable; result retained: '+str(exc)]
+    # The old GUI consumes the returned UID in its completion log. Queue the
+    # diagnostics for the GUI adapter without changing the worker contract.
+    from morphology_reuse_ui import queue_diagnostics
+    queue_diagnostics(gen['uid'],gen['_065_diagnostics'])
+    print('[Buffers 064D] Session result captured; use Save Generated Buffers or Save Current Mod to persist.',flush=True)
+    # The unchanged 049F GUI expects this return shape. No legacy generation or
+    # library record has been saved; mark the returned display label explicitly.
+    return deepcopy(row),deepcopy(gen),False
 
 
 def _historical_match(row, gen, expected):
@@ -248,25 +235,40 @@ def delete_historical(mod, ini, cfg, defaults, presets, expected, uid):
         raise ValueError('Generation no longer exists')
 
 
-def reuse(mod, ini, cfg, defaults, presets, expected, operation, *, historical_uid=None, selected_uid=None):
-    """049G: use a compatible complete generation without starting a worker.
-
-    None means a genuine cache miss; an I/O or validation failure during an
-    attempted Apply is an error, never a reason to silently run the engine.
-    The application hash may differ for GUI-only changes; the engine key must
-    match all computational dependencies from 049B exactly.
-    """
+def reuse(mod, ini, cfg, defaults, presets, expected, operation, *, historical_uid=None, selected_uid=None, session_only=False):
+    """064E: GUI selection precedes all reusable results; session-only fallback."""
+    if _DEFER_NORMAL_REUSE.get() and not session_only and historical_uid is None and selected_uid is None:
+        return None
     if operation not in ('preview','apply') or storage.is_private(mod):
         return None
-    # This historical experiment intentionally differs between dry and write.
     if cfg.get('_direct_section_045') or cfg.get('bounce',defaults.get('bounce','normal'))!='normal':
         return None
     mesh=Path(mod)/'Meshes'
     if not all((mesh/(n+'.orig')).is_file() for n in FILES):
-        return None  # normal engine creates/checks the original pair
+        return None
     directory=storage.mod_cache_dir(mod)
-    # Verify protected originals before any installation (no recovery here).
     if operation=='apply': storage.backup_originals(mod,required=True)
+    # 064D: Preview -> Apply can reuse the exact session result without adding it
+    # to history. Explicit historical selections must never be replaced by it.
+    from morphology_library import temporary_result, capture_generated, remember_applied
+    cached=temporary_result(mod,expected) if historical_uid is None and selected_uid is None else None
+    if cached is not None:
+        row,gen,data=cached
+        with storage.lock(directory/'.mod.lock'):
+            if storage.read_json(directory/'cache.json',{}).get('settings',{})!=cfg or dependencies(mod,ini,cfg,defaults,presets)!=expected:
+                raise ValueError('Source or settings changed before session reuse')
+            p=np.frombuffer(data[FILES[0]],dtype='<f4').reshape(-1,3).copy()
+            if any((mesh/n).is_symlink() or (mesh/n).stat().st_size!=gen['buffers'][n]['size'] for n in FILES):
+                raise ValueError('Current buffer layout differs; cached Apply/Preview blocked')
+            installed=_install_pair(mesh,data,gen['buffers'],lambda:dependencies(mod,ini,cfg,defaults,presets)==expected) if operation=='apply' else False
+        if operation=='apply': remember_applied(mod,capture_generated(mod,row,gen,data))
+        print('[Buffers 064D] SESSION HIT — no library entry created.',flush=True)
+        return {'row':row,'generation':gen,'preview_positions':p,'installed':installed,'warning':None}
+    # Normal operations must not bypass the unified library or resurrect a
+    # deleted entry from a retained legacy backup. Only explicit old API
+    # callers can select a legacy generation.
+    if session_only or (historical_uid is None and selected_uid is None): return None
+    result=None; captured_data=None
     with storage.lock(directory/'.mod.lock'):
         path=directory/'cache.json'; meta=storage.read_json(path,{})
         if meta.get('settings',{})!=cfg or dependencies(mod,ini,cfg,defaults,presets)!=expected:
@@ -287,7 +289,6 @@ def reuse(mod, ini, cfg, defaults, presets, expected, operation, *, historical_u
                     candidates.append((row,gen))
         candidates.sort(key=lambda item:item[1].get('last_used',''),reverse=True)
         for row,gen in candidates:
-            # No preliminary streaming read: validate the exact bytes used below.
             data=_read_verified(directory,gen)
             if data is None: continue
             p=np.frombuffer(data[FILES[0]],dtype='<f4').reshape(-1,3).copy()
@@ -304,18 +305,23 @@ def reuse(mod, ini, cfg, defaults, presets, expected, operation, *, historical_u
             warning=None
             try: storage.atomic_json(path,meta)
             except OSError as exc: warning='Result completed; history timestamp update failed: '+str(exc)
-            return {'row':deepcopy(row),'generation':deepcopy(gen),'preview_positions':p,
+            result={'row':deepcopy(row),'generation':deepcopy(gen),'preview_positions':p,
                     'installed':installed,'warning':warning}
-    return None
+            captured_data=data
+            break
+    if result is not None:
+        # This operation is already complete. Metadata failure must not cause a
+        # fallback engine run or report that installed geometry was not applied.
+        try:
+            entry=capture_generated(mod,result['row'],result['generation'],captured_data)
+            if operation=='apply': remember_applied(mod,entry)
+        except (OSError,ValueError,TypeError,RuntimeError) as exc:
+            result['warning']=(result['warning'] or '')+' 064D metadata capture failed: '+str(exc)
+    return result
 
 
 def _install_pair(mesh,data,records,source_valid):
-    """Stage both outputs and rollback copies on the same filesystem.
-
-    A pair cannot be replaced atomically by the OS; recover from a failed
-    second replacement, retaining rollback files if recovery itself fails.
-    Never alter .orig or the protected central backup.
-    """
+    """Stage both outputs and rollback copies on the same filesystem."""
     before={n:file_record(mesh/n) for n in FILES}
     if before==records: return False
     uid=uuid4().hex; staged={}; rollback={}; replaced=[]; preserve=False
@@ -378,12 +384,7 @@ def history_config(cfg, row):
 
 
 def inventory(mod, ini, cfg, defaults, presets, configuration_uid=None):
-    """List all generations, including invalid ones, without changing settings.
-
-    Source files are content-hashed once per listing, rather than once per
-    configuration. Recheck the shared snapshot before returning. Apply/Preview
-    still independently verify every dependency and the selected payload.
-    """
+    """List all legacy generations, including invalid ones, without changing settings."""
     if storage.is_private(mod): return []
     from source_versions import assert_unchanged
     directory=storage.mod_cache_dir(mod); mesh=Path(mod)/'Meshes'
@@ -405,8 +406,6 @@ def inventory(mod, ini, cfg, defaults, presets, configuration_uid=None):
             except (OSError,ValueError,KeyError): expected=None
             allowed=(expected is not None and originals_present and
                      not candidate.get('_direct_section_045') and candidate.get('bounce',defaults.get('bounce','normal'))=='normal')
-            # Do not copy all sibling generations and their long console logs
-            # for every table row. The UI consumes only configuration metadata.
             row_view=deepcopy({k:v for k,v in row.items() if k!='generations'})
             for gen in row.get('generations',[]):
                 if not isinstance(gen,dict):
@@ -424,11 +423,7 @@ def inventory(mod, ini, cfg, defaults, presets, configuration_uid=None):
 
 
 def buffer_usage(mod):
-    """Read-only accounting of actual generation payloads; never auto-delete.
-
-    Only direct generation folders and the two known buffers are inspected.
-    This is not a recursive total of the original/context/settings storage.
-    """
+    """Read-only accounting of legacy generation payloads; never auto-delete."""
     if storage.is_private(mod): raise ValueError('Private snapshot has no persistent buffer repository.')
     directory=storage.mod_cache_dir(mod)
     with storage.lock(directory/'.mod.lock'):
