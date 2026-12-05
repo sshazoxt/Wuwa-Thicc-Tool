@@ -34,23 +34,18 @@ HELP = {
 }
 
 def add_help(layout, key):
-    from PySide6.QtWidgets import QToolButton, QMessageBox
-    from PySide6.QtCore import Qt
-    title,description=HELP[key]
-    b=QToolButton(); b.setText('!'); b.setFixedSize(19,19)
-    b.setStyleSheet('QToolButton { border: 1px solid palette(mid); border-radius: 9px; padding: 0px; font-weight: bold; } QToolButton:hover { border-color: palette(highlight); }')
-    b.setCursor(Qt.CursorShape.PointingHandCursor); b.setToolTip(description)
-    b.setAccessibleName('Help: '+title); b.clicked.connect(lambda checked=False: QMessageBox.information(b.window(),title,description))
-    layout.addWidget(b)
-    return b
+    title, description = HELP[key]
+    for i in range(layout.count()-1, -1, -1):
+        widget = layout.itemAt(i).widget()
+        if widget is not None:
+            widget.setToolTip(description)
+            return widget
 
 def help_label(text,key):
     from PySide6.QtWidgets import QWidget,QHBoxLayout,QLabel
-    w=QWidget(); row=QHBoxLayout(w); row.setContentsMargins(0,0,0,0); row.setSpacing(5)
-    label=QLabel(text); row.addWidget(label); add_help(row,key); row.addStretch()
+    w=QWidget(); row=QHBoxLayout(w); row.setContentsMargins(0,0,0,0)
+    label=QLabel(text); label.setToolTip(HELP[key][1]); row.addWidget(label); row.addStretch()
     return w,label
 
 def help_widget(widget,key):
-    from PySide6.QtWidgets import QWidget,QHBoxLayout
-    w=QWidget(); row=QHBoxLayout(w); row.setContentsMargins(0,0,0,0); row.setSpacing(5)
-    row.addWidget(widget); add_help(row,key); row.addStretch(); return w
+    widget.setToolTip(HELP[key][1]); return widget

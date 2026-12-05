@@ -5,13 +5,14 @@ from pathlib import Path
 from cache_storage import read_section, write_section, initialize as initialize_cache
 os.environ['QT_API']='pyside6'
 from PySide6.QtCore import Qt,QTimer,QUrl,QItemSelectionModel
-from PySide6.QtGui import QDesktopServices,QColor,QTextCursor,QActionGroup
+from PySide6.QtGui import QDesktopServices,QColor,QActionGroup
 from PySide6.QtWidgets import *
 HERE=os.path.dirname(os.path.abspath(__file__))
 from anatomical_reconstruction import FULL_BODY
 from morphology_defaults import with_advanced_defaults, active_profile, switch_profile
 sys.path.insert(0,HERE)
-from morphology_help import help_label, help_widget, add_help
+from morphology_help import HELP, help_label, help_widget, add_help
+from workspace72 import setup_workspace, anatomy_log, say_plain, DiagnosticLog
 class FocusWheelCombo(QComboBox):
     def wheelEvent(self, event):
         if self.hasFocus(): super().wheelEvent(event)
@@ -153,7 +154,7 @@ Anatomy is independent of role and visibility. Correct roles manually, then Save
 Double-click Part to view its geometry; double-click Label to rename a part. Show / hide changes the INI; refresh the game with F10.
 Select parts and click View 3D geometry to inspect them. Ctrl+click toggles individual rows; Shift+click selects a range. Left drag rotates, right drag pans, and the wheel zooms. Screenshot saves a high-resolution PNG.
 Preview computes deformation without replacing geometry buffers. Apply writes buffers; Restore recovers .orig geometry, not the INI.
-Live Preview is optional and starts 600 ms after a changed slider is released. It stops automatically if the isolated computation exceeds two seconds. Manual Preview prepares a reusable Belly baseline. The viewer remains available on every workspace tab.
+Live Preview is optional and starts 600 ms after a changed slider is released. It stops automatically if the isolated computation exceeds two seconds. Manual Preview prepares a reusable Belly baseline. The viewer is shared between Wardrobe and Morphology. Use Home to load or manage mods; the diagnostic log remains visible in every section.
 1.0 is the base contribution; 0 disables that contribution. Blank measurements are automatic. Only Normal bounce is implemented.
 Library stores folder references, not copies. Analyze library runs diagnostics sequentially with each mod's saved settings. Cancel stops the batch; completed logs remain.
 Keep backups of your mods."""
@@ -167,6 +168,7 @@ class App(QMainWindow):
         self.setWindowTitle('Thicc Tool — WWMI | '+self._distribution_version+' · Workspace')
         self._update_result={'state':'unchecked','installed':self._distribution_version}; self._update_checking=False
         self._build(); self._load_settings(); self._setup_live()
+        self.say("[Patch 72] Workspace Navigation & UX Foundation completed.\n[Patch 72B] Viewer Diagnostic Cleanup completed.\n")
         self._update_poll=QTimer(self); self._update_poll.setInterval(150); self._update_poll.timeout.connect(self._poll_update_check)
         QTimer.singleShot(1000,self._start_update_check)
     def _build(self):
@@ -177,9 +179,28 @@ class App(QMainWindow):
             w=FocusWheelCombo(); w.setFocusPolicy(Qt.FocusPolicy.StrongFocus); w.addItems(list(items)); return Var(w)
         def check(text,value=False):
             w=QCheckBox(text); w.setChecked(value); return Var(w)
-        bar=QHBoxLayout(); l.addLayout(bar); self.mod=Var(QLineEdit()); self.mod.w.setPlaceholderText('Mod folder'); bar.addWidget(self.mod.w,1); button(bar,'Browse…',self.pick); self.analyze_btn=QToolButton(); self.analyze_btn.setText('Analyze'); self.analyze_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup); self.analyze_btn.clicked.connect(lambda checked=False:self.analyze()); am=QMenu(self.analyze_btn); am.addAction('Force analyze',lambda:self.analyze(force=True)); am.addSeparator(); am.addAction('Analyze library',lambda:self.analyze_library()); am.addAction('Force analyze library',lambda:self.analyze_library(force=True)); self.analyze_btn.setMenu(am); bar.addWidget(self.analyze_btn); button(bar,'Library',self.manage_library); button(bar,'Open folder',self.open_folder)
-        vertical=QSplitter(Qt.Orientation.Vertical); l.addWidget(vertical,1); split=QSplitter(Qt.Orientation.Horizontal); vertical.addWidget(split)
-        left=QWidget(); left.setObjectName("workspacePanel"); ll=QVBoxLayout(left); ll.setContentsMargins(12,12,12,12); ll.setSpacing(8); wardrobe_title=QLabel("Wardrobe"); wardrobe_title.setObjectName("sectionHeading"); ll.addWidget(wardrobe_title)
+        bar=QHBoxLayout(); l.addLayout(bar)
+        self.mod=Var(QLineEdit()); self.mod.w.setPlaceholderText('Mod folder'); self.mod.w.setToolTip('Path to the current WWMI mod folder.'); bar.addWidget(self.mod.w,1)
+        button(bar,'Browse…',self.pick).setToolTip('Select a WWMI mod folder.')
+        self.home_actions=QHBoxLayout(); self.home_actions.setSpacing(8)
+        self.analyze_btn=QToolButton(); self.analyze_btn.setText('Analyze'); self.analyze_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.analyze_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.analyze_btn.clicked.connect(lambda checked=False:self.analyze())
+        self.analyze_btn.setToolTip('Analyze the current mod, or open more analysis options.')
+        am=QMenu(self.analyze_btn)
+        self.analyze_current_action=am.addAction('Analyze',lambda:self.analyze())
+        self.analyze_current_action.setToolTip('Reuse compatible cached analysis when available.')
+        self.force_current_action=am.addAction('Force analyze',lambda:self.analyze(force=True))
+        self.force_current_action.setToolTip('Rebuild the detection and review its proposed assignments.')
+        am.addSeparator()
+        am.addAction('Analyze library',lambda:self.analyze_library()).setToolTip('Analyze saved mod folders, preferring compatible cache.')
+        am.addAction('Force analyze library',lambda:self.analyze_library(force=True)).setToolTip('Rebuild analysis for saved mod folders.')
+        am.setToolTipsVisible(True); self.analyze_btn.setMenu(am); self.home_actions.addWidget(self.analyze_btn,1)
+        self.library_btn=button(self.home_actions,'Library',self.manage_library); self.library_btn.setToolTip('Manage your saved mod folders.')
+        self.open_folder_btn=button(self.home_actions,'Open folder',self.open_folder); self.open_folder_btn.setToolTip('Open the current mod folder in File Explorer.')
+        self.home_actions.setStretch(1,1); self.home_actions.setStretch(2,1)
+        vertical=QSplitter(Qt.Orientation.Vertical); l.addWidget(vertical,1); split=QSplitter(Qt.Orientation.Horizontal)
+        left=QWidget(); left.setObjectName("workspacePanel"); ll=QVBoxLayout(left); ll.setContentsMargins(12,12,12,12); ll.setSpacing(8); wardrobe_title=QLabel("Wardrobe"); wardrobe_title.setObjectName("sectionHeading"); wardrobe_header=QHBoxLayout(); wardrobe_header.addWidget(wardrobe_title); wardrobe_header.addStretch(); ll.addLayout(wardrobe_header)
         warning=QLabel('Weighted automatic classification (002). Hover over Role for score and evidence; review in 3D.'); warning.setWordWrap(True); warning.setObjectName('warning'); ll.addWidget(warning)
         self.cache_note=QLabel(''); self.cache_note.setWordWrap(True); self.cache_note.hide(); ll.addWidget(self.cache_note); self.mod.w.textChanged.connect(lambda _:self.cache_note.hide())
         self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(); self._virtual_hidden=set(); self._virtual_base_roles={}; self._virtual_specs={}; self._virtual_roles={}; self._virtual_labels={}
@@ -193,7 +214,7 @@ class App(QMainWindow):
         self.viewer_status=QLabel("3D engine: starting…"); self.viewer_status.setWordWrap(True); cl.addWidget(self.viewer_status)
         self.viewhost=QFrame(); self.viewhost.setObjectName("viewerHost"); self.viewlayout=QVBoxLayout(self.viewhost); self.viewlayout.setContentsMargins(0,0,0,0); self.placeholder=QLabel('Analyze a mod and select one or more parts.'); self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter); self.placeholder.setWordWrap(True); self.viewlayout.addWidget(self.placeholder,1); cl.addWidget(self.viewhost,1)
         row=QHBoxLayout(); cl.addLayout(row); button(row,'Front',lambda:self.camera('xz')); button(row,'Side',lambda:self.camera('yz')); button(row,'Perspective',lambda:self.camera('iso')); button(row,'Fit',lambda:self.camera('fit')); button(row,'Screenshot',self.viewer_screenshot).setToolTip('Save a high-resolution PNG of the current 3D view.')
-        right=QTabWidget(); right.setObjectName("inspector"); self.workspace_tabs=right; split.addWidget(right); split.addWidget(center); right.addTab(left,"Wardrobe"); shape=QWidget(); sh=QVBoxLayout(shape); sh.setContentsMargins(12,12,12,12); sh.setSpacing(8); scroll=QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame); scroll.setWidget(shape); right.addTab(scroll,'Morphology'); self.morph_engine=combo(['Legacy','Direct Section']); self.morph_engine.w.hide(); self.engine_tabs=QTabBar(); self.engine_tabs.addTab('Legacy'); self.engine_tabs.addTab('ADS'); sh.addWidget(self.engine_tabs); button(sh,'Configuration History',self.configuration_history); button(sh,'Manage Buffers',self.manage_buffers)
+        right=QStackedWidget(); right.setObjectName("inspector"); self.workspace_tabs=right; split.addWidget(right); split.addWidget(center); right.addWidget(left); shape=QWidget(); shape.setObjectName("workspacePanel"); sh=QVBoxLayout(shape); sh.setContentsMargins(12,12,12,12); sh.setSpacing(8); scroll=QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame); scroll.setWidget(shape); right.addWidget(scroll); self.morph_engine=combo(['Legacy','Direct Section']); self.morph_engine.w.hide(); self.engine_tabs=QTabBar(); self.engine_tabs.addTab('Legacy'); self.engine_tabs.addTab('ADS'); sh.addWidget(self.engine_tabs); button(sh,'Configuration History',self.configuration_history); button(sh,'Manage Buffers',self.manage_buffers)
         self.direct_warning=QWidget(); warning_layout=QHBoxLayout(self.direct_warning); warning_layout.setContentsMargins(0,0,0,0); warning_layout.setSpacing(8)
         warning_icon=QLabel(); warning_icon.setPixmap(self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning).pixmap(20,20)); warning_layout.addWidget(warning_icon,0,Qt.AlignmentFlag.AlignTop)
         warning_text=QLabel('ADS — adaptive Anny reference curves. Extreme settings may cause deformation or clipping.'); warning_text.setObjectName('warning'); warning_text.setWordWrap(True); warning_layout.addWidget(warning_text,1); sh.addWidget(self.direct_warning); self.direct_warning.hide()
@@ -201,25 +222,27 @@ class App(QMainWindow):
         for k,t in SLIDERS:
             if k in ('butt','thighs'):
                 heading=QLabel('Pelvis' if k=='butt' else 'Legs'); heading.setObjectName('sectionHeading'); sh.addWidget(heading)
-            label_row,label=help_label(t,k); sh.addWidget(label_row); self.width_labels[k]=(label,t); row=QHBoxLayout(); sh.addLayout(row); slider=FocusWheelSlider(Qt.Orientation.Horizontal); slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus); slider.setRange(0,500 if k=='hips' else 200); spin=FocusWheelSpin(); spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus); spin.setRange(0,5 if k=='hips' else 2); spin.setDecimals(2); spin.setSingleStep(.05); spin.setValue(1); slider.setValue(100); slider.valueChanged.connect(lambda v,s=spin:s.setValue(v/100)); spin.valueChanged.connect(lambda v,s=slider:s.setValue(round(v*100))); row.addWidget(slider,1); row.addWidget(spin); self.amount[k]=Var(spin)
+            label_row,label=help_label(t,k); self.width_labels[k]=(label,t); row=QHBoxLayout(); sh.addLayout(row); row.addWidget(label_row); label_row.setFixedWidth(150); slider=FocusWheelSlider(Qt.Orientation.Horizontal); slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus); slider.setRange(0,500 if k=='hips' else 200); spin=FocusWheelSpin(); spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus); spin.setRange(0,5 if k=='hips' else 2); spin.setDecimals(2); spin.setSingleStep(.05); spin.setValue(1); slider.setValue(100); slider.valueChanged.connect(lambda v,s=spin:s.setValue(v/100)); spin.valueChanged.connect(lambda v,s=slider:s.setValue(round(v*100))); row.addWidget(slider,1); spin.setFixedWidth(86); row.addWidget(spin); self.amount[k]=Var(spin)
             if k in ('hips','thighs'):
-                panel=QWidget(); layout=QVBoxLayout(panel); layout.setContentsMargins(0,0,0,0); layout.addWidget(help_label(t+' Depth (Y)',k+'_y')[0]); r=QHBoxLayout(); layout.addLayout(r)
-                d=FocusWheelSpin(); d.setRange(0,5 if k=='hips' else 2); d.setDecimals(2); d.setSingleStep(.05); sl=FocusWheelSlider(Qt.Orientation.Horizontal); sl.setRange(0,500 if k=='hips' else 200); sl.valueChanged.connect(lambda v,s=d:s.setValue(v/100)); d.valueChanged.connect(lambda v,s=sl:s.setValue(round(v*100))); r.addWidget(sl,1); r.addWidget(d); sh.addWidget(panel); self.depth_amount[k]=Var(d); self.depth_rows[k]=panel; panel.hide()
-        heading=QLabel("Abdomen"); heading.setObjectName("sectionHeading"); sh.addWidget(heading)
+                panel=QWidget(); layout=QVBoxLayout(panel); layout.setContentsMargins(0,0,0,0); r=QHBoxLayout(); layout.addLayout(r); depth_label=help_label(t+' Depth (Y)',k+'_y')[0]; depth_label.setFixedWidth(150); r.addWidget(depth_label)
+                d=FocusWheelSpin(); d.setRange(0,5 if k=='hips' else 2); d.setDecimals(2); d.setSingleStep(.05); sl=FocusWheelSlider(Qt.Orientation.Horizontal); sl.setRange(0,500 if k=='hips' else 200); sl.valueChanged.connect(lambda v,s=d:s.setValue(v/100)); d.valueChanged.connect(lambda v,s=sl:s.setValue(round(v*100))); r.addWidget(sl,1); d.setFixedWidth(86); r.addWidget(d); sh.addWidget(panel); self.depth_amount[k]=Var(d); self.depth_rows[k]=panel; panel.hide()
+        heading=QLabel("Abdomen"); heading.setObjectName("sectionHeading"); abdomen_header=QHBoxLayout(); abdomen_header.addWidget(heading); abdomen_header.addStretch(); sh.addLayout(abdomen_header)
         # Belly basic and advanced share one persisted configuration, not preset amounts.
         from morphology.belly import LIMITS, basic_parameters
-        row=QHBoxLayout(); sh.addLayout(row); row.addWidget(QLabel('Belly')); add_help(row,'belly'); row.addStretch()
-        self.belly_advanced=QToolButton(); self.belly_advanced.setText('Advanced'); self.belly_advanced.setCheckable(True); self.belly_advanced.setToolTip('Advanced starts from the current basic profile. Returning to Basic uses the universal amount.'); row.addWidget(self.belly_advanced)
-        def belly_control(layout, lo, hi, value, scale=1000):
-            row=QHBoxLayout(); layout.addLayout(row)
+        row=QHBoxLayout(); sh.addLayout(row); belly_label=QLabel('Belly'); belly_label.setFixedWidth(150); row.addWidget(belly_label); add_help(row,'belly'); belly_row=row
+        self.belly_advanced=QToolButton(); self.belly_advanced.setText('Advanced'); self.belly_advanced.setCheckable(True); self.belly_advanced.setToolTip('Advanced starts from the current basic profile. Returning to Basic uses the universal amount.'); abdomen_header.addWidget(self.belly_advanced); self.belly_advanced.setStyleSheet('padding: 4px 8px;')
+        def belly_control(layout, lo, hi, value, scale=1000, label=None, existing=None):
+            row=existing if existing is not None else QHBoxLayout()
+            if existing is None: layout.addLayout(row)
+            if label is not None: label.setFixedWidth(150); row.addWidget(label)
             slider=FocusWheelSlider(Qt.Orientation.Horizontal); slider.setRange(round(lo*scale),round(hi*scale)); slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             spin=FocusWheelSpin(); spin.setRange(lo,hi); spin.setDecimals(2 if scale==100 else 3); spin.setSingleStep(.01); spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             spin.setValue(value); slider.setValue(round(value*scale)); slider.valueChanged.connect(lambda v:spin.setValue(v/scale)); spin.valueChanged.connect(lambda v:slider.setValue(round(v*scale)))
-            row.addWidget(slider,1); row.addWidget(spin); return slider,spin
-        self.belly_slider,self.belly_amount=belly_control(sh,0.,1.,0.,100)
+            row.addWidget(slider,1); spin.setFixedWidth(86); row.addWidget(spin); return slider,spin
+        self.belly_slider,self.belly_amount=belly_control(sh,0.,1.,0.,100,existing=belly_row)
         self.belly_group=QGroupBox('Belly advanced controls'); bl=QVBoxLayout(self.belly_group); self.belly_controls={}
         for key,(lo,hi) in LIMITS.items():
-            bl.addWidget(help_label(key.title(),key)[0]); _,spin=belly_control(bl,lo,hi,basic_parameters(0)[key]); self.belly_controls[key]=spin
+            _,spin=belly_control(bl,lo,hi,basic_parameters(0)[key],label=help_label(key.title(),key)[0]); self.belly_controls[key]=spin
         sh.addWidget(self.belly_group); self.belly_group.hide()
         def belly_mode(advanced):
             if advanced:
@@ -262,25 +285,25 @@ class App(QMainWindow):
         self.arm_protection=check("Advanced arm protection (experimental)"); advanced_layout.addWidget(help_widget(self.arm_protection.w,'arms'))
         self.advanced_clothing=check("Advanced clothing adaptation (experimental)"); advanced_layout.addWidget(help_widget(self.advanced_clothing.w,'clothing'))
         self.inner=check('Fill inner thigh gap'); self.virtual=check('Morphological groin fold',True); self.rounding=check('Thigh rounding',True)
-        advanced_layout.addWidget(help_widget(self.inner.w,'inner')); self.inner.w.setToolTip("Uses the rounded inner-knee transition.")
+        advanced_layout.addWidget(help_widget(self.inner.w,'inner')); self.inner.w.setToolTip(HELP["inner"][1]+" Uses the rounded inner-knee transition.")
         for v,k in ((self.virtual,'virtual'),(self.rounding,'rounding')): advanced_layout.addWidget(help_widget(v.w,k))
-        self.rounding.w.setToolTip('Legacy thigh rounding is retained but skipped when Direct Thighs is active. Final morphological regularization remains available.')
+        self.rounding.w.setToolTip(HELP['rounding'][1]+' Final morphological regularization remains available.')
         advanced_layout.addWidget(QLabel('1.0 = base contribution · 0 = no contribution')); self.bounce=combo(BOUNCE_LABELS.values()); advanced_layout.addWidget(help_label('Bounce · only Normal available','bounce')[0]); advanced_layout.addWidget(self.bounce.w); self.shading=combo(['Original','Adaptive','Legacy','Geometric']); advanced_layout.addWidget(help_label('Surface shading','shading')[0]); advanced_layout.addWidget(self.shading.w); self.field_mode=combo(['Legacy','Continuous']); advanced_layout.addWidget(help_label('Deformation field','field')[0]); advanced_layout.addWidget(self.field_mode.w); self.taubin=check("Taubin displacement smoothing (experimental)"); advanced_layout.addWidget(help_widget(self.taubin.w,'taubin'))
         self.final_reg_group=QGroupBox('Final morphological regularization (experimental)'); self.final_reg_group.setCheckable(True); self.final_reg_group.setChecked(False)
         rl=QFormLayout(self.final_reg_group); self.final_reg_controls={}
         for key,label,default in [('strength','Strength',0.35),('tolerance','Noise tolerance',0.20)]:
             spin=FocusWheelSpin(); spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus); spin.setRange(0,1); spin.setDecimals(2); spin.setSingleStep(.05); spin.setValue(default)
             rl.addRow(help_label(label,key)[0],spin); self.final_reg_controls[key]=Var(spin)
-        rl.addRow(help_label('Regularization help','regularization')[0]); advanced_layout.addWidget(self.final_reg_group); sh.addStretch(); actions=QWidget(); al=QHBoxLayout(actions); al.setContentsMargins(0,0,0,0); al.setSpacing(5); l.addWidget(actions); button(al,'Preview (no buffer writes)',self.preview); button(al,'Apply to mod',self.apply).setObjectName('primary'); button(al,'Restore original',self.restore);
+        rl.addRow(help_label('Regularization help','regularization')[0]); advanced_layout.addWidget(self.final_reg_group); sh.addStretch(); actions=QWidget(); al=QHBoxLayout(actions); al.setContentsMargins(0,0,0,0); al.setSpacing(5); button(al,'Preview (no buffer writes)',self.preview); button(al,'Apply to mod',self.apply).setObjectName('primary'); button(al,'Restore original',self.restore);
         for b in actions.findChildren(QPushButton): b.setMinimumHeight(32); b.setStyleSheet('font-size: 12px; padding: 4px 6px;')
-        measures=QWidget(); ml=QFormLayout(measures); right.addTab(measures,'Measurements'); self.lm={}
+        measures=QDialog(self); measures.setWindowTitle('Measurements'); measures.resize(480,360); ml=QFormLayout(measures); self.measurements=measures; self.lm={}; button(wardrobe_header,'Measurements',measures.exec).setToolTip('View or edit the existing anatomical landmark measurements.')
         for k,t in LANDMARKS: self.lm[k]=Var(QLineEdit()); self.lm[k].w.setPlaceholderText('Automatic'); ml.addRow(t,self.lm[k].w)
-        self.warn=Label(''); self.warn.setWordWrap(True); ml.addRow(self.warn); split.setSizes([940,470]); right.setMinimumWidth(350); split.setStretchFactor(0,2); split.setStretchFactor(1,1); self.workspace_split=split; self.vertical_split=vertical
-        logbox=QWidget(); logbox.setObjectName("workspacePanel"); logl=QVBoxLayout(logbox); logl.setContentsMargins(12,8,12,10); row=QHBoxLayout(); logl.addLayout(row); log_title=QLabel('Diagnostic log'); log_title.setObjectName('sectionHeading'); row.addWidget(log_title); row.addStretch(); button(row,'Copy',lambda:QApplication.clipboard().setText(self.log.toPlainText())); button(row,'Clear',lambda:self.log.clear()); button(row,'Experiments',self.run_experiment); self.console_toggle=QToolButton(); self.console_toggle.setText('Hide log'); self.console_toggle.setCheckable(True); row.addWidget(self.console_toggle); self.log=QPlainTextEdit(); self.log.setObjectName('diagnosticLog'); self.log.setReadOnly(True); logl.addWidget(self.log); vertical.addWidget(logbox); vertical.setSizes([650,180]); self.console_toggle.toggled.connect(self._toggle_console); self.status=Label('Select a WWMI mod folder.'); self.status.setObjectName('footer'); footer=QHBoxLayout(); l.addLayout(footer); footer.addWidget(self.status,1); brand=QLabel('Thicc Tool · Morphology editor · WWMI'); brand.setObjectName('footerBrand'); self.update_notice=QPushButton('Update available'); self.update_notice.setObjectName('updateNotice'); self.update_notice.setStyleSheet('QPushButton {color:#e8bc75; font-weight:600; padding:3px 8px;}'); self.update_notice.setToolTip('Check the new stable release in About.'); self.update_notice.clicked.connect(lambda checked=False:self.about()); self.update_notice.hide(); footer.addWidget(self.update_notice); footer.addWidget(brand,0,Qt.AlignmentFlag.AlignRight)
+        close_measure=QPushButton('Close'); close_measure.clicked.connect(measures.accept); ml.addRow(close_measure); split.setSizes([940,470]); right.setMinimumWidth(350); split.setStretchFactor(0,2); split.setStretchFactor(1,1); self.workspace_split=split; self.vertical_split=vertical
+        logbox=QWidget(); logbox.setObjectName("workspacePanel"); logl=QVBoxLayout(logbox); logl.setContentsMargins(12,8,12,10); row=QHBoxLayout(); logl.addLayout(row); log_title=QLabel('Diagnostic log'); log_title.setObjectName('sectionHeading'); row.addWidget(log_title); row.addStretch(); button(row,'Copy',lambda:QApplication.clipboard().setText(self.log.toPlainText())); button(row,'Clear',lambda:self.log.clear()); self.log=DiagnosticLog(); self.log.setOpenLinks(False); self.log.setOpenExternalLinks(False); self.log.anchorClicked.connect(lambda url:self.show_assignment_guide() if url.toString()=='thicc:anatomy' else None); self.log.setObjectName('diagnosticLog'); self.log.setReadOnly(True); logl.addWidget(self.log); self.logbox=logbox; logbox.setMinimumHeight(110); self.status=Label('Select a WWMI mod folder.'); self.status.setObjectName('footer'); footer=QHBoxLayout(); l.addLayout(footer); footer.addWidget(self.status,1); brand=QLabel('Thicc Tool · Morphology editor · WWMI'); brand.setObjectName('footerBrand'); self.update_notice=QPushButton('Update available'); self.update_notice.setObjectName('updateNotice'); self.update_notice.setStyleSheet('QPushButton {color:#e8bc75; font-weight:600; padding:3px 8px;}'); self.update_notice.setToolTip('Check the new stable release in About.'); self.update_notice.clicked.connect(lambda checked=False:self.about()); self.update_notice.hide(); footer.addWidget(self.update_notice); footer.addWidget(brand,0,Qt.AlignmentFlag.AlignRight)
         self.experiment_status=QLabel('Experiments — Ready'); self.experiment_status.setObjectName('footer'); l.addWidget(self.experiment_status)
         from experiment_workspace import ExperimentWorkspace
-        self.experiments=ExperimentWorkspace(self,HERE,te.find_ini); right.addTab(self.experiments,'Experiments')
-        for title,items in [('File',[('Browse folder',self.pick),('Open folder',self.open_folder),('Exit',self.close)]),('Tools',[('Analyze',self.analyze),('Show / hide',self.toggle_visibility)]),('View',[]),('Help',[('Manual',self.manual),('About',self.about)])]:
+        self.experiments=ExperimentWorkspace(self,HERE,te.find_ini); setup_workspace(self,vertical,split,right,center,self.experiments,logbox,actions); vertical.setSizes([650,180])
+        for title,items in [('File',[('Browse folder',self.pick),('Open folder',self.open_folder),('Exit',self.close)]),('Tools',[('Analyze',self.analyze),('Show / hide',self.toggle_visibility)]),('View',[]),('Help',[('Manual',self.manual),('Anatomical assignments',self.show_assignment_guide),('About',self.about)])]:
             menu=self.menuBar().addMenu(title)
             for text,fn in items: menu.addAction(text,fn)
             if title=='View':
@@ -294,15 +317,6 @@ class App(QMainWindow):
         if src.is_file():
             try: os.replace(src,self._live_cache)
             except OSError: pass
-
-    def _toggle_console(self, collapsed):
-        if collapsed:
-            self._console_sizes=self.vertical_split.sizes()
-            self.log.hide(); self.console_toggle.setText('Show log')
-            self.vertical_split.setSizes([sum(self._console_sizes), 45])
-        else:
-            self.log.show(); self.console_toggle.setText('Hide log')
-            self.vertical_split.setSizes(getattr(self,'_console_sizes',[650,180]))
 
     def _setup_live(self):
         self._live_cache_dir=tempfile.TemporaryDirectory(prefix="thicc-live-cache-"); self._live_cache=Path(self._live_cache_dir.name,"belly_baseline.pkl")
@@ -415,14 +429,14 @@ class App(QMainWindow):
         self.tree.dark=dark
         self.setStyleSheet(f"""
             QWidget {{background:{bg};color:{fg};font-family:'Segoe UI';font-size:13px;}}
-            QWidget#workspacePanel,QTabWidget::pane {{background:{panel};border:1px solid {edge};border-radius:10px;}}
+            QWidget#workspacePanel,QStackedWidget#inspector,QTabWidget::pane {{background:{panel};border:1px solid {edge};border-radius:10px;}}
             QLabel,QCheckBox {{background:transparent;}}
             QLabel#footerBrand {{color:{muted};font-size:12px;font-weight:600;padding:2px;}}
             QToolTip {{background:{panel};color:{fg};border:1px solid {edge};padding:5px;}}
             QLabel#sectionHeading {{font-size:15px;font-weight:700;padding:2px 0 5px;}}
             QLabel#warning {{color:{'#dfb77c' if dark else '#80531b'};font-size:12px;padding:3px 0;}}
             QLabel#footer {{color:{muted};font-size:12px;padding:5px 2px;}}
-            QLineEdit,QPlainTextEdit,QComboBox,QDoubleSpinBox {{background:{field};border:1px solid {edge};border-radius:6px;padding:5px 8px;}}
+            QLineEdit,QPlainTextEdit,QTextBrowser,QComboBox,QDoubleSpinBox {{background:{field};border:1px solid {edge};border-radius:6px;padding:5px 8px;}}
             QLineEdit:focus,QComboBox:focus,QDoubleSpinBox:focus {{border-color:{accent};}}
             QTableWidget {{background:{panel};alternate-background-color:{alt};border:1px solid {edge};border-radius:7px;selection-background-color:{selected};selection-color:{fg};outline:0;}}
             QTableWidget::item {{padding:5px 8px;border-bottom:1px solid {edge};}}
@@ -444,7 +458,15 @@ class App(QMainWindow):
             QGroupBox::title {{subcontrol-origin:margin;subcontrol-position:top left;left:9px;padding:0 4px;color:{fg};}}
             QSplitter::handle {{background:{bg};width:7px;height:7px;}}
             QFrame#viewerHost {{background:{panel};border:1px solid {edge};border-radius:7px;}}
-            QPlainTextEdit#diagnosticLog {{font-family:Consolas,monospace;font-size:12px;background:{field};}}
+            QTextBrowser#diagnosticLog {{font-family:Consolas,monospace;font-size:12px;background:{field};}}
+            QWidget#navigationRail {{background:{panel};border:1px solid {edge};border-radius:8px;}}
+            QToolButton#navigationButton {{background:transparent;border:1px solid transparent;border-left:3px solid transparent;padding:0;border-radius:6px;}}
+            QToolButton#navigationButton:hover {{background:{hover};}}
+            QToolButton#navigationButton:checked {{background:{selected};border-left:3px solid {accent};}}
+            QFrame#modDropArea {{background:{panel};border:2px dashed {edge};border-radius:12px;}}
+            QFrame#modDropArea[dragActive="true"],QFrame#modDropArea:hover {{border-color:{accent};background:{hover};}}
+            QFrame#modDropArea QLabel {{background:transparent;border:none;}}
+
             QScrollBar:vertical {{background:{panel};width:11px;margin:0;}}
             QScrollBar:horizontal {{background:{panel};height:11px;margin:0;}}
             QScrollBar::handle {{background:{edge};border-radius:5px;min-height:24px;min-width:24px;}}
@@ -464,6 +486,8 @@ class App(QMainWindow):
             role=ROLE_KEYS.get(self.tree.set(row,'role'))
             if role: self.tree.item(row,tags=(role,))
             self.refresh_role_tooltip(row)
+        self._refresh_workspace72()
+        self.log.update_semantic_colors(dark)
 
     def refresh_role_tooltip(self,row):
         if not self.analysis: return
@@ -568,7 +592,10 @@ class App(QMainWindow):
             self.tree.selectRow(row)
             self.view3d()
 
-    def say(self,s): self.log.moveCursor(QTextCursor.MoveOperation.End); self.log.insertPlainText(s); self.log.moveCursor(QTextCursor.MoveOperation.End)
+    def say(self,s): say_plain(self,s)
+    def show_assignment_guide(self):
+        if not self.busy: self.navigate72(1)
+        QMessageBox.information(self, "Manual anatomical assignments", "1. Open Wardrobe. Double-click a row in the Part column to isolate and inspect its geometry in the 3D Viewer. Double-click Label only to rename the part.\n\n2. Select the appropriate role: Skin for body geometry that should deform, Clothing for garments that should follow the body, or Frozen for geometry that should remain unchanged.\n\n3. Roles and anatomical participation are separate. Use + Anatomy to include geometry needed to reconstruct the body, or − Anatomy to exclude unrelated accessories or other misleading geometry. A garment may still contain relevant anatomical geometry.\n\n4. Click Save and analyze. Check the green or red result in the diagnostic log; correct the remaining assignments if necessary before proceeding to Morphology.")
     def camera(self,mode):
         if self.plot is None:return
         if mode=='iso':self.plot.view_isometric()
@@ -647,8 +674,6 @@ class App(QMainWindow):
         started=time.monotonic()
         try:
             self.initialize_viewer()
-            from viewer_diagnostics import get_probe
-            get_probe(self).attach(self.plot)
             self.viewer_status.setText('3D engine: ready — select a part to view.')
             self.say(f'[Viewer] Startup warm-up ready in {time.monotonic()-started:.2f} s.\n')
         except Exception:
@@ -671,17 +696,13 @@ class App(QMainWindow):
         names=[self.tree.item(i,'text') for i in self.tree.selection()]
         full_body=FULL_BODY in names
         if full_body:
-            self.say('[Viewer 071] Full Body requested.\n')
             try:
                 from viewer_full_body import resolve
                 reference,self._full_body_resolution_cache,profile=resolve(
                     self.analysis['ini'],te.parse_draws,getattr(self,'_full_body_resolution_cache',None))
                 names=reference['active']
                 self.say('[Full Body] %d resolved default draws; %d unknown; %d duplicate ranges skipped.\n'%(len(names),len(reference['uncertain']),len(reference['duplicates'])))
-                self.say('[Viewer 071] Resolution cache: %s | INI fingerprint: %.3f s | parsing: %.3f s | reconstruction: %.3f s\n'%('HIT' if profile['hit'] else 'MISS',profile['fingerprint'],profile['parsing'],profile['reconstruction']))
                 if not profile['hit']:
-                    for component,layout in reference['layouts'].items():
-                        self.say('[Full Body 071] Inferred primary pass %s: %s\n'%(component,layout))
                     for name in reference['uncertain']:
                         self.say('[Full Body 071] Unresolved draw: '+name+'\n')
                     for note in reference['notes']:
@@ -702,23 +723,14 @@ class App(QMainWindow):
             return
         self.viewer_status.setText('3D engine: loading geometry…')
         self.say('\n[Viewer] Loading geometry…\n')
-        started=time.monotonic()
-        if full_body:self.say('[Viewer 071] Before geometry: %.3f s | selected parts: %d\n'%(started-total_started,len(names)))
         def load():
             if live and (self.busy or generation!=self._live_generation or self._closing): return
             if live and live_started is not None and time.monotonic()-live_started>=2.0:
                 self.live_check.setChecked(False); self.live_status.setText('Live >2 s — use Preview'); self.say('[Live] Display deadline exceeded before rendering.\n'); return
-            from viewer_diagnostics import get_probe, call
-            probe=get_probe(self)
-            diagnostic=probe.begin('Full Body' if full_body else 'Selected parts')
-            diagnostic['start']=total_started
             rendered=False
-            load_started=time.monotonic()
             try:
                 # Retry initialization only if startup warm-up failed.
-                call(diagnostic,'initialize_viewer',self.initialize_viewer)
-                probe.attach(self.plot)
-                initialized=time.monotonic()
+                self.initialize_viewer()
                 view_key=(mod,ini,tuple(names),wire)
                 same_view=self._viewer_has_geometry and getattr(self,"_view_key",None)==view_key
                 camera=self.plot.camera_position if same_view else None
@@ -728,21 +740,16 @@ class App(QMainWindow):
                     from viewer3d import update_preview
                     update_preview(self._view_meshes,preview)
                 else:
-                    self._view_meshes=self._populate_viewer(self.plot,mod,ini,names,wire=wire,mode=mode,preview_positions=preview,diagnostic=diagnostic)
+                    self._view_meshes=self._populate_viewer(self.plot,mod,ini,names,wire=wire,mode=mode,preview_positions=preview)
                 self._view_key=view_key
                 self._viewer_has_geometry=True
                 if camera is not None:
                     self.plot.camera_position=camera
                     self.plot.camera.parallel_projection,self.plot.camera.parallel_scale,self.plot.camera.view_angle=projection
-                render_started=time.monotonic()
-                call(diagnostic,'plot.render call',self.plot.render)
+                self.plot.render()
                 finished=time.monotonic()
                 rendered=True
                 elapsed=finished-total_started
-                if full_body:
-                    self.say('[Viewer 071] Queue: %.3f s | initialization: %.3f s | geometry/actors: %.3f s | final render: %.3f s\n'%(load_started-started,initialized-load_started,render_started-initialized,finished-render_started))
-                    self.say('[Viewer 071] TOTAL: %.3f s\n'%elapsed)
-                    self.say('[Patch 071] Full Body Viewer Profiling completed.\n')
                 self.viewer_status.setText(f'3D engine: ready | {elapsed:.2f} s')
                 self.say(f'[Viewer] Ready in {elapsed:.2f} s.\n')
                 if live and live_started is not None:
@@ -759,12 +766,11 @@ class App(QMainWindow):
                     self.live_check.setChecked(False); self.live_status.setText('Live viewer error')
                 else: messagebox.showerror('Viewer','Could not display geometry. Check the log.')
             finally:
-                probe.finish(diagnostic,rendered)
                 if not live: self.busy=False
                 if operation_started is not None: self._morphology_elapsed(operation_started,rendered)
         QTimer.singleShot(50,load)
     def run_experiment(self):
-        self.workspace_tabs.setCurrentWidget(self.experiments)
+        self.navigate72(3)
 
     def start_analysis(self,m,done,force=False): self.launch(m,'diagnose',done,force=force)
     def _morphology_elapsed(self,started,rendered):
@@ -936,17 +942,11 @@ class App(QMainWindow):
             if j['proc'].returncode:raise RuntimeError(j['tail'])
             from source_versions import assert_unchanged
             assert_unchanged()
-            _diag_post=time.monotonic()
             with open(j['result'],'rb') as f:res=pickle.load(f)
-            self.say('[Viewer 072] Worker result unpickle: %.3f s\n'%(time.monotonic()-_diag_post))
             if j['done']:
-                _diag_done=time.monotonic()
                 accepted=j['done'](res)
-                self.say('[Viewer 072] Result adoption / Wardrobe callback: %.3f s\n'%(time.monotonic()-_diag_done))
                 if j['mode']=='diagnose' and accepted is not False:
-                    _diag_done=time.monotonic()
                     self.analysis_completed(res,j['mod'])
-                    self.say('[Viewer 072] analysis_completed callback: %.3f s\n'%(time.monotonic()-_diag_done))
             else:
                 if j['mode'] in ('dry','write'):
                     worker_start=j.get('worker_started',j['start'])
@@ -1006,7 +1006,7 @@ class App(QMainWindow):
         self.completion_box=box
 
     def analysis_completed(self,res,mod):
-        self.workspace_tabs.setCurrentIndex(0)  # Show Wardrobe after accepted analysis.
+        self.navigate72(1)  # Show Wardrobe after accepted analysis.
         c=res.get('_cache',{}); source=c.get('source','real'); seconds=c.get('seconds',0)
         labels={'real':'Real analysis','full_cache':'FULL CACHE','detection_cache':'DETECTION CACHE + new morphology','reclassified':'CACHED DETECTORS + new classification'}
         label=labels.get(source,source); cached=source!='real'; color='#2e9d70' if cached else '#748ec7'
@@ -1040,7 +1040,7 @@ class App(QMainWindow):
             if i>=0:self.library.pop(i); w.takeItem(i); self._save_settings()
         def load():
             i=w.currentRow()
-            if i>=0: self.mod.set(self.library[i]); d.accept(); self.analyze(False)
+            if i>=0: self.mod.set(self.library[i]); d.accept(); self.navigate72(1); self.analyze(False)
         for name,fn in [('Add folder',lambda:add()),('Add current',lambda:add(self.mod.get())),('Remove',remove),('Open and analyze',load),('Close',d.accept)]:
             b=QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
         w.itemDoubleClicked.connect(lambda _:load()); d.exec()
@@ -1182,13 +1182,15 @@ class App(QMainWindow):
         try:
             s = json.load(open(SETTINGS, encoding="utf-8"))
             self.library_last_dir=s.get("library_last_dir", ""); self.mod.set(s.get("last_mod", "")); self.library=list(dict.fromkeys(x for x in s.get("library",[]) if isinstance(x,str)))
-            if s.get("workspace_sizes"): self.workspace_split.setSizes(s["workspace_sizes"])
+            if s.get("workspace_sizes"):
+                saved_sizes=s["workspace_sizes"]
+                if len(saved_sizes)==2 and all(n>0 for n in saved_sizes):
+                    self._workspace72_saved_sizes=list(saved_sizes); self.workspace_split.setSizes(saved_sizes)
             if s.get("vertical_sizes"): self.vertical_split.setSizes(s["vertical_sizes"])
-            self.console_toggle.setChecked(bool(s.get("console_collapsed",False)))
             self.set_theme(s.get("theme","Dark"))
         except Exception:
             pass
-        self.workspace_tabs.setCurrentIndex(0)  # Wardrobe is always the startup page.
+        self.navigate72(1 if self.mod.get().strip() and self.valid_folder(self.mod.get().strip()) else 0)
         self.apply_preset()
 
     def startup_auto_analysis(self):
@@ -1202,11 +1204,12 @@ class App(QMainWindow):
             return
         self.say('[Startup 074] Restoring last mod through normal Analyze (cache preferred).\n')
         self.say('[Patch 074] Startup Auto-Analysis & Proposal Optimization completed.\n')
+        self.navigate72(1)
         self.analyze(save_current=False,force=False)
 
     def _save_settings(self):
         try:
-            json.dump({"last_mod": self.mod.get(), "library": self.library, "library_last_dir": self.library_last_dir, "workspace_sizes": self.workspace_split.sizes(), "vertical_sizes": self.vertical_split.sizes(), "console_collapsed": self.console_toggle.isChecked(), "theme": self.theme_mode}, open(SETTINGS, "w", encoding="utf-8"))
+            json.dump({"last_mod": self.mod.get(), "library": self.library, "library_last_dir": self.library_last_dir, "workspace_sizes": self._workspace72_sizes(), "vertical_sizes": self.vertical_split.sizes(), "console_collapsed": False, "theme": self.theme_mode}, open(SETTINGS, "w", encoding="utf-8"))
         except Exception:
             pass
 
@@ -1220,8 +1223,16 @@ class App(QMainWindow):
             return
         d = QFileDialog.getExistingDirectory(self, "Select the mod folder", self.mod.get() or os.path.expanduser("~"))
         if d:
-            self.mod.set(os.path.normpath(d))
-            self.analyze()
+            self.load_mod_folder(d)
+
+    def load_mod_folder(self, folder):
+        if self.busy: return False
+        folder=os.path.normpath(folder)
+        if not self.valid_folder(folder):
+            messagebox.showwarning("Thicc Tool", "Select a valid WWMI mod folder containing Meshes/Position.buf or its original backup.")
+            return False
+        self.mod.set(folder); self.navigate72(1); self.analyze()
+        return True
 
     def open_folder(self):
         if os.path.isdir(self.mod.get()):
@@ -1395,7 +1406,6 @@ class App(QMainWindow):
                     self.say('\n[Force analyze] Proposed anatomy is incomplete: '+ '; '.join(res.get('warnings',[]))+'\n')
                 if read_section(m, "thicc.json") is not None and changes and not self.confirm_detection_changes(changes,res):
                     self.say('\n[Force analyze] Saved configuration retained.\n'); self.status.setText('Automatic proposal rejected — saved configuration unchanged.'); return False
-                _diag_accept=time.monotonic()
                 import contextlib, io
                 proposal_output=io.StringIO()
                 try:
@@ -1404,12 +1414,8 @@ class App(QMainWindow):
                 finally:
                     if proposal_output.getvalue(): self.say(proposal_output.getvalue())
                 self.say('[Patch 071E] Proposal Publication Optimization completed.\n')
-                self.say('[Viewer 072] accept_proposal: %.3f s\n'%(time.monotonic()-_diag_accept))
                 self.say('\n[Force analyze] Accepted configuration saved; analysis reused.\n')
-            _diag_clear=time.monotonic()
             if self.plot is not None:self.plot.clear(); self.plot.render()
-            self.say('[Viewer 072] Clear previous scene: %.3f s\n'%(time.monotonic()-_diag_clear))
-            _diag_tree=time.monotonic()
             self.analysis = res
             self._viewer_has_geometry=False
             self.preview_positions=None
@@ -1438,8 +1444,6 @@ class App(QMainWindow):
                         if c['anatomy']:self.anatomy.add(key)
                         else:self.anatomy.discard(key)
                     self._virtual_summary(n)
-            self.say('[Viewer 072] Wardrobe construction: %.3f s | rows=%d\n'%(time.monotonic()-_diag_tree,self.tree.rowCount()))
-            _diag_config=time.monotonic()
             self.say('[Patch 073] Lazy Wardrobe completed | rows=%d | islands deferred=%d\n'%(self.tree.rowCount(),len(self._virtual_parent)))
             cfg = res["cfg"]
             self._engine_loading=True
@@ -1458,10 +1462,9 @@ class App(QMainWindow):
                 value = over.get(k, L.get(k))
                 self.lm[k].set(str(value) if value is not None else "")
             status = {"complete":"Skeleton reconstructed", "old_format":"Legacy format: local bone indices", "incomplete":"Unified skeleton incomplete", "failed":"Could not reconstruct unified skeleton", "pending":"Anatomy pending"}.get(res.get("skeleton_status"), "Unknown status")
-            self.warn.config(foreground="#18733c" if res.get("ready") else "#b00000", text=status + "\n" + "\n".join("Warning: " + w for w in res["warnings"]))
+            anatomy_log(self,res,status)
             self.status.config(text="Analysis ready." if res.get("ready") else "Analysis incomplete: review parts and analyze again.")
             self.analysis_ui_baseline=self.write_cfg(m,dry=True)
-            self.say('[Viewer 072] Configuration / baseline: %.3f s\n'%(time.monotonic()-_diag_config))
             self._stop_live()  # loading saved values is not a user edit
             if self.batch is None:
                 self.viewer_mode.set("Current"); QTimer.singleShot(0,self.show_full_body)
@@ -1774,8 +1777,11 @@ if __name__=='__main__':
         # Build and embed VTK while the top-level window is not visible.
         # WA_DontShowOnScreen permits Qt to prepare the widget hierarchy without
         # mapping the main window to the desktop during the initial render.
+        initial_page=window._workspace72_current
         window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         try:
+            # Keep the native viewer visible to Qt during its existing off-screen warm-up.
+            window.navigate72(1)
             window.warmup_viewer()
             window.show()
             app.processEvents()
@@ -1787,6 +1793,7 @@ if __name__=='__main__':
                     window.say('\n[Viewer] Pre-display render warning:\n'+traceback.format_exc())
         finally:
             window.hide()
+            window.navigate72(initial_page)
             window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
         window.show()
         QTimer.singleShot(0, lambda: notify_launcher('ready', viewer='ready' if window.plot is not None else 'unavailable; retry in tool'))

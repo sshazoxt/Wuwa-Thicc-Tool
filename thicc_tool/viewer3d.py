@@ -52,43 +52,38 @@ def geometry(mod,ini,names,original=False,mode=None,preview_positions=None,inclu
 def displacement(p,o):
     return np.linalg.norm(p.astype(np.float64)-o.astype(np.float64),axis=1)
 
-def populate(plot,mod,ini,names,wire=False,original=False,mode=None,preview_positions=None,load_textures=False,diagnostic=None):
+def populate(plot,mod,ini,names,wire=False,original=False,mode=None,preview_positions=None,load_textures=False):
     import pyvista as pv
-    if diagnostic is not None:
-        from viewer_diagnostics import call
-    else:
-        def call(p,label,fn,*args,**kwargs):return fn(*args,**kwargs)
     mode=mode or ('Original' if original else 'Current')
-    data=call(diagnostic,'geometry / buffers / memberships',geometry,mod,ini,names,mode=mode,preview_positions=preview_positions,include_ids=True)
+    data=geometry(mod,ini,names,mode=mode,preview_positions=preview_positions,include_ids=True)
     if not data: raise ValueError("No resolved geometry in the default configuration.")
-    controller=call(diagnostic,'texture controller lookup / creation',_texture_controller,plot)
-    if controller is not None: call(diagnostic,'texture controller begin',controller.begin,mod,ini,mode,wire)
-    call(diagnostic,'plot.clear',plot.clear); call(diagnostic,'set_background',plot.set_background,'#202733')
+    controller=_texture_controller(plot)
+    if controller is not None: controller.begin(mod,ini,mode,wire)
+    plot.clear(); plot.set_background('#202733')
     style='wireframe' if wire else 'surface'
     maximum=max((float(displacement(p,o).max()) for _,p,_,o,_ in data),default=0) if mode=='Displacement' else 0
     handles=[]; texture_parts=[]
     for i,(name,p,t,o,ids) in enumerate(data):
         faces=np.column_stack((np.full(len(t),3),t)).ravel()
-        def mesh(points): return call(diagnostic,'PolyData '+name,pv.PolyData,points,faces)
-        def add_mesh(*args,**kwargs):return call(diagnostic,'add_mesh '+name,plot.add_mesh,*args,**kwargs)
+        def mesh(points): return pv.PolyData(points,faces)
         if mode=='Comparison':
-            add_mesh(mesh(p),color='#ed6a62',opacity=.55,style=style,label=('Preview' if preview_positions is not None else 'Current') if i==0 else None)
-            add_mesh(mesh(o),color='#69a5ee',opacity=.40,style='wireframe',label='Original' if i==0 else None)
+            plot.add_mesh(mesh(p),color='#ed6a62',opacity=.55,style=style,label=('Preview' if preview_positions is not None else 'Current') if i==0 else None)
+            plot.add_mesh(mesh(o),color='#69a5ee',opacity=.40,style='wireframe',label='Original' if i==0 else None)
         elif mode=='Displacement':
             d=displacement(p,o); m=mesh(p); m['Displacement']=d
-            add_mesh(m,scalars='Displacement',cmap='inferno',clim=(0,maximum or 1),style=style,show_scalar_bar=i==0,scalar_bar_args={'title':'Displacement (model units)'})
+            plot.add_mesh(m,scalars='Displacement',cmap='inferno',clim=(0,maximum or 1),style=style,show_scalar_bar=i==0,scalar_bar_args={'title':'Displacement (model units)'})
         else:
             m=mesh(o if mode=='Original' else p)
             color=['#b7c9dd','#e6af85','#8dcbb5','#c4a7e7'][i%4]
-            actor=add_mesh(m,copy_mesh=False,color=color,style=style,label=name)
+            actor=plot.add_mesh(m,copy_mesh=False,color=color,style=style,label=name)
             texture_parts.append((name,ids,m,actor,color))
             if mode in ('Current','Preview'): handles.append((ids,m))
     if mode=='Displacement': plot.add_text(f'Maximum: {maximum:.4f} model units',font_size=10)
-    elif mode=='Comparison' or len(data)<=12: call(diagnostic,'add_legend',plot.add_legend)
+    elif mode=='Comparison' or len(data)<=12: plot.add_legend()
     else: plot.add_text(f'{len(data)} resolved parts',font_size=10)
-    call(diagnostic,'add_axes',plot.add_axes); call(diagnostic,'view_isometric',plot.view_isometric); call(diagnostic,'reset_camera',plot.reset_camera)
+    plot.add_axes(); plot.view_isometric(); plot.reset_camera()
     if controller is not None:
-        call(diagnostic,'texture controller finish',controller.finish,texture_parts)
+        controller.finish(texture_parts)
     elif load_textures and texture_mode_allowed(mode,wire):
         apply_view_textures(mod,ini,texture_parts,TextureCache(),lambda msg: print(msg,flush=True))
     return handles
@@ -155,6 +150,10 @@ def _texture_role(resource,path,fmt='',binding=''):
     label=resource+' '+path.stem+' '+binding
     if _NEGATIVE.search(label): return 'other'
     if _POSITIVE.search(label): return 'explicit'
+    tokens=re.split(r'[_ .-]+',path.stem.lower())
+    if tokens and tokens[0]=='slot':
+        if any(t in tokens for t in ('n','ftm','rgid','hn','hl','glow')): return 'other'
+        if 'd' in tokens or 'base' in tokens: return 'explicit'
     if 'srgb' in (fmt+' '+path.stem).lower(): return 'probable'
     # DX10 DDS header contains the DXGI format; sRGB is evidence, not proof.
     if path.suffix.lower()=='.dds' and path.is_file():
@@ -223,6 +222,102 @@ def texture_bindings(sections):
     return records,warnings
 
 
+def _default_texture_bindings(sections):
+    """Resolve the offline default state using the same primary pass as Full Body.
+
+    Unknown branches are joined, not arbitrarily selected. No game execution,
+    persisted runtime state, shader dispatch or writes are involved.
+    """
+    from anatomical_reconstruction import ASSIGN, UNKNOWN, expression, tri
+    from viewer_full_body import primary_layout, _FORMAT
+    records={}; warnings=[]
+
+    def evaluate(text,env,layout):
+        if layout is not None:
+            text=_FORMAT.sub(lambda m:str(layout.get(int(m.group(1)),-1)),text)
+        return expression(text,env)
+
+    def join_env(states):
+        keys=set().union(*(s.keys() for s in states))
+        out={}
+        for k in keys:
+            vals=[s.get(k,UNKNOWN) for s in states]
+            out[k]=vals[0] if all(v is not UNKNOWN and v==vals[0] for v in vals) else UNKNOWN
+        return out
+
+    def walk(section,state,env,stack,layout=None):
+        if section in stack or len(stack)>20:
+            warnings.append('Recursive/deep texture CommandList: '+section)
+            return state,env
+        state=dict(state); env=dict(env); frames=[]; active=True
+        for number,raw,source in sections.get(section,[]):
+            line=raw.strip(); low=line.lower()
+            cond=re.match(r'^(if|elif|else\s+if|else|endif)\b\s*(.*)$',line,re.I)
+            if cond:
+                cmd=cond.group(1).lower(); expr=cond.group(2)
+                if cmd=='if':
+                    v=tri(evaluate(expr,env,layout)) if active else False
+                    frames.append([dict(state),dict(env),[],active,v is not True])
+                    active=active and v is not False
+                elif not frames:
+                    warnings.append('Unbalanced texture condition: '+section)
+                else:
+                    f=frames[-1]
+                    if active: f[2].append((state,env))
+                    if cmd=='endif':
+                        frames.pop()
+                        if f[3] and f[4]: f[2].append((f[0],f[1]))
+                        if f[2]:
+                            state=_merge_texture_states([x[0] for x in f[2]])
+                            env=join_env([x[1] for x in f[2]])
+                        else: state,env=f[0],f[1]
+                        active=f[3]
+                    else:
+                        state,env=dict(f[0]),dict(f[1])
+                        v=True if cmd=='else' else tri(evaluate(expr,env,layout)) if f[3] and f[4] else False
+                        active=f[3] and f[4] and v is not False
+                        f[4]=f[4] and v is not True
+                continue
+            if not active: continue
+            if low.startswith(';'):
+                line=line[1:].strip(); low=line.lower()
+                if not re.match(r'drawindexed\s*=',low): continue
+            a=ASSIGN.match(line)
+            if a:
+                if not low.startswith('post '): env[a.group(1).lower()]=evaluate(a.group(2),env,layout)
+                continue
+            if '=' not in line: continue
+            key,value=(x.strip() for x in line.split('=',1)); key=key.lower()
+            resource=_resource_name(value)
+            if _BINDING.fullmatch(key) or key.startswith('resource\\rabbitfx\\'):
+                state[key]=frozenset({resource if resource.startswith('resource') else None})
+            elif key=='run':
+                if resource in sections:
+                    state,env=walk(resource,state,env,stack+[section],layout)
+                elif resource=='restoreinitialtextures':
+                    state={k:v for k,v in state.items() if not _BINDING.fullmatch(k)}
+            elif key=='drawindexed':
+                loc=(str(Path(source).resolve()),number)
+                records.setdefault(loc,[]).append(dict(state))
+        if frames: warnings.append('Unclosed texture branch: '+section)
+        return state,env
+
+    _,env=walk('constants',{}, {},[])
+    ready={'$mod_enabled':1,'$object_detected':1,'$active':1}
+    def mark_ready():
+        env.update(ready)
+        for k in list(env):
+            if re.fullmatch(r'\$merge_status_id(?:_\d+)?',k): env[k]=2
+    mark_ready()
+    _,env=walk('present',{},env,[])
+    mark_ready()
+    for name,rows in sections.items():
+        if _COMPONENT.fullmatch(name):
+            layout=primary_layout([(n,s) for n,s,_ in rows])
+            _,env=walk(name,{},env,[],layout)
+    return records,warnings
+
+
 def resolve_textures(mod,ini,names=None,*,metadata=None):
     """Return per-part evidence; never choose arbitrary slots or unknown maps.
 
@@ -232,7 +327,8 @@ def resolve_textures(mod,ini,names=None,*,metadata=None):
     if metadata is None:
         import thicc_edit as te
         metadata={}; te.parse_draws(ini,metadata=metadata)
-    sections=_texture_sections(ini); records,warnings=texture_bindings(sections)
+    sections=_texture_sections(ini); records,warnings=_default_texture_bindings(sections)
+    fallback_records=None
     resources={}
     for name,rows in sections.items():
         if not name.startswith('resource'): continue
@@ -255,7 +351,13 @@ def resolve_textures(mod,ini,names=None,*,metadata=None):
         if parent not in metadata:
             result[part]={'status':'unknown_part','path':None,'candidates':[]}; continue
         info=metadata[parent]; component=int(info['component'])
-        states=records.get((str(Path(ini).resolve()),info['line']),[])
+        loc=(str(Path(ini).resolve()),info['line'])
+        states=records.get(loc,[])
+        if not states:
+            # Explicitly inspected non-default/hidden parts retain the conservative resolver.
+            if fallback_records is None:
+                fallback_records,extra=texture_bindings(sections); warnings.extend(extra)
+            states=fallback_records.get(loc,[])
         candidates={}; conditional=set()
         def add(resource,binding='',optional=False):
             if resource not in resources: return
@@ -349,9 +451,13 @@ class TextureCache:
         from PIL import Image
         with Image.open(path) as image:
             w,h=image.size
-            if w*h>32*1024*1024: raise ValueError('Texture exceeds 32 megapixels')
+            # Bound the displayed texture, not the original DDS resolution.
+            # Pillow's own decompression-bomb protection remains enabled.
             # RGB intentionally excludes shader-specific alpha/cutout behavior.
-            pixels=np.asarray(image.convert('RGB'),dtype=np.uint8).copy()
+            rgb=image.convert('RGB')
+            if max(w,h)>4096:
+                rgb.thumbnail((4096,4096),Image.Resampling.LANCZOS)
+            pixels=np.asarray(rgb,dtype=np.uint8).copy()
         after=path.stat()
         if (after.st_size,after.st_mtime_ns,after.st_ctime_ns)!=(st.st_size,st.st_mtime_ns,st.st_ctime_ns):
             raise ValueError('Texture changed during decoding')
