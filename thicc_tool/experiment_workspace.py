@@ -8,8 +8,9 @@ from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QListWidget,QList
 from experiment_runner import discover, invocation, completion_message, experiment_tooltip, experiment_details, parameter_source
 from experiment_parameters import morphology_only, write_json
 
-INTERACTIVE={'31_regional_morphology_editor.py','32_belly_live_apply.py'}
+INTERACTIVE={'31_regional_morphology_editor.py','32_belly_live_apply.py','96_ads_upper_hip_contour.py'}
 WRITER='32_belly_live_apply.py'
+WRITERS={WRITER,'96_ads_upper_hip_contour.py'}
 
 class ExperimentWorkspace(QWidget):
     def __init__(self, app, engine, find_ini):
@@ -74,7 +75,7 @@ class ExperimentWorkspace(QWidget):
         if not names:return
         if batch and any(Path(n).name in INTERACTIVE or experiment_details(self.root/n).get('batch') is False or experiment_details(self.root/n).get('writes') is True for n in names):
             QMessageBox.warning(self,'Experiments','Interactive-only or mod-writing scripts must be run individually.'); return
-        m=self.app.mod.get().strip(); m=os.path.abspath(m) if m else ''; ini=''; writer=not batch and Path(names[0]).name==WRITER
+        m=self.app.mod.get().strip(); m=os.path.abspath(m) if m else ''; ini=''; writer=not batch and Path(names[0]).name in WRITERS
         work=None
         try:
             if m and library is None:
