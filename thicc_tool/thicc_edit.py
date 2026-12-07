@@ -948,16 +948,16 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     draw_meta = {}
     DRAWS = parse_draws(ini, COMP, draw_meta)
     normalize_legacy_part_names(cfg, DRAWS)
-    from morphology_context import key as morphology_context_key, load as load_morphology_context, save as save_morphology_context
+    from morphology_context import key as morphology_context_key, load as load_morphology_context, save as save_morphology_context, production_owner
     import copy
     context_input_cfg = copy.deepcopy(cfg)
-    context_owner = persistent_context_source if persistent_context_source is not None else mod
+    context_owner = persistent_context_source if persistent_context_source is not None else production_owner(mod)
     from experiment_cache import active as experiment_cache_active
     experimental_context = experiment_cache_active(mod)
     if experimental_context and persistent_context_source is not None and not experiment_cache_active(context_owner):
         raise ValueError("Experimental context cannot read from a production owner")
     use_persistent_context = (prepared_geometry is None and not automatic_proposal and
-                              (not is_private(mod) or persistent_context_source is not None or experimental_context))
+                              (not is_private(context_owner) or persistent_context_source is not None or experimental_context))
     # The source key is calculated from the actual input geometry (including a
     # Live snapshot), never from a possibly unrelated production folder.
     # Phase 1.9B: internal, read-only structural evidence. The user does not
@@ -1541,7 +1541,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
             diagnostic['central_axis_stickman_complete'] = bool(axis_report.get('stickman_complete'))
             # 062: do not publish numerical anatomy until the analysis wrapper
             # validates inputs and, for automatic proposals, the user accepts.
-            if diagnostic['ready'] and not is_private(mod) and prepared_geometry is None and arf_ok:
+            if diagnostic['ready'] and not is_private(production_owner(mod)) and prepared_geometry is None and arf_ok:
                 import detection_cache as _dc
                 if _dc.CACHEABLE:
                     from morphology_context import stage_analysis

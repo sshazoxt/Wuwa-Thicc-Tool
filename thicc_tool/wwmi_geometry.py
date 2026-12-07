@@ -20,6 +20,45 @@ def _unique_resource(report, draw, slot, stride=None):
     return next(iter(candidates)) if len(candidates) == 1 else None
 
 
+def canonical_resource_layout(report):
+    """Resolve ordered physical slices without reading geometric arrays.
+
+    This mirrors the block identity in load() without loading vertex arrays.
+    Do not infer the expected shape from generated output.
+    """
+    blocks = set()
+    total = 0
+    layout = []
+    for draw in report['draws']:
+        if not draw.get('position'):
+            raise ValueError('Unresolved Position resource')
+        position = Path(draw['position'])
+        vector = _unique_resource(report, draw, 'vb1', 8)
+        if vector is None:
+            raise ValueError('Unresolved Vector resource: ' + str(position))
+        key = (position, vector)
+        if key in blocks:
+            continue
+        blocks.add(key)
+        p, v = position.stat().st_size, vector.stat().st_size
+        if not p or p % 12 or v != p // 12 * 8:
+            raise ValueError('Invalid source position/vector layout: ' + str(position))
+        for path, size in ((position, p), (vector, v)):
+            backup = Path(str(path) + '.orig')
+            if backup.is_file() and backup.stat().st_size != size:
+                raise ValueError('Original backup size differs: ' + str(backup))
+        count = p // 12
+        layout.append([str(position), str(vector), total, count])
+        total += count
+    if not total:
+        raise ValueError('No canonical vertices resolved')
+    return layout
+
+
+def canonical_vertex_count(report):
+    return sum(row[3] for row in canonical_resource_layout(report))
+
+
 def _resource(report, suffix, directory):
     candidates = {Path(p) for p in report['resource_paths'].values()
                   if Path(p).parent == directory and Path(p).name.casefold() == suffix.casefold()}

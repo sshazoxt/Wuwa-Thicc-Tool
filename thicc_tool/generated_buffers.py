@@ -52,7 +52,14 @@ def _source_records(mod, ini):
 
     authored_ini = find_multibuffer_ini(mod, preferred=ini)
     if authored_ini is not None:
-        return {'resource_layout': geometry_signature(analysis_inputs(authored_ini)),
+        from wwmi_multibuffer import resource_report
+        from wwmi_geometry import canonical_resource_layout
+        report = resource_report(authored_ini)
+        layout = canonical_resource_layout(report)
+        inputs = analysis_inputs(authored_ini, report=report)
+        return {'resource_layout': geometry_signature(inputs),
+                'physical_layout': layout, 'vertex_count': sum(row[3] for row in layout),
+                'input_files': sorted(str(p) for p in inputs[0] | inputs[1]),
                 'ini': str(authored_ini)}
     mesh = Path(mod)/'Meshes'
     originals = [mesh/(n+'.orig') for n in FILES]
@@ -142,12 +149,25 @@ def _read_verified(directory,generation):
     except (OSError,ValueError,TypeError,KeyError): return None
 
 
+def _expected_vertex_count(source):
+    # Legacy saved generations keep their original manifest format.
+    if 'vertex_count' in source:
+        n = source['vertex_count']
+    else:
+        size = source['original'][FILES[0]]['size']
+        if type(size) is not int or size <= 0 or size % 12:
+            raise ValueError('Invalid original Position buffer size')
+        n = size // 12
+    if type(n) is not int or n <= 0:
+        raise ValueError('Invalid expected vertex count')
+    return n
+
+
 def _output(result, expected):
     if not isinstance(result,dict): raise ValueError('Missing complete morphology result')
     p=np.asarray(result.get('preview_positions')); v=np.asarray(result.get('generated_vectors'))
-    n=(expected['source']['original'][FILES[0]]['size']//12
-       if supports_saved_generations(expected) else len(p) if p.ndim == 2 else 0)
-    if not n or p.dtype!=np.dtype('<f4') or p.shape!=(n,3) or not np.isfinite(p).all():
+    n=_expected_vertex_count(expected['source'])
+    if p.dtype!=np.dtype('<f4') or p.shape!=(n,3) or not np.isfinite(p).all():
         raise ValueError('Invalid generated Position buffer')
     if v.dtype!=np.dtype('int8') or v.shape!=(n,8):
         raise ValueError('Invalid generated Vector buffer')
@@ -266,29 +286,36 @@ def reuse(mod, ini, cfg, defaults, presets, expected, operation, *, historical_u
         return None
     if cfg.get('_direct_section_045') or cfg.get('bounce',defaults.get('bounce','normal'))!='normal':
         return None
-    if not supports_saved_generations(expected):
-        if historical_uid is not None or selected_uid is not None:
-            return None
-        return _reuse_canonical_session(mod, ini, cfg, defaults, presets, expected, operation)
+    # Persistent library compatibility is separate from session reuse.
+    saved_library = supports_saved_generations(expected)
+    if not saved_library and (historical_uid is not None or selected_uid is not None):
+        return None
     mesh=Path(mod)/'Meshes'
-    if not all((mesh/(n+'.orig')).is_file() for n in FILES):
+    if saved_library and not all((mesh/(n+'.orig')).is_file() for n in FILES):
         return None
     directory=storage.mod_cache_dir(mod)
-    if operation=='apply': storage.backup_originals(mod,required=True)
-    # 064D: Preview -> Apply can reuse the exact session result without adding it
-    # to history. Explicit historical selections must never be replaced by it.
+    if operation=='apply' and saved_library: storage.backup_originals(mod,required=True)
+    # 064D: the same session lookup, dependency checks and canonical output
+    # validation serve every resource layout. Only physical I/O is adapted.
     from morphology_library import temporary_result, capture_generated, remember_applied
     cached=temporary_result(mod,expected) if historical_uid is None and selected_uid is None else None
     if cached is not None:
         row,gen,data=cached
         with storage.lock(directory/'.mod.lock'):
-            if storage.read_json(directory/'cache.json',{}).get('settings',{})!=cfg or dependencies(mod,ini,cfg,defaults,presets)!=expected:
+            def current():
+                return (storage.read_json(directory/'cache.json',{}).get('settings',{})==cfg
+                        and dependencies(mod,ini,cfg,defaults,presets)==expected)
+            if not current():
                 raise ValueError('Source or settings changed before session reuse')
             p=np.frombuffer(data[FILES[0]],dtype='<f4').reshape(-1,3).copy()
-            if any((mesh/n).is_symlink() or (mesh/n).stat().st_size!=gen['buffers'][n]['size'] for n in FILES):
-                raise ValueError('Current buffer layout differs; cached Apply/Preview blocked')
-            installed=_install_pair(mesh,data,gen['buffers'],lambda:dependencies(mod,ini,cfg,defaults,presets)==expected) if operation=='apply' else False
-        if operation=='apply': remember_applied(mod,capture_generated(mod,row,gen,data))
+            v=np.frombuffer(data[FILES[1]],dtype='i1').reshape(-1,8)
+            n=_expected_vertex_count(expected['source'])
+            if p.shape!=(n,3) or v.shape!=(n,8) or not np.isfinite(p).all():
+                raise ValueError('Cached result differs from the expected canonical layout')
+            from wwmi_buffer_install import validate_generation_layout, install_generation
+            if operation!='apply': validate_generation_layout(mod,expected['source'],gen['buffers'])
+            installed=install_generation(mod,expected['source'],data,gen['buffers'],current) if operation=='apply' else False
+        if operation=='apply' and saved_library: remember_applied(mod,capture_generated(mod,row,gen,data))
         print('[Buffers 064D] SESSION HIT — no library entry created.',flush=True)
         return {'row':row,'generation':gen,'preview_positions':p,'installed':installed,'warning':None}
     # Normal operations must not bypass the unified library or resurrect a
@@ -347,79 +374,10 @@ def reuse(mod, ini, cfg, defaults, presets, expected, operation, *, historical_u
     return result
 
 
-def _reuse_canonical_session(mod, ini, cfg, defaults, presets, expected, operation):
-    from morphology_library import temporary_result
-    from wwmi_buffer_install import install
-    from wwmi_multibuffer import _geometry_snapshot, _input_stamps, _mod_boundary
-
-    cached = temporary_result(mod, expected)
-    if cached is None:
-        return None
-    row, gen, data = cached
-
-    def current():
-        return (storage.read_section(mod, 'thicc.json', {}) == cfg
-                and dependencies(mod, ini, cfg, defaults, presets) == expected)
-
-    if not current():
-        raise ValueError('Source or settings changed before session reuse.')
-    positions = np.frombuffer(data[FILES[0]], dtype='<f4').reshape(-1, 3)
-    vectors = np.frombuffer(data[FILES[1]], dtype='i1').reshape(-1, 8)
-    installed = False
-    if operation == 'apply':
-        authored_ini = Path(expected['source']['ini'])
-        geometry, stamps = _geometry_snapshot(authored_ini)
-        physical = geometry.split(positions, vectors)
-        installed = bool(install(physical, stamps, _input_stamps, boundary=_mod_boundary(authored_ini),
-                                 verify_settings=current))
-    return {'row': row, 'generation': gen, 'preview_positions': positions.copy(),
-            'installed': installed, 'warning': None}
-
-
 def _install_pair(mesh,data,records,source_valid):
-    """Stage both outputs and rollback copies on the same filesystem."""
-    before={n:file_record(mesh/n) for n in FILES}
-    if before==records: return False
-    uid=uuid4().hex; staged={}; rollback={}; replaced=[]; preserve=False
-    def stage(n,kind,payload):
-        path=mesh/('.thicc-049g-'+uid+'-'+kind+'-'+n+'.tmp')
-        created=False
-        try:
-            with path.open('xb') as f:
-                created=True; f.write(payload); f.flush(); os.fsync(f.fileno())
-            return path
-        except BaseException:
-            if created: path.unlink(missing_ok=True)
-            raise
-    try:
-        for n in FILES:
-            old=(mesh/n).read_bytes()
-            if {'size':len(old),'sha256':hashlib.sha256(old).hexdigest()}!=before[n]:
-                raise ValueError('Current buffer changed while staging: '+n)
-            rollback[n]=stage(n,'rollback',old)
-            staged[n]=stage(n,'new',data[n])
-            if file_record(staged[n])!=records[n]: raise IOError('Staged buffer failed verification: '+n)
-        if not source_valid() or any(file_record(mesh/n)!=before[n] for n in FILES):
-            raise ValueError('Mod changed while preparing cached Apply')
-        for n in FILES:
-            if before[n]!=records[n]:
-                os.replace(staged[n],mesh/n); replaced.append(n)
-        if any(file_record(mesh/n)!=records[n] for n in FILES):
-            raise IOError('Installed buffers failed verification')
-        if not source_valid(): raise ValueError('Source changed during cached Apply')
-        return bool(replaced)
-    except BaseException:
-        errors=[]
-        for n in reversed(replaced):
-            try: os.replace(rollback[n],mesh/n)
-            except OSError as exc: errors.append(str(exc))
-        if errors:
-            preserve=True
-            raise RuntimeError('Cached Apply rollback failed. Recovery files retained: '+str(rollback)+'; '+'; '.join(errors))
-        raise
-    finally:
-        for p in list(staged.values())+([] if preserve else list(rollback.values())):
-            p.unlink(missing_ok=True)
+    """Compatibility entry point for existing library/history callers."""
+    from wwmi_buffer_install import install_pair
+    return install_pair(mesh,data,records,source_valid)
 
 
 # 049I: explicit selection never falls back to another generation or the engine.

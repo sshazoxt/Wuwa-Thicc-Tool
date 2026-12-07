@@ -1027,8 +1027,18 @@ def _expected_shared(mod, cfg):
     from morphology_context import SCHEMA as context_schema, ANATOMICAL_SETTINGS
     from copy import deepcopy
     mod = Path(mod).resolve()
-    ini = str(find_ini(str(mod)))
     options = AnalysisOptions()
+    from wwmi_multibuffer import find_multibuffer_ini, analysis_inputs
+    authored = find_multibuffer_ini(mod)
+    if authored is not None:
+        # Use the same authored geometry and settings key as the worker.
+        # Code provenance is stripped only by the existing 067 contract.
+        from morphology_context import normalized_key
+        analysis = dc.analysis_key(mod, find_ini, cfg, authored_ini=authored,
+                                   inputs=analysis_inputs(authored))
+        context = normalized_key(mod, authored, cfg, options)
+        return str(authored), options, analysis, context
+    ini = str(find_ini(str(mod)))
     signature = dc.ini_geometry_signature(ini)
     code = detection_keys(options.effective_detection_mode, options.debug)
     identity = mod_identity(mod)
@@ -1068,6 +1078,37 @@ def _rebind_analysis(record, expected, ini):
     result = payload['result']
     if not isinstance(payload.get('console'), str):
         raise ValueError('Missing analysis console payload')
+    if result.get('multibuffer'):
+        # The authored geometry key currently includes the actual source
+        # paths and full INI contents. Until that key is path-independent,
+        # only the same authored inventory can be rebound safely.
+        if Path(result['ini']).resolve() != Path(ini).resolve():
+            return None
+        from wwmi_multibuffer import resource_report, _input_stamps
+        from wwmi_geometry import canonical_resource_layout
+        report = resource_report(Path(ini))
+        layout = canonical_resource_layout(report)
+        viewer = result['viewer_layout']  # packed JSON form
+        origins = [[p, start, count] for p, _, start, count in layout]
+        if (viewer['origins'] != origins or viewer['size'] != sum(row[3] for row in layout)
+                or set(viewer['faces']) != set(result['draw_meta'])
+                or set(result['geometry_sources']) != set(result['draw_meta'])):
+            return None
+        addresses = {(str(Path(d['source_file']).resolve()), d['source_line']) for d in report['draws']}
+        if any((str(Path(p).resolve()), line) not in addresses
+               for p, line in result['geometry_sources'].values()):
+            return None
+        _validate_analysis_067(result, result['draw_meta'])
+        # The content key above proves identical authored inputs. Refresh only
+        # filesystem stamps after equivalent copies; do not rebuild anatomy.
+        viewer['stamps'] = {str(p): list(stamp) if stamp is not None else None
+                            for p, stamp in _input_stamps([Path(p) for p in viewer['stamps']]).items()}
+        result['ini'] = str(ini)
+        if payload['keys'] != expected:
+            payload.setdefault('compatibility_origin_keys_067', deepcopy(payload['keys']))
+        payload['keys'] = dict(expected)
+        candidate['integrity'] = _wrapper_integrity(payload)
+        return candidate
     metadata = {}
     parse_draws(ini, {}, metadata)
     _validate_analysis_067(result, metadata)
@@ -1262,19 +1303,26 @@ def _read_shared_section(mod, directory, section, local, cfg, invalidated=None):
         _import_shared_peers(directory)
         cutoff = (invalidated or {}).get(section, 0)
         if section == 'analysis':
-            mesh = Path(mod) / 'Meshes'
-            pos = mesh / 'Position.buf.orig'
-            if not pos.is_file():
-                pos = mesh / 'Position.buf'
-            size = pos.stat().st_size
-            if size <= 0 or size % 12:
-                raise ValueError('Invalid original Position.buf layout')
+            from wwmi_multibuffer import find_multibuffer_ini, resource_report
+            authored = find_multibuffer_ini(mod, preferred=ini)
+            if authored is not None:
+                from wwmi_geometry import canonical_vertex_count
+                vertices = canonical_vertex_count(resource_report(authored))
+            else:
+                mesh = Path(mod) / 'Meshes'
+                pos = mesh / 'Position.buf.orig'
+                if not pos.is_file():
+                    pos = mesh / 'Position.buf'
+                size = pos.stat().st_size
+                if size <= 0 or size % 12:
+                    raise ValueError('Invalid original Position.buf layout')
+                vertices = size//12
             for record in _candidate_records_067(directory, section, keys, local, cutoff):
                 try:
                     rebound = _rebind_analysis(record, expected, ini)
                     if rebound is None:
                         raise ValueError('Current draw inventory or active assembly differs')
-                    if not _restore_shared_context(directory, context, vertices=size//12,
+                    if not _restore_shared_context(directory, context, vertices=vertices,
                                                    analysis_result=rebound['payload']['result']):
                         raise ValueError('Required numerical context unavailable')
                 except (OSError, ValueError, TypeError, KeyError, AttributeError, EOFError, RuntimeError, IndexError, OverflowError, zipfile.BadZipFile) as exc:

@@ -269,7 +269,7 @@ def diagnose(mod,run,find_ini,force=False,*,automatic_proposal=None,options=None
                                     inputs=None if refresh else inputs)
             initial_settings=read_section(mod,'thicc.json',{}) or {}
             keys=key(initial_settings)
-            old=read(mod,name,keys,local=authored_ini is not None) if not force else {}
+            old=read(mod,name,keys) if not force else {}
             result=old.get('result')
             if old.get('keys')==keys and isinstance(result,dict) and all(k in result for k in ('parts','cfg','landmarks','natural','draw_meta','role_evidence','ready','subparts','split_parents','full_body','ini','warnings')) and isinstance(old.get('console'),str):
                 assert_unchanged()
@@ -315,7 +315,7 @@ def diagnose(mod,run,find_ini,force=False,*,automatic_proposal=None,options=None
             tee=Tee(sys.stdout)
             with contextlib.redirect_stdout(tee), contextlib.redirect_stderr(tee):
                 if authored_ini is not None:
-                    result=diagnose_model(authored_ini,run,initial_settings,automatic=automatic_proposal)
+                    result=diagnose_model(authored_ini,run,initial_settings,automatic=automatic_proposal,owner=mod)
                 else:
                     result=run(str(mod),'diagnose',automatic_proposal=True) if automatic_proposal else run(str(mod),'diagnose')
             seconds=time.perf_counter()-start
@@ -400,7 +400,7 @@ def accept_proposal(mod,result,find_ini):
             if snapshot is not None: write_experiment(mod,'thicc_analysis_cache.json',keys,snapshot)
         elif not __import__('cache_storage').is_private(mod) and snapshot is not None and proposal.get('context_stage') is not None and result.get('ready'):
             from morphology_context import publish_analysis
-            publish_analysis(mod,find_ini(str(mod)),opts,old,cfg,snapshot,proposal['context_stage'],accept=True)
+            publish_analysis(mod,authored_ini or find_ini(str(mod)),opts,old,cfg,snapshot,proposal['context_stage'],accept=True)
         else:
             write_sections(mod,{'thicc.json':cfg,'thicc_analysis_cache.json':snapshot},expected_settings=old,check_settings=True,invalidate_morphology_context=True)
         result.clear(); result.update(accepted)

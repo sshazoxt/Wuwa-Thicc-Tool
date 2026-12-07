@@ -9,6 +9,8 @@ import hashlib
 import re
 import copy
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 from pathlib import Path
 import tempfile
@@ -26,10 +28,47 @@ ANATOMICAL_SETTINGS = ('skin', 'freeze', 'move', 'anatomy', 'virtual_subparts', 
 REGIONS = ('head', 'torso', 'arm_l', 'arm_r', 'leg_l', 'leg_r')
 PRODUCTION_REGIONS = ('torso', 'leg_l', 'leg_r')
 
+# A trusted canonical adapter may borrow the production owner's existing
+# context contract. Arbitrary private snapshots and experiments may not.
+_CANONICAL_INPUT = ContextVar('thicc_canonical_context_input', default=None)
 
-def key(mod, ini, cfg, options=None):
+
+def _canonical_binding(mod):
+    binding = _CANONICAL_INPUT.get()
+    return binding if binding is not None and Path(mod).resolve() == binding[0] else None
+
+
+def production_owner(mod):
+    binding = _canonical_binding(mod)
+    return binding[1] if binding is not None else mod
+
+
+@contextmanager
+def canonical_input(snapshot, owner, ini, cfg):
+    from analysis_context import AnalysisOptions
+    from experiment_cache import active
+    options = AnalysisOptions()
+    if (owner is None or storage.is_private(owner) or active(owner)
+            or options.analysis_profile != 'production'):
+        yield
+        return
+    owner = Path(owner).resolve()
+    expected = normalized_key(owner, ini, cfg, options)
+    token = _CANONICAL_INPUT.set((Path(snapshot).resolve(), owner, expected))
+    try:
+        yield
+    finally:
+        _CANONICAL_INPUT.reset(token)
+
+
+def key(mod, ini, cfg, options=None, *, geometry_hash=None):
     from detection_cache import hashes
-    return dict(schema=SCHEMA, **hashes(mod, ini, options),
+    from analysis_context import AnalysisOptions
+    options = options or AnalysisOptions()
+    binding = _canonical_binding(mod)
+    if binding is not None and options.analysis_profile == 'production':
+        return copy.deepcopy(binding[2])
+    return dict(schema=SCHEMA, **hashes(mod, ini, options, geometry_hash=geometry_hash),
                 settings_hash=hashlib.sha256(json.dumps(
                     {k:cfg.get(k, {} if k in ('virtual_subparts','landmarks') else []) for k in ANATOMICAL_SETTINGS},
                     sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode('utf-8')).hexdigest())
@@ -158,14 +197,22 @@ def normalized_key(mod, ini, cfg, options):
     from thicc_edit import DEFAULT_CFG, normalize_legacy_part_names, parse_draws
     normalized=copy.deepcopy(DEFAULT_CFG)
     normalized.update(copy.deepcopy(cfg or {}))
+    from wwmi_multibuffer import find_multibuffer_ini, analysis_inputs, geometry_signature
+    authored = find_multibuffer_ini(mod, preferred=ini)
+    if authored is not None:
+        # The source key uses saved authored settings, not temporary draw
+        # aliases. The adapter maps them before executing the common engine.
+        return key(mod, authored, normalized, options,
+                   geometry_hash=geometry_signature(analysis_inputs(authored)))
     normalize_legacy_part_names(normalized,parse_draws(str(ini),{},{}))
     return key(mod,ini,normalized,options)
 
 
 def stage_analysis(mod, d):
     """Immutable, unreferenced sidecar. No active manifest or settings changes."""
-    if storage.is_private(mod) or d['options'].analysis_profile!='production': return None
-    directory=storage.mod_cache_dir(mod)
+    owner=production_owner(mod)
+    if storage.is_private(owner) or d['options'].analysis_profile!='production': return None
+    directory=storage.mod_cache_dir(owner)
     meta,arrays=_pack(d)
     expected=key(mod,d['ini'],d['context_input_cfg'],d['options'])
     from source_versions import assert_unchanged
@@ -213,6 +260,11 @@ def publish_analysis(mod, ini, options, old, cfg, wrapper, record, *, accept=Fal
         raise ValueError('Invalid staged sidecar identity')
     data=record['data']
     if data['profile']!='production': raise ValueError('Invalid publication profile')
+    result=wrapper['payload']['result']
+    if result.get('multibuffer'):
+        # The same 067 consumer checks apply to a canonical adapter result.
+        storage._validate_analysis_067(result, result['draw_meta'])
+        storage._context_agrees_with_analysis(record, result)
     if accept:
         # The accepted parent roles and virtual policies must describe this
         # exact effective anatomy; only the settings identity may be rekeyed.

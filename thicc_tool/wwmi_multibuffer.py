@@ -63,13 +63,38 @@ def has_resource_candidates(mod):
     return next(_resource_candidates(mod), None) is not None
 
 
+@lru_cache(maxsize=16)
+def _resource_report_version(path, stamp):
+    from wwmi_draw_resources import analyze
+    return analyze(path, validate=False)
+
+
+def resource_report(ini):
+    """Reuse the existing resource inventory when the authored INI is unchanged.
+
+    Includes are deliberately resolved afresh: their file set can change even
+    when the root INI does not. Buffer sizes/content are checked by consumers.
+    """
+    from wwmi_draw_resources import analyze
+    path = Path(ini).resolve()
+    before = _input_stamps([path])[path]
+    if before is None:
+        raise FileNotFoundError(path)
+    text = path.read_text(encoding='utf-8-sig', errors='replace')
+    if re.search(r'^\s*\[include\]', text, re.I | re.M):
+        return analyze(path, validate=False)
+    report = _resource_report_version(path, before)
+    if _input_stamps([path])[path] != before:
+        raise ValueError('INI changed during resource resolution')
+    return report
+
+
 def find_multibuffer_ini(mod, preferred=None):
     """Keep the existing reader for ordinary folders, including legacy INIs."""
-    from wwmi_draw_resources import analyze
     candidates = []
     for path in _resource_candidates(mod, preferred):
         try:
-            report = analyze(path, validate=False)
+            report = resource_report(path)
         except ValueError:
             # Legacy INIs may use repeated resource names. Keep their established reader.
             continue
@@ -131,16 +156,7 @@ def _mapped_config(cfg, geometry, ini):
     return cfg
 
 
-def _input_stamps(paths):
-    stamps = {}
-    for path in paths:
-        try:
-            st = path.stat()
-        except FileNotFoundError:
-            stamps[path] = None
-        else:
-            stamps[path] = (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
-    return stamps
+from wwmi_buffer_install import input_stamps as _input_stamps
 
 
 def _mod_boundary(ini):
@@ -169,7 +185,7 @@ def _geometry_snapshot(ini, *, original=True):
 
 
 @contextmanager
-def canonical_model(ini, cfg):
+def canonical_model(ini, cfg, *, owner=None):
     from cache_storage import mark_private, write_section
     from thicc_edit import parse_draws
     from wwmi_canonical import canonical_ini
@@ -199,17 +215,19 @@ def canonical_model(ini, cfg):
         if set(parse_draws(str(target))) != geometry.faces.keys():
             raise ValueError('Canonical INI does not preserve the original draw names.')
         write_section(root, 'thicc.json', _mapped_config(cfg, geometry, ini))
-        yield root, geometry, states, before
+        from morphology_context import canonical_input
+        with canonical_input(root, owner, ini, cfg):
+            yield root, geometry, states, before
         if _input_stamps(before) != before:
             raise ValueError('Mod resources changed during processing. Analyze the mod again.')
 
 
-def analysis_inputs(ini):
+def analysis_inputs(ini, *, report=None):
     """Authored input inventory for the common analysis cache key."""
-    from wwmi_draw_resources import analyze as resolve_draws
     from wwmi_geometry import _unique_resource
 
-    report = resolve_draws(ini, validate=False)
+    if report is None:
+        report = resource_report(ini)
     inputs = {Path(path) for path in report['source_files']}
     inputs.update(p for folder in (ini.parent, ini.parent.parent) for p in folder.glob('*.ini'))
     buffers = {Path(p) for p in report['resource_paths'].values() if Path(p).suffix.casefold() == '.buf'}
@@ -231,9 +249,9 @@ def geometry_signature(inputs):
     return digest([('structure', 'wwmi_multibuffer'), *records])
 
 
-def diagnose_model(ini, run, cfg, *, automatic=False):
+def diagnose_model(ini, run, cfg, *, automatic=False, owner=None):
     """Prepare the canonical representation, then run the shared detectors."""
-    with canonical_model(ini, cfg) as (root, geometry, states, stamps):
+    with canonical_model(ini, cfg, owner=owner) as (root, geometry, states, stamps):
         result = run(str(root), 'diagnose', automatic_proposal=automatic)
     result['ini'] = str(ini)
     result['multibuffer'] = True
@@ -277,7 +295,10 @@ def unpack_viewer_layout(layout):
 
 def preview(mod, ini, run, **kwargs):
     from cache_storage import read_section
-    with canonical_model(ini, read_section(mod, 'thicc.json', {}) or {}) as (root, geometry, _, _stamps):
+    # Overrides may change anatomy. Do not borrow the accepted production
+    # context for experimental inputs without an independently matched key.
+    owner = mod if kwargs.get('config_override') is None else None
+    with canonical_model(ini, read_section(mod, 'thicc.json', {}) or {}, owner=owner) as (root, geometry, _, _stamps):
         result = run(str(root), 'dry', **kwargs)
         if 'generated_vectors' in result:
             geometry.split(result['preview_positions'], result['generated_vectors'])
@@ -292,7 +313,7 @@ def apply(mod, ini, run, *, bounce=None):
     from wwmi_buffer_install import install
 
     saved = read_section(mod, 'thicc.json', {})
-    with canonical_model(ini, saved or {}) as (root, geometry, _, stamps):
+    with canonical_model(ini, saved or {}, owner=mod) as (root, geometry, _, stamps):
         output = run(str(root), 'dry', bounce=bounce)
         physical = geometry.split(output['preview_positions'], output['generated_vectors'])
     assert_unchanged()
@@ -305,12 +326,24 @@ def apply(mod, ini, run, *, bounce=None):
 def restore(ini):
     from source_versions import assert_unchanged
     from wwmi_buffer_install import install
+    from wwmi_geometry import canonical_resource_layout
+    from time import perf_counter
 
-    geometry, stamps = _geometry_snapshot(ini, original=False)
-    physical = dict.fromkeys(path for pair in geometry.origins for path in pair)
+    started = perf_counter()
+    report = resource_report(ini)
+    layout = canonical_resource_layout(report)
+    physical = dict.fromkeys(Path(path) for row in layout for path in row[:2])
+    # Restore needs resource addresses, not indices, UVs, bones or vertices.
+    inis, _, _ = analysis_inputs(ini, report=report)
+    paths = set(inis) | set(physical) | {Path(str(p) + '.orig') for p in physical}
+    stamps = _input_stamps(paths)
+    if resource_report(ini) != report:
+        raise ValueError('Resource inventory changed during Restore preparation')
     assert_unchanged()
+    prepared = perf_counter()
     changed = install(physical, stamps, _input_stamps, boundary=_mod_boundary(ini), restore=True)
     print(f'Multibuffer Restore: {changed} of {len(physical)} physical buffers restored.', flush=True)
+    print(f'[Resource I/O] Restore inventory {prepared-started:.3f}s | installation {perf_counter()-prepared:.3f}s', flush=True)
 
 
 def _viewer_layout(geometry, stamps=None):
