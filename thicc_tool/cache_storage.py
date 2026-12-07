@@ -87,6 +87,7 @@ def mod_identity(mod):
         return {'uid': _digest(['private', canonical_path(mod)]), 'private': True}
     flags = [(mesh / (n + '.orig')).is_file() for n in ORIGINAL_FILES]
     records = {}
+    multibuffer = None
     for p in sorted(mesh.rglob('*'), key=lambda x: x.relative_to(mesh).as_posix().casefold()):
         if not p.is_file() or p.suffix.lower() != '.buf':
             continue
@@ -96,6 +97,14 @@ def mod_identity(mod):
         source = p
         if name in ('position.buf', 'vector.buf') and all(flags):
             source = p.with_name(p.name + '.orig')
+        elif name not in ('position.buf', 'vector.buf'):
+            backup = p.with_name(p.name + '.orig')
+            if backup.is_file() and backup.stat().st_size == p.stat().st_size:
+                if multibuffer is None:
+                    from wwmi_multibuffer import find_multibuffer_ini
+                    multibuffer = find_multibuffer_ini(mod) is not None
+                if multibuffer:
+                    source = backup
         records[name] = _identity_record(source)
     if not all(n.casefold() in records for n in ORIGINAL_FILES):
         raise ValueError('Position/Vector buffer pair is missing: ' + str(mesh))
@@ -1313,7 +1322,7 @@ def cache_path(mod, name):
     return Path(mod).resolve() / name
 
 
-def read_section(mod, name, default=None):
+def read_section(mod, name, default=None, *, shared=True):
     section = SECTIONS[name]
     if is_private(mod): return read_json(cache_path(mod, name), default)
     directory = mod_cache_dir(mod)
@@ -1324,7 +1333,7 @@ def read_section(mod, name, default=None):
             raise ValueError('Invalid cache section: ' + section)
         cfg = meta.get('settings', {})
         invalidated = meta.get('shared_cache_invalidated', {})
-    if section in ('analysis', 'detection'):
+    if shared and section in ('analysis', 'detection'):
         return _read_shared_section(mod, directory, section, value, cfg, invalidated)
     return value
 

@@ -254,21 +254,32 @@ def capture_generated(mod,row,gen,data):
         raise ValueError('Generated result layout differs from original geometry.')
     entry=_entry_from_generation(row,gen,geom,universal,records)
     if entry['name']=='Session only (not saved)':entry['name']=''
-    _SESSION_RESULTS.clear()  # latest successful generation in this application session
-    _SESSION_RESULTS[_session_key(instance)]={'entry':entry,'row':deepcopy(row),'generation':deepcopy(gen),'data':{n:bytes(data[n]) for n in FILES}}
+    capture_session(mod, row, gen, data, entry=entry)
     return deepcopy(entry)
+
+
+def capture_session(mod, row, gen, data, *, entry=None):
+    """Retain one verified canonical output pair in the common session cache."""
+    if _bytes_records(data) != gen['buffers']:
+        raise ValueError('Generated session bytes do not match their manifest.')
+    instance = storage.mod_cache_dir(mod)
+    _SESSION_RESULTS.clear()
+    _SESSION_RESULTS[_session_key(instance)] = {
+        'entry': entry, 'row': deepcopy(row), 'generation': deepcopy(gen),
+        'data': {name: bytes(data[name]) for name in FILES},
+    }
 
 
 def temporary_result(mod,expected):
     """Use a session result only with all original computational dependencies."""
-    instance,universal,root=locations(mod)
+    instance=storage.mod_cache_dir(mod)
     item=_SESSION_RESULTS.get(_session_key(instance))
     if not item:return None
     gen=item['generation']
     if (gen.get('identity')!=expected.get('identity') or gen.get('key')!=expected.get('key') or
         gen.get('source')!=expected.get('source') or gen.get('settings_hash')!=expected.get('settings_hash') or
         gen.get('application_hash')!=expected.get('application_hash')):return None
-    if item['entry']['geometry']!=geometry(mod):return None
+    if item['entry'] is not None and item['entry']['geometry']!=geometry(mod):return None
     if _bytes_records(item['data'])!=gen['buffers']:return None
     return deepcopy(item['row']),deepcopy(gen),dict(item['data'])
 
@@ -317,7 +328,7 @@ def _recover_current_metadata(mod,instance,universal,geom,records,defaults=None,
     old=_last_applied(mod,instance,universal,geom,records)
     if old and old.get('settings_verified'):return old
     temp=_SESSION_RESULTS.get(_session_key(instance))
-    if temp and temp['entry'].get('geometry')==geom and temp['entry'].get('buffers')==records:
+    if temp and temp['entry'] and temp['entry'].get('geometry')==geom and temp['entry'].get('buffers')==records:
         if temp['entry'].get('settings_verified'): return deepcopy(temp['entry'])
     for src in _sources(instance,universal):
         try:
@@ -378,7 +389,7 @@ def status(mod,rows=None,*,engine=None,cfg=None):
             current['diagnostic'].append('[Library 065] In Use: none (no identical saved pair)')
             current.update(enabled=True,message='Current modified buffers are not saved in the library.')
         item=_SESSION_RESULTS.get(_session_key(instance))
-        if item:
+        if item and item['entry']:
             e=item['entry']
             if e.get('geometry')!=geom:generated['message']='Original geometry changed; generate again.'
             elif _matching_entries(rows,root,geom,e['buffers']):generated['message']='The generated buffers are already in the library.'
@@ -442,7 +453,7 @@ def save_current(mod,name='',*,defaults=None,presets=None):
 def save_generated(mod,name=''):
     instance,universal,root=migrate(mod)
     item=_SESSION_RESULTS.get(_session_key(instance))
-    if not item:raise ValueError('Run Preview or Apply first.')
+    if not item or item['entry'] is None:raise ValueError('No session result compatible with the saved-buffer library.')
     geom=geometry(mod); e=item['entry']
     if e['geometry']!=geom:raise ValueError('Original geometry changed; generate again.')
     return _commit_manual(mod,instance,universal,root,geom,item['data'],e['buffers'],e,name,'generated')

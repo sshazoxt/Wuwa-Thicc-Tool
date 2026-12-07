@@ -1,0 +1,385 @@
+"""Adapt authored WWMI geometry to the shared analysis and morphology engines."""
+from contextlib import contextmanager
+from functools import lru_cache
+from pathlib import Path
+import copy
+import re
+import tempfile
+
+import numpy as np
+
+
+_SECTION = re.compile(r'^\s*\[([^]]+)\]', re.M)
+_FILENAME = re.compile(r'^\s*filename\s*=\s*([^;\r\n]+)', re.I | re.M)
+_POSITION = re.compile(r'^\s*stride\s*=\s*12\s*(?:;.*)?$', re.I | re.M)
+_INDEX = re.compile(r'^\s*format\s*=\s*DXGI_FORMAT_R(?:16|32)_UINT\s*(?:;.*)?$', re.I | re.M)
+_DRAW_NAME = re.compile(r'^Component\s+(\d+)\..*\[([^\]]+):(\d+)\](?: \(\d+\))?$')
+
+
+def _candidate(path):
+    text = path.read_text(encoding='utf-8-sig', errors='replace')
+    sections = list(_SECTION.finditer(text))
+    for i, section in enumerate(sections):
+        name = section[1].strip().casefold()
+        if name == 'include':
+            return True
+        if not name.startswith('resource'):
+            continue
+        body = text[section.end():sections[i+1].start() if i+1 < len(sections) else len(text)]
+        filename = _FILENAME.search(body)
+        if filename is None:
+            continue
+        resource = filename[1].strip().strip('"').replace('\\', '/').casefold()
+        if resource.endswith('.buf') and (
+            (_POSITION.search(body) and resource not in ('meshes/position.buf', './meshes/position.buf'))
+            or (_INDEX.search(body) and resource not in ('meshes/index.buf', './meshes/index.buf'))
+        ):
+            return True
+    return False
+
+
+@lru_cache(maxsize=64)
+def _candidate_version(path, size, modified):
+    return _candidate(path)
+
+
+def _resource_candidates(mod, preferred=None):
+    root = Path(mod).resolve()
+    if not root.is_dir():
+        return
+    paths = [Path(preferred).resolve()] if preferred else sorted(root.glob('*.ini'))
+    for path in paths:
+        if 'disabled' in path.name.casefold():
+            continue
+        try:
+            stamp = path.stat()
+            if _candidate_version(path, stamp.st_size, stamp.st_mtime_ns):
+                yield path
+        except OSError:
+            continue
+
+
+def has_resource_candidates(mod):
+    return next(_resource_candidates(mod), None) is not None
+
+
+def find_multibuffer_ini(mod, preferred=None):
+    """Keep the existing reader for ordinary folders, including legacy INIs."""
+    from wwmi_draw_resources import analyze
+    candidates = []
+    for path in _resource_candidates(mod, preferred):
+        try:
+            report = analyze(path, validate=False)
+        except ValueError:
+            # Legacy INIs may use repeated resource names. Keep their established reader.
+            continue
+        if report['structure_type'] == 'multi_buffer':
+            candidates.append((len(report['draws']), path))
+    return max(candidates)[1] if candidates else None
+
+
+def _mapped_config(cfg, geometry, ini):
+    from thicc_edit import parse_draws
+    from virtual_subparts import PREFIX, identity, partition
+
+    cfg = copy.deepcopy(cfg)
+    addresses = {}
+    old_meta = {}
+    parse_draws(str(ini), metadata=old_meta)
+    for name, meta in geometry.metadata.items():
+        key = (meta['component'], Path(meta['source_file']).name.casefold(), meta['source_line'])
+        addresses.setdefault(key, []).append(name)
+
+    def resolve(name):
+        if name in geometry.faces:
+            return name
+        match = _DRAW_NAME.fullmatch(name)
+        if match:
+            key = (int(match[1]), match[2].casefold(), int(match[3]))
+        elif name in old_meta:
+            key = (old_meta[name]['component'], ini.name.casefold(), old_meta[name]['line'])
+        else:
+            return None
+        choices = addresses.get(key, [])
+        return choices[0] if len(choices) == 1 else None
+
+    def required(name):
+        mapped = resolve(name)
+        if mapped is None:
+            raise ValueError('Cannot resolve saved Wardrobe assignment: ' + name)
+        return mapped
+
+    for role in ('skin', 'move', 'freeze', 'anatomy'):
+        cfg[role] = list(dict.fromkeys(required(n) for n in cfg.get(role, [])))
+    if 'labels' in cfg:
+        cfg['labels'] = {resolve(n) or n: label for n, label in cfg['labels'].items()}
+    policies = cfg.get('virtual_subparts', {})
+    if policies:
+        groups = partition(geometry.positions, geometry.faces,
+                           {n: meta['component'] for n, meta in geometry.metadata.items()})
+        mapped = {}
+        for parent, overrides in policies.items():
+            name = required(parent)
+            keys = {identity(name, i, geometry.positions, t)
+                    for i, t in enumerate(groups.get(name, []), 1)}
+            for old, policy in overrides.items():
+                new = name + old[len(parent):] if old.startswith(parent + PREFIX) else old
+                if new not in keys:
+                    raise ValueError('Cannot resolve saved Wardrobe island: ' + old)
+                mapped.setdefault(name, {})[new] = policy
+        cfg['virtual_subparts'] = mapped
+    return cfg
+
+
+def _input_stamps(paths):
+    stamps = {}
+    for path in paths:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            stamps[path] = None
+        else:
+            stamps[path] = (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+    return stamps
+
+
+def _mod_boundary(ini):
+    return ini.parent.parent if (ini.parent.parent / 'Meshes').is_dir() else ini.parent
+
+
+def _geometry_snapshot(ini, *, original=True):
+    from wwmi_geometry import load
+    from wwmi_draw_resources import analyze as resolve_draws
+
+    initial_ini = _input_stamps([ini])
+    report = resolve_draws(ini, validate=False)
+    paths = {Path(path) for path in report['source_files']}
+    paths.update(p for folder in (ini.parent, ini.parent.parent) for p in folder.glob('*.ini'))
+    declared = {Path(path) for path in report['resource_paths'].values() if Path(path).suffix.casefold() == '.buf'}
+    paths.update(declared)
+    paths.update(Path(str(path) + '.orig') for path in declared)
+    before = _input_stamps(paths)
+    if before[ini] != initial_ini[ini]:
+        raise ValueError('The mod INI changed during resource resolution.')
+    report = resolve_draws(ini)
+    geometry = load(ini, original=original, report=report)
+    if _input_stamps(paths) != before:
+        raise ValueError('Mod resources changed during geometry preparation.')
+    return geometry, before
+
+
+@contextmanager
+def canonical_model(ini, cfg):
+    from cache_storage import mark_private, write_section
+    from thicc_edit import parse_draws
+    from wwmi_canonical import canonical_ini
+
+    geometry, before = _geometry_snapshot(ini)
+    if not geometry.bone_verified[geometry.indices].all() or geometry.bone_ids.max() > 65535:
+        raise ValueError('Cannot verify global bone indices for all referenced vertices.')
+    authored, states = canonical_ini(geometry, _mod_boundary(ini))
+    with tempfile.TemporaryDirectory(prefix='thicc-wwmi-') as directory:
+        root = Path(directory)
+        mesh = root / 'Meshes'
+        mesh.mkdir()
+        mark_private(root)
+        buffers = {
+            'Position.buf': geometry.positions.astype('<f4'),
+            'Vector.buf': geometry.vectors,
+            'Index.buf': geometry.indices.astype('<u4', copy=False),
+            'Blend.buf': np.concatenate(
+                (geometry.local_ids, np.rint(geometry.bone_weights * 255).astype('u1')), axis=1),
+            'BlendRemapVertexVG.buf': geometry.bone_ids.astype('<u2'),
+            'TexCoord.buf': geometry.texcoords.astype('<f4', copy=False),
+        }
+        for name, data in buffers.items():
+            data.tofile(mesh / name)
+        target = root / 'mod.ini'
+        target.write_bytes(authored)
+        if set(parse_draws(str(target))) != geometry.faces.keys():
+            raise ValueError('Canonical INI does not preserve the original draw names.')
+        write_section(root, 'thicc.json', _mapped_config(cfg, geometry, ini))
+        yield root, geometry, states, before
+        if _input_stamps(before) != before:
+            raise ValueError('Mod resources changed during processing. Analyze the mod again.')
+
+
+def analysis_inputs(ini):
+    """Authored input inventory for the common analysis cache key."""
+    from wwmi_draw_resources import analyze as resolve_draws
+    from wwmi_geometry import _unique_resource
+
+    report = resolve_draws(ini, validate=False)
+    inputs = {Path(path) for path in report['source_files']}
+    inputs.update(p for folder in (ini.parent, ini.parent.parent) for p in folder.glob('*.ini'))
+    buffers = {Path(p) for p in report['resource_paths'].values() if Path(p).suffix.casefold() == '.buf'}
+    mutable = {Path(d['position']) for d in report['draws'] if d.get('position')}
+    mutable.update(p for d in report['draws'] if (p := _unique_resource(report, d, 'vb1', 8)) is not None)
+    return inputs, buffers, mutable
+
+
+def geometry_signature(inputs):
+    from cache_storage import _identity_record
+    from detection_cache import digest
+
+    inis, buffers, mutable = inputs
+    records = []
+    for path in sorted(inis | buffers):
+        backup = Path(str(path) + '.orig')
+        source = backup if path in mutable and backup.is_file() else path
+        records.append((str(path), _identity_record(source) if source.is_file() else None))
+    return digest([('structure', 'wwmi_multibuffer'), *records])
+
+
+def diagnose_model(ini, run, cfg, *, automatic=False):
+    """Prepare the canonical representation, then run the shared detectors."""
+    with canonical_model(ini, cfg) as (root, geometry, states, stamps):
+        result = run(str(root), 'diagnose', automatic_proposal=automatic)
+    result['ini'] = str(ini)
+    result['multibuffer'] = True
+    result['viewer_layout'] = _viewer_layout(geometry, stamps)
+    result['geometry_sources'] = {
+        name: (meta['source_file'], meta['source_line'])
+        for name, meta in geometry.metadata.items()
+    }
+    result['default_draws'] = [
+        name for name, state in states.items() if state == 'active' and geometry.metadata[name]['visible']
+    ]
+    return result
+
+
+def pack_viewer_layout(layout):
+    import base64
+    import zlib
+
+    return {
+        'size': layout['size'],
+        'origins': [[str(p), start, count] for p, start, count in layout['origins']],
+        'stamps': {str(p): stamp for p, stamp in layout['stamps'].items()},
+        'faces': {name: base64.b64encode(zlib.compress(faces.astype('<u4', copy=False).tobytes())).decode('ascii')
+                  for name, faces in layout['faces'].items()},
+    }
+
+
+def unpack_viewer_layout(layout):
+    import base64
+    import zlib
+
+    faces = {name: np.frombuffer(zlib.decompress(base64.b64decode(data, validate=True)), dtype='<u4').reshape(-1, 3)
+             for name, data in layout['faces'].items()}
+    return {
+        'size': layout['size'],
+        'origins': [(Path(p), start, count) for p, start, count in layout['origins']],
+        'stamps': {Path(p): tuple(stamp) if stamp is not None else None for p, stamp in layout['stamps'].items()},
+        'faces': faces,
+    }
+
+
+def preview(mod, ini, run, **kwargs):
+    from cache_storage import read_section
+    with canonical_model(ini, read_section(mod, 'thicc.json', {}) or {}) as (root, geometry, _, _stamps):
+        result = run(str(root), 'dry', **kwargs)
+        if 'generated_vectors' in result:
+            geometry.split(result['preview_positions'], result['generated_vectors'])
+        elif result['preview_positions'].shape != geometry.positions.shape or not np.isfinite(result['preview_positions']).all():
+            raise ValueError('Invalid multibuffer Preview positions.')
+        return result
+
+
+def apply(mod, ini, run, *, bounce=None):
+    from cache_storage import read_section
+    from source_versions import assert_unchanged
+    from wwmi_buffer_install import install
+
+    saved = read_section(mod, 'thicc.json', {})
+    with canonical_model(ini, saved or {}) as (root, geometry, _, stamps):
+        output = run(str(root), 'dry', bounce=bounce)
+        physical = geometry.split(output['preview_positions'], output['generated_vectors'])
+    assert_unchanged()
+    changed = install(physical, stamps, _input_stamps, boundary=_mod_boundary(ini),
+                      verify_settings=lambda: read_section(mod, 'thicc.json', {}) == saved)
+    print(f'Multibuffer Apply: {changed} of {len(physical)} physical buffers updated.', flush=True)
+    return output
+
+
+def restore(ini):
+    from source_versions import assert_unchanged
+    from wwmi_buffer_install import install
+
+    geometry, stamps = _geometry_snapshot(ini, original=False)
+    physical = dict.fromkeys(path for pair in geometry.origins for path in pair)
+    assert_unchanged()
+    changed = install(physical, stamps, _input_stamps, boundary=_mod_boundary(ini), restore=True)
+    print(f'Multibuffer Restore: {changed} of {len(physical)} physical buffers restored.', flush=True)
+
+
+def _viewer_layout(geometry, stamps=None):
+    mutable_buffers = {path for pair in geometry.origins for path in pair}
+    mutable_buffers |= {Path(str(path) + '.orig') for path in mutable_buffers}
+    return {
+        'size': len(geometry.positions),
+        'origins': [(p, start, count) for (p, _), (start, count) in geometry.origins.items()],
+        'faces': {name: triangles.astype('<u4') for name, triangles in geometry.faces.items()},
+        'stamps': {p: stamp for p, stamp in (stamps or {}).items() if p not in mutable_buffers},
+    }
+
+
+def _view_positions(layout, *, original):
+    positions = np.empty((layout['size'], 3), dtype=np.float64)
+    buffers = {}
+    for path, start, count in layout['origins']:
+        backup = Path(str(path) + '.orig')
+        source = backup if original and backup.is_file() else path
+        if source not in buffers:
+            buffers[source] = np.fromfile(source, dtype='<f4')
+        data = buffers[source]
+        if data.size != 3 * count or not np.isfinite(data).all():
+            raise ValueError('Invalid position buffer; analyze the mod again: ' + str(source))
+        positions[start:start+count] = data.reshape(-1, 3)
+    return positions
+
+
+def view(ini, names, mode, preview_positions, include_ids, *, layout=None):
+    if layout is None:
+        from wwmi_geometry import load
+        layout = _viewer_layout(load(ini, original=False))
+    stamps = layout['stamps']
+    if _input_stamps(stamps) != stamps:
+        raise ValueError('Draw resources changed; analyze the mod again.')
+
+    faces = layout['faces']
+    children = any(name not in faces for name in names)
+    need_original = mode in ('Original', 'Comparison', 'Displacement')
+    baseline = _view_positions(layout, original=True) if need_original or children else None
+    if mode == 'Original' and preview_positions is None:
+        current = baseline
+    elif preview_positions is not None:
+        current = np.asarray(preview_positions)
+    else:
+        current = _view_positions(layout, original=False)
+    if current.shape != (layout['size'], 3) or not np.isfinite(current).all():
+        raise ValueError('Preview geometry does not match the multibuffer layout.')
+
+    groups = {}
+    output = []
+    if children:
+        from virtual_subparts import PREFIX, identity, islands, tolerance
+        weld_tolerance = tolerance(baseline)
+    for name in names:
+        if name in faces:
+            triangles = faces[name]
+        else:
+            parent = name.rsplit(PREFIX, 1)[0]
+            if parent not in groups:
+                groups[parent] = {
+                    identity(parent, i, baseline, part): part
+                    for i, part in enumerate(islands(baseline, faces[parent], weld_tolerance), 1)
+                }
+            if name not in groups[parent]:
+                raise ValueError('Virtual subpart changed; analyze the mod again: ' + name)
+            triangles = groups[parent][name]
+        ids, local = np.unique(triangles, return_inverse=True)
+        original = baseline[ids] if need_original else None
+        item = (name, current[ids], local.reshape(-1, 3), original)
+        output.append(item + (ids,) if include_ids else item)
+    return output

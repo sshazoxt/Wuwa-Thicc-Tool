@@ -89,32 +89,38 @@ def select(app,engine,mod,mode,cfg,expected,chooser=choose_saved):
     return 'generate',None
 
 
+def discover(engine,mod,mode,cfg,expected,ini):
+    """Find saved or session buffers without touching Qt widgets."""
+    logs=[]
+    operation='preview' if mode=='dry' else 'apply'
+    if cfg.get('_direct_section_045') or cfg.get('bounce',engine.DEFAULT_CFG.get('bounce','normal'))!='normal':
+        return [],None,logs
+    candidates=(library.smart_candidates(mod,expected,report=logs.append)
+                if buffers.supports_saved_generations(expected) else [])
+    if candidates:
+        return candidates,None,logs
+    cached=buffers.reuse(mod,ini,cfg,engine.DEFAULT_CFG,engine.PRESETS,expected,operation,session_only=True)
+    return [],cached,logs
+
+
+def use_selected(engine,mod,mode,cfg,expected,uid,read_cfg):
+    ini=engine.find_ini(mod)
+    if read_cfg(mod)!=cfg or buffers.dependencies(mod,ini,cfg,engine.DEFAULT_CFG,engine.PRESETS)!=expected:
+        raise ValueError('Mod settings or morphology dependencies changed. Run the operation again.')
+    op='preview' if mode=='dry' else 'apply'
+    return library.smart_use(mod,uid,op,ini,cfg,engine.DEFAULT_CFG,engine.PRESETS,expected)
+
+
 def install(app_class,engine):
     if app_class.__dict__.get('_thicc_064e_installed'): return
     # Refuse an incompatible GUI instead of silently changing its behavior.
-    for name,required in [('launch',('self','m','mode','done','force','operation_started')),
+    for name,required in [('launch',('self','m','mode','done','force','operation_started','config')),
                           ('select_historical_generation',('self','m','mode','cfg','expected')),
                           ('_build',('self',)),('say',('self','s'))]:
         method=getattr(app_class,name,None)
         if not callable(method) or tuple(inspect.signature(method).parameters)!=required:
             raise RuntimeError('064E requires the compatible 2.2.12 Qt GUI: '+name)
-    original_launch=app_class.launch; original_build=app_class._build; original_say=app_class.say
-
-    @wraps(original_launch)
-    def launch(self,m,mode,done,force=False,operation_started=None):
-        if mode not in ('dry','write') or done is not None:
-            return original_launch(self,m,mode,done,force=force,operation_started=operation_started)
-        self._thicc_064e_force_selected=False
-        try:
-            with buffers.defer_normal_reuse():
-                # Old GUI's first lookup returns None and then invokes the
-                # replacement selection method below. Force choice returns to
-                # its normal worker path without the diagnostic --force flag.
-                return original_launch(self,m,mode,done,force=False,operation_started=operation_started)
-        finally: self._thicc_064e_force_selected=False
-
-    def select_generation(self,m,mode,cfg,expected):
-        return select(self,engine,m,mode,cfg,expected)
+    original_build=app_class._build; original_say=app_class.say
 
     @wraps(original_build)
     def build(self):
@@ -137,9 +143,6 @@ def install(app_class,engine):
             s=s.replace('[Buffers 049F] Identical generation retained: ','[Buffers 064E] Session result ready (not saved): ',1)
             lines=_DIAGNOSTICS.pop(uid,[])
             if lines:s+='\n'.join(lines)+'\n'
-        elif s.startswith('[Buffers 049G] MORPHOLOGY MISS:') and getattr(self,'_thicc_064e_force_selected',False):
-            s='[Buffers 064E] Forced generation requested. Starting worker.\n'
         return original_say(self,s)
 
-    app_class.launch=launch; app_class.select_historical_generation=select_generation
     app_class._build=build; app_class.say=say; app_class._thicc_064e_installed=True

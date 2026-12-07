@@ -28,6 +28,8 @@ UI_ONLY = {'thicc_tool_gui.pyw', 'viewer3d.py', 'morphology_help.py',
            'test_runner.py', 'morphology_defaults.py', 'morphology/__init__.py', 'morphology/engine.py', 'morphology/regional.py', 'morphology/viewer.py',
            'live_preview.py', 'analysis_worker.py', 'morphology_history.py', 'morphology_history_dialog.py', 'generated_buffers.py', 'morphology_library.py', 'morphology_reuse_ui.py'}
 DETECTION = {'analysis_context.py', 'wwmi_role_evidence.py', 'wwmi_structure.py',
+             'wwmi_draw_resources.py', 'wwmi_geometry.py', 'wwmi_canonical.py', 'wwmi_multibuffer.py',
+             'wwmi_buffer_install.py',
              'skeleton.py', 'shape_recognition.py', 'surface_classifier.py',
              'surface_evidence.py', 'surface_profile.py', 'surface_relations.py',
              'torso_profile.py'}

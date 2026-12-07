@@ -629,25 +629,25 @@ def find_ini(mod):
 DRAW_RE = re.compile(r"^(\s*)(;[ \t]*)?(drawindexed\s*=\s*(\d+),\s*(\d+)(?:,\s*(-?\d+))?)(?=\s|;|$)", re.I)
 
 def parse_draws(ini, comps=None, metadata=None):
-    """part name -> (first index, index count) for every drawindexed of the
-    TextureOverrideComponent sections.  The name comes from a '; Draw <name>'
-    comment, else from the toggle variable guarding the draw
-    ('if $draw_component_3_xxx'), else 'Component N #k'."""
+    """Map stable part names to index ranges in the conventional mesh buffers."""
     lines = open(ini, encoding="utf-8", errors="replace").read().splitlines()
     out = {}
-    comp, k = None, 0
+    comp = None
+    indirect_lines = set()
     for i, l in enumerate(lines):
         h = re.match(r"\s*\[TextureOverrideComponent(\d+)\]", l, re.I)
         if h:
-            comp, k = h.group(1), 0
+            comp = h.group(1)
             continue
         if re.match(r"\s*\[", l):
             comp = None
             continue
         d = DRAW_RE.match(l)
-        if not d or comp is None or int(d.group(4)) == 0:
+        if not d or int(d.group(4)) == 0:
             continue
-        k += 1
+        if comp is None:
+            indirect_lines.add(i + 1)
+            continue
         name = None
         back = []
         for b in lines[max(i - 4, 0):i][::-1]:
@@ -670,6 +670,43 @@ def parse_draws(ini, comps=None, metadata=None):
             metadata[name] = dict(line=i+1, visible=d.group(2) is None, draw=d.group(3), component=int(comp))
         if comps is not None:
             comps[name] = int(comp)
+
+    if indirect_lines:
+        from collections import Counter
+        from pathlib import Path
+        from wwmi_draw_resources import analyze
+
+        source = Path(ini).resolve()
+        try:
+            inventory = analyze(source)
+        except (OSError, ValueError):
+            return out
+        if inventory['structure_type'] != 'indirect_single_buffer':
+            return out
+
+        root_draws = [draw for draw in inventory['draws']
+                      if Path(draw['source_file']) == source]
+        calls = Counter(draw['source_line'] for draw in root_draws)
+        for draw in root_draws:
+            line = draw['source_line']
+            # Wardrobe toggles an INI line. A shared call site or included file
+            # cannot be exposed as an independently editable part.
+            if line not in indirect_lines or calls[line] != 1 or draw['validation'] != 'valid':
+                continue
+            component = draw['component']
+            label = draw['label'] or draw['source_section']
+            base = f'Component {component}.{label} [{source.name}:{line}]'
+            name, suffix = base, 2
+            while name in out:
+                name = f'{base} ({suffix})'
+                suffix += 1
+            out[name] = (draw['start'], draw['count'])
+            if metadata is not None:
+                metadata[name] = dict(line=line, visible=draw['visible'],
+                                      draw=DRAW_RE.match(lines[line - 1]).group(3),
+                                      component=component)
+            if comps is not None:
+                comps[name] = component
     return out
 
 
@@ -846,6 +883,28 @@ def normalize_legacy_part_names(cfg, draws):
 def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=None, observer=None, prepared_geometry=None, disable_hip=False, outline_factory=None, zero_calibration=False, field_observer=None, positions_only=False, persistent_context_source=None):
     if (positions_only or config_override is not None or observer is not None or prepared_geometry is not None or disable_hip or outline_factory is not None or zero_calibration or field_observer is not None or persistent_context_source is not None) and mode != "dry":
         raise ValueError("Experimental inputs are supported only in dry mode")
+    from wwmi_multibuffer import find_multibuffer_ini
+    authored_ini = find_multibuffer_ini(mod)
+    if authored_ini is not None:
+        from wwmi_multibuffer import preview as preview_multibuffer
+        if mode == "diagnose":
+            from detection_cache import diagnose
+            return diagnose(mod, run, find_ini, automatic_proposal=automatic_proposal)
+        if mode == "dry":
+            if prepared_geometry is not None or persistent_context_source is not None:
+                raise ValueError("Prepared snapshots are unavailable for multibuffer mods.")
+            return preview_multibuffer(
+                mod, authored_ini, run, bounce=bounce, config_override=config_override,
+                observer=observer, disable_hip=disable_hip, outline_factory=outline_factory,
+                zero_calibration=zero_calibration, field_observer=field_observer,
+                positions_only=positions_only)
+        if mode == "write":
+            from wwmi_multibuffer import apply as apply_multibuffer
+            return apply_multibuffer(mod, authored_ini, run, bounce=bounce)
+        if mode == "restore":
+            from wwmi_multibuffer import restore as restore_multibuffer
+            return restore_multibuffer(authored_ini)
+        raise ValueError("Unknown multibuffer operation: " + mode)
     from cache_storage import read_section, write_section, backup_originals, is_private
     from source_versions import session, assert_unchanged
     session(publish=not is_private(mod))
@@ -853,6 +912,8 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     POS, VEC = os.path.join(M, "Position.buf"), os.path.join(M, "Vector.buf")
     backup_originals(mod, required=mode in ("dry", "write"))
     if mode == "restore":
+        if not all(os.path.isfile(f + ".orig") for f in (POS, VEC)):
+            raise ValueError("Both original Position and Vector backups are required to Restore.")
         shutil.copy2(POS + ".orig", POS)
         shutil.copy2(VEC + ".orig", VEC)
         print("restored Position.buf / Vector.buf from .orig")

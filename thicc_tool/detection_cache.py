@@ -69,7 +69,7 @@ def ini_geometry_signature(ini):
     ]
 
 
-def hashes(mod, ini, options=None):
+def hashes(mod, ini, options=None, *, geometry_hash=None):
     options = options or AnalysisOptions()
     mode = options.effective_detection_mode
 
@@ -90,7 +90,7 @@ def hashes(mod, ini, options=None):
         for field in ('detectors_hash', 'analysis_hash'):
             keys[field] = digest([(field, keys[field]), ('profile', 'research')])
 
-    keys['mesh_hash'] = digest([
+    keys['mesh_hash'] = geometry_hash if geometry_hash is not None else digest([
         ('geometry', ini_geometry_signature(ini)),
         ('position', pos),
         ('Index.buf', mesh / 'Index.buf'),
@@ -112,10 +112,10 @@ def miss_reason(old, keys, fields):
     return 'changed: '+', '.join(changed) if changed else 'invalid payload or part inventory'
 
 
-def read(mod, name, expected=None):
+def read(mod, name, expected=None, *, local=False):
     try:
         import experiment_cache as ec
-        data=ec.read(mod,name,expected) if expected is not None and ec.active(mod) else read_section(mod, name, {})
+        data=ec.read(mod,name,expected) if expected is not None and ec.active(mod) else read_section(mod, name, {}, shared=not local)
         if data['schema']==SCHEMA and isinstance(data['payload'],dict) and data['integrity']==digest([('payload',data['payload'])]): return data['payload']
     except (OSError,ValueError,TypeError,KeyError,AttributeError): pass
     return {}
@@ -124,6 +124,10 @@ def read(mod, name, expected=None):
 def wrap(payload):
     from source_versions import assert_unchanged
     source=assert_unchanged()
+    result=payload.get('result')
+    if isinstance(result,dict) and result.get('multibuffer'):
+        from wwmi_multibuffer import pack_viewer_layout
+        payload=dict(payload,result=dict(result,viewer_layout=pack_viewer_layout(result['viewer_layout'])))
     payload=plain(dict(payload,source_application_hash=source['application_hash']))
     return dict(schema=SCHEMA,integrity=digest([('payload',payload)]),payload=payload)
 
@@ -203,8 +207,13 @@ def anatomy_settings(cfg):
             for k in ANATOMICAL_SETTINGS}
 
 
-def analysis_key(mod, find_ini, cfg):
-    h = hashes(mod, find_ini(str(mod)))
+def analysis_key(mod, find_ini, cfg, *, authored_ini=None, inputs=None):
+    if authored_ini is None:
+        h = hashes(mod, find_ini(str(mod)))
+    else:
+        from wwmi_multibuffer import analysis_inputs, geometry_signature
+        geometry_hash = geometry_signature(analysis_inputs(authored_ini) if inputs is None else inputs)
+        h = hashes(mod, authored_ini, geometry_hash=geometry_hash)
     h['config_hash'] = digest([('anatomy', anatomy_settings(cfg))])
     from experiment_cache import identity
     h['mod_path'] = identity(mod)
@@ -240,6 +249,8 @@ def diagnose(mod,run,find_ini,force=False,*,automatic_proposal=None,options=None
     policy=AnalysisPolicy(force=bool(force), automatic_proposal=bool(force) if automatic_proposal is None else bool(automatic_proposal))
     if opts.analysis_profile=='research' and not is_private(mod):
         raise ValueError('Research analysis requires a private experiment snapshot')
+    from wwmi_multibuffer import analysis_inputs, diagnose_model, find_multibuffer_ini, unpack_viewer_layout
+    authored_ini = find_multibuffer_ini(mod)
     previous_force=FORCE
     force, automatic_proposal = policy.force, policy.automatic_proposal
     try:
@@ -248,21 +259,28 @@ def diagnose(mod,run,find_ini,force=False,*,automatic_proposal=None,options=None
             from source_versions import session, assert_unchanged
             from cache_storage import is_private
             session(publish=not is_private(mod))
-            FORCE=force; LAST_SOURCE='real'; CACHEABLE=True; start=time.perf_counter(); mod=Path(mod).resolve(); ini=find_ini(str(mod)); name='thicc_analysis_cache.json'
-            backup_originals(mod)
-            def key():
-                return analysis_key(mod, find_ini, read_section(mod,'thicc.json',{}))
+            FORCE=force; LAST_SOURCE='real'; CACHEABLE=True; start=time.perf_counter()
+            mod=Path(mod).resolve(); ini=authored_ini or find_ini(str(mod)); name='thicc_analysis_cache.json'
+            if authored_ini is None:
+                backup_originals(mod)
+            inputs=analysis_inputs(authored_ini) if authored_ini is not None else None
+            def key(cfg, *, refresh=False):
+                return analysis_key(mod, find_ini, cfg, authored_ini=authored_ini,
+                                    inputs=None if refresh else inputs)
             initial_settings=read_section(mod,'thicc.json',{}) or {}
-            keys=analysis_key(mod,find_ini,initial_settings); old=read(mod,name,keys) if not force else {}
+            keys=key(initial_settings)
+            old=read(mod,name,keys,local=authored_ini is not None) if not force else {}
             result=old.get('result')
             if old.get('keys')==keys and isinstance(result,dict) and all(k in result for k in ('parts','cfg','landmarks','natural','draw_meta','role_evidence','ready','subparts','split_parents','full_body','ini','warnings')) and isinstance(old.get('console'),str):
                 assert_unchanged()
                 print('[Analysis 057] Analyze HIT -> Restore (Wardrobe unchanged)',flush=True)
                 print('[Cache] FULL HIT — complete analysis loaded. Use Analyze > Force analyze to rebuild.',flush=True)
                 current = read_section(mod, 'thicc.json', {})
-                if analysis_key(mod, find_ini, current) != keys:
+                if key(current, refresh=True) != keys:
                     raise ValueError('Anatomical inputs changed while loading analysis. Analyze again.')
                 refresh_cached_config(result, current)
+                if result.get('multibuffer'):
+                    result['viewer_layout']=unpack_viewer_layout(result['viewer_layout'])
                 # Cached diagnostics may originate in a previous temporary snapshot.
                 from experiment_cache import active
                 if active(mod): result['ini']=str(ini)
@@ -295,7 +313,11 @@ def diagnose(mod,run,find_ini,force=False,*,automatic_proposal=None,options=None
                       ('Automatic Proposal' if automatic_proposal else 'Preserve'),flush=True)
             print('[Cache] Full analysis MISS:',reason,flush=True)
             tee=Tee(sys.stdout)
-            with contextlib.redirect_stdout(tee), contextlib.redirect_stderr(tee): result=run(str(mod),'diagnose',automatic_proposal=True) if automatic_proposal else run(str(mod),'diagnose')
+            with contextlib.redirect_stdout(tee), contextlib.redirect_stderr(tee):
+                if authored_ini is not None:
+                    result=diagnose_model(authored_ini,run,initial_settings,automatic=automatic_proposal)
+                else:
+                    result=run(str(mod),'diagnose',automatic_proposal=True) if automatic_proposal else run(str(mod),'diagnose')
             seconds=time.perf_counter()-start
             assert_unchanged()
             if isinstance(result,dict):
@@ -310,7 +332,7 @@ def diagnose(mod,run,find_ini,force=False,*,automatic_proposal=None,options=None
                         for name, record in evidence.items()
                     }
                 if automatic_proposal:
-                    result['_proposal'] = dict(keys=keys, console=tee.buffer.getvalue(), seconds=seconds, cacheable=CACHEABLE and key()==keys, options=dict(debug=opts.debug, detection_mode=opts.detection_mode, analysis_profile=opts.analysis_profile))
+                    result['_proposal'] = dict(keys=keys, console=tee.buffer.getvalue(), seconds=seconds, cacheable=CACHEABLE and key(read_section(mod,'thicc.json',{}), refresh=True)==keys, options=dict(debug=opts.debug, detection_mode=opts.detection_mode, analysis_profile=opts.analysis_profile))
                     if staged is not None: result['_proposal']['context_stage']=staged
                     print('[Cache] Automatic proposal: effective snapshot not replaced.')
                     if first_automatic:
@@ -322,7 +344,7 @@ def diagnose(mod,run,find_ini,force=False,*,automatic_proposal=None,options=None
                             print('[Analysis 057] Initial analysis incomplete or uncacheable; settings retained.',flush=True)
                 elif not CACHEABLE:
                     print('[Cache] Full snapshot not saved because detector errors were reported.')
-                elif key()==keys:
+                elif key(read_section(mod,'thicc.json',{}), refresh=True)==keys:
                     payload=dict(keys=keys,result=result,console=tee.buffer.getvalue(),seconds=seconds,created_at=time.time(),detection_version=VERSION)
                     if staged is not None and not is_private(mod) and result.get('ready'):
                         from morphology_context import publish_analysis
@@ -345,7 +367,13 @@ def accept_proposal(mod,result,find_ini):
     with analysis_options(opts):
         started=time.perf_counter()
         old=read_section(mod,'thicc.json',{})
-        keys=analysis_key(mod,find_ini,old)
+        authored_ini=None
+        if result.get('multibuffer'):
+            from wwmi_multibuffer import find_multibuffer_ini
+            authored_ini=find_multibuffer_ini(mod)
+            if authored_ini is None:
+                raise ValueError('Mod structure changed during analysis. Run Force analyze again.')
+        keys=analysis_key(mod,find_ini,old,authored_ini=authored_ini)
         checked=time.perf_counter()
         if keys!=proposal['keys']: raise ValueError('Mod or configuration changed during analysis. Run Force analyze again.')
         cfg=dict(old); roles={row[0]:row[1] for row in result['parts']}

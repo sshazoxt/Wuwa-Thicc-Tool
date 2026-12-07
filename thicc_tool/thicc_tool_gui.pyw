@@ -4,7 +4,7 @@ import codecs,os,sys,json,subprocess,tempfile,pickle,time,shutil,traceback,struc
 from pathlib import Path
 from cache_storage import read_section, write_section, initialize as initialize_cache
 os.environ['QT_API']='pyside6'
-from PySide6.QtCore import Qt,QTimer,QUrl,QItemSelectionModel
+from PySide6.QtCore import QEvent,Qt,QTimer,QUrl,QItemSelectionModel
 from PySide6.QtGui import QDesktopServices,QColor,QActionGroup
 from PySide6.QtWidgets import *
 HERE=os.path.dirname(os.path.abspath(__file__))
@@ -71,6 +71,13 @@ class Table(QTableWidget):
                 return
         self._ctrl_row_press = False
         super().mousePressEvent(event)
+    def mouseMoveEvent(self, event):
+        # Pointer motion without a pressed button must never move the current row.
+        if not event.buttons() & Qt.MouseButton.LeftButton:
+            event.ignore()
+            return
+        super().mouseMoveEvent(event)
+
     def mouseReleaseEvent(self, event):
         if getattr(self, '_ctrl_row_press', False) and event.button() == Qt.MouseButton.LeftButton:
             self._ctrl_row_press = False
@@ -372,6 +379,8 @@ class App(QMainWindow):
         if self._live_job: return  # latest request waits for the previous process to exit
         if not self.analysis or not self.analysis.get('ready') or self.analyzed_mod!=os.path.abspath(self.mod.get()):
             self._live_dirty=False; self.live_status.setText('Analyze first'); return
+        if self.analysis.get('multibuffer'):
+            self._live_dirty=False; self.live_status.setText('Use Preview for multibuffer geometry'); return
         try:
             from live_preview import signature
             cfg=self.write_cfg(self.analyzed_mod,dry=True)
@@ -655,6 +664,7 @@ class App(QMainWindow):
             plot.render()
             self.plot=plot
             self._populate_viewer=populate
+            widget.installEventFilter(self)
         except Exception:
             if widget is not None:
                 self.viewlayout.removeWidget(widget)
@@ -664,6 +674,50 @@ class App(QMainWindow):
             if widget is not None:widget.deleteLater()
             self.placeholder.show()
             raise
+
+    def eventFilter(self, watched, event):
+        if self.plot is not None and watched is self.plot.interactor:
+            kind=event.type()
+            if kind==QEvent.Type.MouseButtonPress and event.button()==Qt.MouseButton.LeftButton:
+                self._viewer_click_origin=(
+                    event.position().toPoint()
+                    if self._viewer_has_geometry and not self.busy and getattr(self,'_viewer_picker',None)
+                    else None
+                )
+            elif kind==QEvent.Type.MouseMove and getattr(self,'_viewer_click_origin',None) is not None:
+                if (event.position().toPoint()-self._viewer_click_origin).manhattanLength()>=QApplication.startDragDistance():
+                    self._viewer_click_origin=None
+            elif kind==QEvent.Type.Leave:
+                self._viewer_click_origin=None
+            elif kind==QEvent.Type.MouseButtonRelease and event.button()==Qt.MouseButton.LeftButton:
+                origin=getattr(self,'_viewer_click_origin',None)
+                self._viewer_click_origin=None
+                if origin is not None and (event.position().toPoint()-origin).manhattanLength()<QApplication.startDragDistance():
+                    self._pick_wardrobe_part(watched,event.position())
+        return super().eventFilter(watched,event)
+
+    def _pick_wardrobe_part(self, widget, point):
+        picker=getattr(self,'_viewer_picker',None)
+        if not picker or self.busy or not self._viewer_has_geometry or self.analyzed_mod!=os.path.abspath(self.mod.get()):
+            return
+        width,height=self.plot.render_window.GetSize()
+        if not width or not height or not widget.width() or not widget.height():
+            return
+        # Qt uses top-left logical pixels. VTK picks in bottom-left framebuffer pixels.
+        x=int(point.x()*width/widget.width())
+        y=height-1-int(point.y()*height/widget.height())
+        if not (0<=x<width and 0<=y<height) or not picker.Pick(x,y,0,self.plot.renderer):
+            return
+        actor=picker.GetActor()
+        hit=self._viewer_part_actors.get(actor.GetAddressAsString('')) if actor is not None else None
+        if hit is None:
+            return
+        name=hit[1]
+        row=self._virtual_parent_row(self._virtual_parent.get(name,name))
+        if row is not None:
+            self.tree.setCurrentCell(row,0,QItemSelectionModel.SelectionFlag.ClearAndSelect |
+                                          QItemSelectionModel.SelectionFlag.Rows)
+            self.tree.scrollToItem(self.tree.item(row,0))
 
     def warmup_viewer(self):
         """Synchronously prepare the native viewer before the main window is revealed."""
@@ -695,7 +749,9 @@ class App(QMainWindow):
         if not self.analysis or self.analyzed_mod!=os.path.abspath(self.mod.get()): return messagebox.showinfo('Viewer','Analyze the mod first.')
         names=[self.tree.item(i,'text') for i in self.tree.selection()]
         full_body=FULL_BODY in names
-        if full_body:
+        if full_body and self.analysis.get('multibuffer'):
+            names=self.analysis['default_draws']
+        elif full_body:
             try:
                 from viewer_full_body import resolve
                 reference,self._full_body_resolution_cache,profile=resolve(
@@ -723,13 +779,18 @@ class App(QMainWindow):
             return
         self.viewer_status.setText('3D engine: loading geometry…')
         self.say('\n[Viewer] Loading geometry…\n')
-        def load():
-            if live and (self.busy or generation!=self._live_generation or self._closing): return
+        def load(data=None, failure=None):
+            if self._closing or mod!=self.analyzed_mod:
+                if not live: self.busy=False
+                return
+            if live and (self.busy or generation!=self._live_generation): return
             if live and live_started is not None and time.monotonic()-live_started>=2.0:
                 self.live_check.setChecked(False); self.live_status.setText('Live >2 s — use Preview'); self.say('[Live] Display deadline exceeded before rendering.\n'); return
             rendered=False
             try:
-                # Retry initialization only if startup warm-up failed.
+                if failure is not None:
+                    raise failure
+                # The VTK scene and Qt widgets remain on the GUI thread.
                 self.initialize_viewer()
                 view_key=(mod,ini,tuple(names),wire)
                 same_view=self._viewer_has_geometry and getattr(self,"_view_key",None)==view_key
@@ -740,7 +801,18 @@ class App(QMainWindow):
                     from viewer3d import update_preview
                     update_preview(self._view_meshes,preview)
                 else:
-                    self._view_meshes=self._populate_viewer(self.plot,mod,ini,names,wire=wire,mode=mode,preview_positions=preview)
+                    self._viewer_picker=None
+                    self._viewer_part_actors={}
+                    self._view_meshes=self._populate_viewer(
+                        self.plot,mod,ini,names,wire=wire,mode=mode,preview_positions=preview,data=data,
+                        part_actors=self._viewer_part_actors if full_body else None)
+                    if full_body:
+                        from vtkmodules.vtkRenderingCore import vtkCellPicker
+                        picker=vtkCellPicker()
+                        picker.PickFromListOn()
+                        for actor,_ in self._viewer_part_actors.values():
+                            picker.AddPickList(actor)
+                        self._viewer_picker=picker
                 self._view_key=view_key
                 self._viewer_has_geometry=True
                 if camera is not None:
@@ -768,11 +840,41 @@ class App(QMainWindow):
             finally:
                 if not live: self.busy=False
                 if operation_started is not None: self._morphology_elapsed(operation_started,rendered)
-        QTimer.singleShot(50,load)
+        if live:
+            QTimer.singleShot(50,load)
+            return
+
+        from queue import Empty, SimpleQueue
+        from threading import Thread
+        from viewer3d import geometry
+
+        responses=SimpleQueue()
+        layout=self.analysis.get('viewer_layout')
+
+        def prepare():
+            try:
+                data=geometry(mod,ini,names,mode=mode,preview_positions=preview,
+                              include_ids=True,layout=layout)
+                responses.put((data,None))
+            except Exception as exc:
+                responses.put((None,exc))
+
+        def poll_view():
+            if self._closing: return
+            try:
+                data,failure=responses.get_nowait()
+            except Empty:
+                QTimer.singleShot(16,poll_view)
+                return
+            load(data,failure)
+
+        Thread(target=prepare,daemon=True,name='thicc-view-geometry').start()
+        QTimer.singleShot(0,poll_view)
     def run_experiment(self):
         self.navigate72(3)
 
-    def start_analysis(self,m,done,force=False): self.launch(m,'diagnose',done,force=force)
+    def start_analysis(self,m,done,force=False,config=None):
+        self.launch(m,'diagnose',done,force=force,config=config)
     def _morphology_elapsed(self,started,rendered):
         elapsed=time.monotonic()-started
         self.say('[Performance 049G] TOTAL end-to-end: %.3f s%s\n'%(elapsed,'' if rendered else ' (viewer not completed)'))
@@ -785,17 +887,17 @@ class App(QMainWindow):
         if not m:return
         if mode in ('write','restore') and self.experiments.blocks_write(m):
             return messagebox.showwarning('Experiments','Close Live Belly Lab before writing the same mod.')
+        config=None
         if save:
             if not self.analysis or self.analyzed_mod!=os.path.abspath(m):return messagebox.showwarning('Thicc Tool','Analyze the mod before continuing.')
             if not self.analysis.get('ready'):return messagebox.showwarning('Thicc Tool','Analysis incomplete or Anatomy changed. Review and save/analyze.\n\n'+'\n'.join(self.analysis.get('warnings',[])))
             try:
-                candidate=self.write_cfg(m,dry=True)
-                if candidate != self.read_cfg(m): self.write_cfg(m)
+                config=self.write_cfg(m,dry=True,base={})
             except ValueError as e:return messagebox.showerror('Thicc Tool',str(e))
-        self.launch(m,mode,done,operation_started=started)
+        self.launch(m,mode,done,operation_started=started,config=config)
     def select_historical_generation(self,m,mode,cfg,expected):
-        from generated_buffers import historical_candidates, delete_historical, reuse
-        args=(m,te.find_ini(m),cfg,te.DEFAULT_CFG,te.PRESETS,expected)
+        from generated_buffers import historical_candidates, delete_historical, generation_ini, reuse
+        args=(m,generation_ini(m,te.find_ini),cfg,te.DEFAULT_CFG,te.PRESETS,expected)
         operation='preview' if mode=='dry' else 'apply'
         deleted=False
         while True:
@@ -837,10 +939,8 @@ class App(QMainWindow):
             if cached is None: raise ValueError('Selected historical generation is no longer valid. No buffers applied.')
             return 'reuse',cached
 
-    def launch(self,m,mode,done,force=False,operation_started=None):
-        from source_versions import assert_unchanged
-        try: assert_unchanged()
-        except RuntimeError as e: return messagebox.showerror("Restart required",str(e))
+    def launch(self,m,mode,done,force=False,operation_started=None,config=None):
+        if self.busy: return
         if mode=="diagnose" and force:
             # Retire the baseline even if a terminating Windows worker still
             # has its old file open. Never let it become eligible again.
@@ -850,30 +950,121 @@ class App(QMainWindow):
             try: old.unlink(missing_ok=True)
             except OSError: pass
             self.say('[Cache 049B] Temporary morphology baseline invalidated by Force Analyze.\n')
-        try:
-            history_cfg = self.read_cfg(m) if mode in ('dry','write') else None
-            generation_inputs = None
-            if history_cfg is not None:
-                from generated_buffers import dependencies
-                generation_inputs = dependencies(m,te.find_ini(m),history_cfg,te.DEFAULT_CFG,te.PRESETS)
-        except Exception as exc: return messagebox.showerror('Generated Buffers',str(exc))
-        if generation_inputs is not None and done is None:
+        labels={'diagnose':'Preparing analysis…','dry':'Preparing preview…',
+                'write':'Preparing Apply…','restore':'Preparing restore…'}
+        self._operation_preflight(labels[mode],
+            lambda: self._prepare_operation(m,mode,done,config),
+            lambda data: self._finish_preflight(m,mode,done,force,operation_started,data))
+
+    def _operation_preflight(self,label,work,complete):
+        from queue import Empty, SimpleQueue
+        from threading import Thread
+
+        self.busy=True
+        self.status.setText(label)
+        self.main.setEnabled(False)
+        self.menuBar().setEnabled(False)
+        responses=SimpleQueue()
+
+        def prepare():
             try:
-                from generated_buffers import reuse
-                self.busy=True; self.status.setText('Checking generated buffers…')
-                cached=reuse(m,te.find_ini(m),history_cfg,te.DEFAULT_CFG,te.PRESETS,generation_inputs,'preview' if mode=='dry' else 'apply')
-                historical=False
-                if cached is None:
+                responses.put((work(),None))
+            except (Exception,SystemExit) as exc:
+                responses.put((None,str(exc)))
+
+        def poll():
+            try:
+                result,error=responses.get_nowait()
+            except Empty:
+                QTimer.singleShot(16,poll)
+                return
+            self.main.setEnabled(True)
+            self.menuBar().setEnabled(True)
+            self.busy=False
+            if error is not None:
+                self.status.setText('Preparation failed. Check the log.')
+                self.say('[Preparation] '+error+'\n')
+                if self.batch is None:
+                    messagebox.showerror('Thicc Tool',error)
+                else:
+                    QTimer.singleShot(0,self.next_library)
+            else:
+                complete(result)
+
+        Thread(target=prepare,daemon=True,name='thicc-operation-preflight').start()
+        QTimer.singleShot(0,poll)
+
+    def _prepare_operation(self,m,mode,done,config):
+        from source_versions import assert_unchanged
+        assert_unchanged()
+        cfg=None
+        if config is not None or mode in ('dry','write'):
+            cfg=self.read_cfg(m)
+            if config is not None:
+                candidate={**cfg,**config}
+                landmark_names={k for k,_ in LANDMARKS}
+                candidate['landmarks']={
+                    **{k:v for k,v in cfg.get('landmarks',{}).items() if k not in landmark_names},
+                    **config['landmarks']}
+                candidate.pop('waist_morphology',None)
+                if candidate!=cfg:
+                    write_section(m,'thicc.json',candidate)
+                cfg=candidate
+        if mode=='diagnose':
+            return None,None,None,None
+        if mode not in ('dry','write'):
+            return None,None,None,None
+
+        from generated_buffers import dependencies, generation_ini, reuse
+        ini=generation_ini(m,te.find_ini)
+        expected=dependencies(m,ini,cfg,te.DEFAULT_CFG,te.PRESETS)
+        if done is not None:
+            return cfg,expected,None,None
+        operation='preview' if mode=='dry' else 'apply'
+        if getattr(self,'_thicc_064e_installed',False):
+            from morphology_reuse_ui import discover
+            candidates,cached,logs=discover(te,m,mode,cfg,expected,ini)
+            return cfg,expected,cached,(candidates,logs)
+        cached=reuse(m,ini,cfg,te.DEFAULT_CFG,te.PRESETS,expected,operation)
+        return cfg,expected,cached,None
+
+    def _finish_preflight(self,m,mode,done,force,operation_started,data):
+        history_cfg,generation_inputs,cached,offer=data
+        if generation_inputs is not None and done is None:
+            historical=False
+            try:
+                if offer is not None:
+                    candidates,logs=offer
+                    for line in logs: self.say(line)
+                    if candidates:
+                        from morphology_reuse_ui import choose_saved, use_selected
+                        op='preview' if mode=='dry' else 'apply'
+                        choice,uid=choose_saved(self,candidates,op)
+                        if choice=='cancel':
+                            self.status.setText('Saved buffer selection cancelled.')
+                            return
+                        if choice=='force':
+                            self.say('[Library 064E] FORCE '+op.upper()+' | saved and session results bypassed; anatomical cache retained.\n')
+                        elif choice=='saved' and uid in {e['uid'] for e in candidates}:
+                            if mode=='write' and self.experiments.blocks_write(m):
+                                raise ValueError('Close Live Belly Lab before writing the same mod.')
+                            self._operation_preflight('Loading saved buffers…',
+                                lambda: use_selected(te,m,mode,history_cfg,generation_inputs,uid,self.read_cfg),
+                                lambda result: self._finish_preflight(m,mode,done,force,operation_started,
+                                    (history_cfg,generation_inputs,result,None)))
+                            return
+                    elif cached is not None:
+                        self.say('[Library 064E] Session buffers reused.\n')
+                elif cached is None and not getattr(self,'_thicc_064e_installed',False):
                     action,cached=self.select_historical_generation(m,mode,history_cfg,generation_inputs)
                     if action=='cancel':
                         self.status.setText('Historical selection cancelled.')
                         return
                     historical=action=='reuse'
             except Exception as exc:
-                self.busy=False; self.status.setText('Cache operation failed.')
-                self.say('[Buffers 049G] '+traceback.format_exc())
+                self.status.setText('Cache operation failed.')
+                self.say('[Buffers 049H] '+traceback.format_exc())
                 return messagebox.showerror('Generated Buffers',str(exc))
-            finally: self.busy=False
             if cached is not None:
                 if operation_started is not None:
                     self.say('[Performance 049J] Cached lookup + verification + operation: %.3f s\n'%(time.monotonic()-operation_started))
@@ -890,6 +1081,9 @@ class App(QMainWindow):
                 self.show_full_body(operation_started=operation_started)
                 return
             self.say('[Buffers 049G] MORPHOLOGY MISS: no compatible verified generation. Starting worker.\n')
+        self._start_worker(m,mode,done,force,operation_started,history_cfg,generation_inputs)
+
+    def _start_worker(self,m,mode,done,force,operation_started,history_cfg,generation_inputs):
         self._save_settings(); work=tempfile.mkdtemp(prefix='thicc-qt-'); result=os.path.join(work,'result.pkl'); log=os.path.join(work,'analysis.log'); exe=sys.executable
         if os.path.basename(exe).lower()=='pythonw.exe':exe=os.path.join(os.path.dirname(exe),'python.exe')
         worker_started=time.monotonic()
@@ -963,11 +1157,11 @@ class App(QMainWindow):
                 else: self.preview_positions=None
                 if j['mode'] in ('dry','write') and j.get('history_cfg') is not None:
                     try:
-                        from generated_buffers import save as save_generation
+                        from generated_buffers import generation_ini, save as save_generation
                         if self.read_cfg(j['mod']) != j['history_cfg']:
                             raise ValueError('Settings changed during processing; result not attributed to an uncertain configuration.')
                         console=Path(j['log']).read_text(encoding='utf-8',errors='replace')
-                        row,gen,created=save_generation(j['mod'],te.find_ini(j['mod']),j['history_cfg'],te.DEFAULT_CFG,te.PRESETS,
+                        row,gen,created=save_generation(j['mod'],generation_ini(j['mod'],te.find_ini),j['history_cfg'],te.DEFAULT_CFG,te.PRESETS,
                             j['generation_inputs'],res,console,'preview' if j['mode']=='dry' else 'apply')
                         self.say('[History 049E] Configuration saved: '+(row['name'] or row['uid'][:12])+' | '+row['engine']+'\n')
                         self.say('[Buffers 049F] '+('Generation saved: ' if created else 'Identical generation retained: ')+gen['uid']+'\n')
@@ -983,40 +1177,46 @@ class App(QMainWindow):
                     self._morphology_elapsed(j['operation_started'],False)
         except Exception:
             self.say(traceback.format_exc()); self.status.setText('Error: check the log.');
-            if self.batch is None: messagebox.showerror('Thicc Tool','Process error. Check the log.')
+            if j['mode'] == 'diagnose':
+                self.say(f"\n[Analysis failed] {os.path.basename(j['mod'])}. See the error above.\n")
+                if self.batch is None:
+                    self.notify_analysis_completion()
+            elif self.batch is None:
+                messagebox.showerror('Thicc Tool','Process error. Check the log.')
         finally:
             shutil.rmtree(j['work'],ignore_errors=True)
             if self.batch is not None:
                 if j['cancelled']: self.finish_batch(True)
                 else: self.next_library()
-    def completion_popup(self,title,body):
+    def notify_analysis_completion(self):
         try:
             import winsound
             winsound.MessageBeep(winsound.MB_ICONASTERISK)
         except Exception:
             QApplication.beep()
         QApplication.alert(self, 5000)
-        if getattr(self,'completion_box',None) is not None:
-            try: self.completion_box.close()
-            except RuntimeError: pass
-        box=QMessageBox(self); box.setWindowTitle(title); box.setIcon(QMessageBox.Icon.Information)
-        box.setTextFormat(Qt.TextFormat.RichText); box.setText(body); box.setStandardButtons(QMessageBox.StandardButton.Ok)
-        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint,True); box.setWindowModality(Qt.WindowModality.NonModal)
-        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose,True); box.show()
-        self.completion_box=box
 
     def analysis_completed(self,res,mod):
         self.navigate72(1)  # Show Wardrobe after accepted analysis.
         c=res.get('_cache',{}); source=c.get('source','real'); seconds=c.get('seconds',0)
         labels={'real':'Real analysis','full_cache':'FULL CACHE','detection_cache':'DETECTION CACHE + new morphology','reclassified':'CACHED DETECTORS + new classification'}
-        label=labels.get(source,source); cached=source!='real'; color='#2e9d70' if cached else '#748ec7'
+        label=labels.get(source,source); cached=source!='real'
         status='Ready' if res.get('ready') else 'Incomplete — review parts'
         self.cache_note.setText(label + (' — Analyze → Force analyze to rebuild.' if cached else ' — detection recalculated.')); self.cache_note.setStyleSheet('color:#2e9d70' if cached else 'color:#748ec7'); self.cache_note.show()
         self.status.setStyleSheet('color:#2e9d70' if cached else '')
         self.status.setText(f'{label} | {seconds:.2f} s | {status}'+(' | Analyze > Force analyze to rebuild' if cached else ''))
-        if self.batch is not None:
-            self.batch['sources'].append(source); return
-        self.completion_popup('Analysis finished',f'<b>Analysis finished</b><br><br>{escape(os.path.basename(mod))}<br><br><b style="color:{color}">{label}</b><br>Time: {seconds:.2f} s<br>{escape(status)}'+('<br><br>Use Analyze → Force analyze to rebuild.' if cached else ''))
+        self.say(f'\n[Analysis finished] {os.path.basename(mod)}\n'
+                 f'{label} | Time: {seconds:.2f} s | {status}\n')
+        if cached:
+            self.say('Use Analyze → Force analyze to rebuild.\n')
+        skeleton_status = {"complete":"Skeleton reconstructed", "old_format":"Legacy format: local bone indices", "incomplete":"Unified skeleton incomplete", "failed":"Could not reconstruct unified skeleton", "pending":"Anatomy pending"}.get(res.get("skeleton_status"), "Unknown status")
+        if not res.get('ready'):
+            self.say('You can edit component roles and anatomical assignments in Wardrobe.\n')
+        anatomy_log(self, res, skeleton_status)
+        if self.batch is None:
+            self.notify_analysis_completion()
+        else:
+            self.batch['sources'].append(source)
 
     def manage_library(self):
         if self.busy: return
@@ -1045,7 +1245,10 @@ class App(QMainWindow):
             b=QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
         w.itemDoubleClicked.connect(lambda _:load()); d.exec()
     def valid_folder(self,m):
-        return any(os.path.isfile(os.path.join(m,'Meshes',n)) for n in ('Position.buf','Position.buf.orig'))
+        if any(os.path.isfile(os.path.join(m,'Meshes',n)) for n in ('Position.buf','Position.buf.orig')):
+            return True
+        from wwmi_multibuffer import has_resource_candidates
+        return has_resource_candidates(m)
     def analyze_library(self,force=False):
         self._stop_live()
         if self.busy:return
@@ -1074,7 +1277,10 @@ class App(QMainWindow):
         self.say('\n'+msg+'\n'); self.status.setText(msg); self._save_settings()
         if not cancelled:
             real=sources.count('real'); cached=len(sources)-real
-            self.completion_popup('Library analysis finished',f'<b>Library analysis finished</b><br>Completed: {len(sources)} / {total}<br>Failed or skipped: {total-len(sources)}<br>Real: {real}<br><b style="color:#2e9d70">Cached: {cached}</b>')
+            self.say(f'Completed: {len(sources)} / {total}\n'
+                     f'Failed or skipped: {total-len(sources)}\n'
+                     f'Real: {real}\nCached: {cached}\n')
+            self.notify_analysis_completion()
     def analyze_saved(self):
         old=self.analysis; self.analysis=None
         try:self.analyze()
@@ -1240,8 +1446,7 @@ class App(QMainWindow):
 
     def _check_mod(self):
         m = self.mod.get().strip()
-        if not os.path.isfile(os.path.join(m, "Meshes", "Position.buf")) and \
-                not os.path.isfile(os.path.join(m, "Meshes", "Position.buf.orig")):
+        if not m or not self.valid_folder(m):
             messagebox.showwarning("Thicc Tool", "This folder does not contain Meshes\\Position.buf.\n"
                                    "Select the mod folder containing the INI and Meshes folder.")
             return None
@@ -1337,8 +1542,8 @@ class App(QMainWindow):
         self._stop_live()
         self._live_changed()
 
-    def write_cfg(self, m, dry=False):
-        cfg = self.read_cfg(m)
+    def write_cfg(self, m, dry=False, *, base=None):
+        cfg = self.read_cfg(m) if base is None else dict(base)
         active=self._morphology_values()
         self.engine_profiles[self.morph_engine.get()]=active
         cfg.update(active)
@@ -1375,10 +1580,10 @@ class App(QMainWindow):
         m = self._check_mod()
         if not m:
             return
+        config=None
         if not force and save_current and self.analysis and self.analyzed_mod == os.path.abspath(m):
             try:
-                candidate=self.write_cfg(m,dry=True)
-                if candidate != self.read_cfg(m): self.write_cfg(m)
+                config=self.write_cfg(m,dry=True,base={})
             except ValueError as e:
                 messagebox.showerror("Thicc Tool", str(e)); return
         self.pending_mod = None
@@ -1415,7 +1620,6 @@ class App(QMainWindow):
                     if proposal_output.getvalue(): self.say(proposal_output.getvalue())
                 self.say('[Patch 071E] Proposal Publication Optimization completed.\n')
                 self.say('\n[Force analyze] Accepted configuration saved; analysis reused.\n')
-            if self.plot is not None:self.plot.clear(); self.plot.render()
             self.analysis = res
             self._viewer_has_geometry=False
             self.preview_positions=None
@@ -1436,7 +1640,13 @@ class App(QMainWindow):
                 if specs:
                     self._virtual_base_roles[n]=role
                     self._virtual_groups[n]=[c['id'] for c in specs]
-                    button=QToolButton(); button.setStyleSheet('padding: 0px;'); button.setText('⋯'); button.setToolTip('Expand virtual subparts'); button.clicked.connect(lambda checked=False,parent=n:self._virtual_expand(parent)); self.tree.setCellWidget(parent_row,9,button)
+                    button = QToolButton()
+                    button.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+                    button.setStyleSheet('padding: 0px;')
+                    button.setText('⋯')
+                    button.setToolTip('Expand virtual subparts')
+                    button.clicked.connect(lambda checked=False, parent=n: self._virtual_expand(parent))
+                    self.tree.setCellWidget(parent_row, 9, button)
                     self._virtual_specs[n]=specs
                     for c in specs:
                         key=c['id']; self._virtual_parent[key]=n
@@ -1461,15 +1671,12 @@ class App(QMainWindow):
             for k, _ in LANDMARKS:
                 value = over.get(k, L.get(k))
                 self.lm[k].set(str(value) if value is not None else "")
-            status = {"complete":"Skeleton reconstructed", "old_format":"Legacy format: local bone indices", "incomplete":"Unified skeleton incomplete", "failed":"Could not reconstruct unified skeleton", "pending":"Anatomy pending"}.get(res.get("skeleton_status"), "Unknown status")
-            anatomy_log(self,res,status)
             self.status.config(text="Analysis ready." if res.get("ready") else "Analysis incomplete: review parts and analyze again.")
-            self.analysis_ui_baseline=self.write_cfg(m,dry=True)
             self._stop_live()  # loading saved values is not a user edit
             if self.batch is None:
                 self.viewer_mode.set("Current"); QTimer.singleShot(0,self.show_full_body)
             return True
-        self.start_analysis(m, done, force=force)
+        self.start_analysis(m, done, force=force, config=config)
 
     def confirm_detection_changes(self,changes,res):
         dlg=QDialog(self); dlg.setWindowTitle('Automatic detection changes'); layout=QVBoxLayout(dlg)
@@ -1514,6 +1721,8 @@ class App(QMainWindow):
         physical = [i for i in rows if i not in children]
         # Commit real DrawIndexed changes first. A failed write must not alter
         # the table, virtual visibility, or report a successful operation.
+        if physical and self.analysis.get('multibuffer'):
+            return messagebox.showinfo('Wardrobe','Editing draw visibility is unavailable for multibuffer mods.')
         if physical:
             meta = self.analysis['draw_meta']
             ini = self.analysis['ini']
@@ -1658,6 +1867,8 @@ class App(QMainWindow):
         if not m or not self.analysis or self.analyzed_mod!=os.path.abspath(m):
             return messagebox.showwarning('Configuration History','Analyze the mod first.')
         self._stop_live()
+        if self.analysis.get('multibuffer'):
+            return messagebox.showinfo('Configuration History','Buffer history is unavailable for multibuffer mods.')
         from morphology_history_dialog import show_history
         try: show_history(self,m,te)
         except Exception as exc: messagebox.showerror('Configuration History',str(exc))
@@ -1668,6 +1879,8 @@ class App(QMainWindow):
         if not m or not self.analysis or self.analyzed_mod!=os.path.abspath(m):
             return messagebox.showwarning('Manage Buffers','Analyze the mod first.')
         self._stop_live()
+        if self.analysis.get('multibuffer'):
+            return messagebox.showinfo('Manage Buffers','Buffer history is unavailable for multibuffer mods.')
         from morphology_history_dialog import show_buffers
         try: show_buffers(self,m,te)
         except Exception as exc: messagebox.showerror('Manage Buffers',str(exc))
@@ -1739,18 +1952,15 @@ class App(QMainWindow):
         self.run_task("dry")
 
     def apply(self):
-        if messagebox.askyesno("Thicc Tool", "Will modify Meshes\\Position.buf y Vector.buf de:\n\n%s\n\n"
-                               "Original is backed up (.orig). Continue?" % self.mod.get()):
+        if messagebox.askyesno("Thicc Tool", "Apply deformation to the position and vector buffers for:\n\n%s\n\n"
+                               "Original buffers are backed up as .orig. Continue?" % self.mod.get()):
             self.run_task("write")
 
     def restore(self):
         m = self._check_mod()
         if not m:
             return
-        if not os.path.isfile(os.path.join(m, "Meshes", "Position.buf.orig")):
-            messagebox.showinfo("Thicc Tool", "This mod has no .orig backup.")
-            return
-        if messagebox.askyesno("Thicc Tool", "Restore original Position.buf and Vector.buf?"):
+        if messagebox.askyesno("Thicc Tool", "Restore this mod's position and vector buffers from their .orig backups?"):
             self.run_task("restore", save=False)
 
 def notify_launcher(status, **details):

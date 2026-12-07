@@ -93,7 +93,7 @@ def reconstruct_viewer(ini, meta):
             r = re.match(r'run\s*=\s*(\S+)', s, re.I)
             if r:
                 target = r.group(1).lower()
-                if target.startswith('commandlist') and target in by:
+                if target.startswith(('commandlist', 'customshader')) and target in by:
                     if len(by[target]) == 1:
                         execute(by[target][0], state, depth + 1, layout)
                     else:

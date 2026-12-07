@@ -1,0 +1,12 @@
+# Experiment 98 — Manual Anatomy Pipeline
+
+Extract at repository root. Only new experiment and documentation; no production modifications. Use Experiments > Refresh > 98_manual_anatomy_pipeline.py > Run automated. Start with the current Hsin with saved manual Skin and Anatomy, then a traditional mod with saved manual assignments. Return the console and 98_pipeline.json from Open results.
+
+The experiment inventories the production loader's draw ranges and original geometry, calls the existing independent WWMI structure reporter for resources and symbolic bindings, and records mismatches. It does not implement or certify a new multibuffer interpreter: the repository revision inspected still uses Meshes/Position.buf and Index.buf directly. Symbolic bindings are not a runtime simulation. Hidden draws may appear only in Wardrobe, so unmatched entries alone are not proof of a bug.
+
+Runs two cases on a disposable snapshot with isolated cache: saved exact, and saved anatomy union explicit Skin plus known face. No role edits, no automatic proposal acceptance. Production diagnosis is traced using source-text anchors; missing anchors are visible as missing trace stages. Both Legacy and Direct Section run dry with moderate fixed test controls, checking finite outputs and role-specific displacements. Clothing counts are diagnostic, not a requirement that every garment moves: some lie outside the region. Frozen-exclusive vertices must remain fixed for PASS. Shared vertices are separately accounted for. A ready skeleton is not by itself proof of correct morphology or in-game appearance. Old local bone namespaces may have a legitimate old-format fallback; report status separately.
+
+PASS requires saved explicit Skin/Anatomy, ready diagnosis, two valid nonzero dry previews and unchanged source/input bytes. REVIEW indicates an unmet condition. The union case is diagnostic, never substituted silently. No real buffers are exported; temporary copies may receive backups. The source code was checked against the accessible default branch (indexed commit e25a2e86d35888c0cdb4d41db904906df042859b); experiment 97 and the local adapter are not available there. Python syntax checked, no real mod execution performed here.
+
+## 98A — Output compatibility
+If THICC_EXPERIMENT_OUTPUT is absent, use a unique persistent system temporary directory outside the private model snapshot. The absolute results path is printed at startup and completion. No production changes.

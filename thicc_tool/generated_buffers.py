@@ -37,8 +37,23 @@ def file_record(path):
     return {'size': path.stat().st_size, 'sha256': storage.sha256(path)}
 
 
+def generation_ini(mod, find_ini):
+    from wwmi_multibuffer import find_multibuffer_ini
+
+    return find_multibuffer_ini(mod) or find_ini(mod)
+
+
+def supports_saved_generations(expected):
+    return 'resource_layout' not in expected['source']
+
+
 def _source_records(mod, ini):
-    """One content-hashed snapshot; never substitute timestamps for hashes."""
+    from wwmi_multibuffer import analysis_inputs, find_multibuffer_ini, geometry_signature
+
+    authored_ini = find_multibuffer_ini(mod, preferred=ini)
+    if authored_ini is not None:
+        return {'resource_layout': geometry_signature(analysis_inputs(authored_ini)),
+                'ini': str(authored_ini)}
     mesh = Path(mod)/'Meshes'
     originals = [mesh/(n+'.orig') for n in FILES]
     exists = [p.is_file() for p in originals]
@@ -130,8 +145,9 @@ def _read_verified(directory,generation):
 def _output(result, expected):
     if not isinstance(result,dict): raise ValueError('Missing complete morphology result')
     p=np.asarray(result.get('preview_positions')); v=np.asarray(result.get('generated_vectors'))
-    n=expected['source']['original'][FILES[0]]['size']//12
-    if p.dtype!=np.dtype('<f4') or p.shape!=(n,3) or not np.isfinite(p).all():
+    n=(expected['source']['original'][FILES[0]]['size']//12
+       if supports_saved_generations(expected) else len(p) if p.ndim == 2 else 0)
+    if not n or p.dtype!=np.dtype('<f4') or p.shape!=(n,3) or not np.isfinite(p).all():
         raise ValueError('Invalid generated Position buffer')
     if v.dtype!=np.dtype('int8') or v.shape!=(n,8):
         raise ValueError('Invalid generated Vector buffer')
@@ -148,12 +164,13 @@ def save(mod, ini, cfg, defaults, presets, expected, result, console, operation)
     records={n:{'size':len(b),'sha256':hashlib.sha256(b).hexdigest()} for n,b in data.items()}
     directory=storage.mod_cache_dir(mod)
     params=history.parameters(cfg,defaults,presets)
-    from morphology_library import capture_generated, remember_applied, tool_version, revalidate_generated
+    saved_library = supports_saved_generations(expected)
+    from morphology_library import capture_generated, capture_session, remember_applied, tool_version, revalidate_generated
     with storage.lock(directory/'.mod.lock'):
         meta=storage.read_json(directory/'cache.json',{})
         if meta.get('settings',{})!=cfg:
             raise ValueError('Settings changed during morphology; result not recorded')
-        if operation=='apply' and any(file_record(Path(mod)/'Meshes'/n)!=records[n] for n in FILES):
+        if operation=='apply' and saved_library and any(file_record(Path(mod)/'Meshes'/n)!=records[n] for n in FILES):
             raise ValueError('Applied buffer differs from generated output')
     stamp=storage.now(); uid=uuid4().hex
     row={'uid':uid,'name':'Session only (not saved)','engine':params['morphology_engine'],
@@ -164,6 +181,10 @@ def save(mod, ini, cfg, defaults, presets, expected, result, console, operation)
          'key':expected['key'],'source':expected['source'],'application_hash':expected['application_hash'],
          'versions':expected['versions'],'settings_hash':expected['settings_hash'],
          'tool_version':tool_version(),'buffers':records,'console':str(console)}
+    if not saved_library:
+        capture_session(mod, row, gen, data)
+        print('[Buffers 064D] Canonical session result captured.', flush=True)
+        return deepcopy(row), deepcopy(gen), False
     captured=capture_generated(mod,row,gen,data)
     if operation=='apply': remember_applied(mod,captured)
     try: gen['_065_diagnostics']=revalidate_generated(mod,row,gen,data)
@@ -193,6 +214,8 @@ def _historical_match(row, gen, expected):
 
 
 def historical_candidates(mod, ini, cfg, defaults, presets, expected):
+    if not supports_saved_generations(expected):
+        return []
     if storage.is_private(mod) or cfg.get('_direct_section_045') or cfg.get('bounce',defaults.get('bounce','normal'))!='normal':
         return []
     if not all((Path(mod)/'Meshes'/(n+'.orig')).is_file() for n in FILES): return []
@@ -243,6 +266,10 @@ def reuse(mod, ini, cfg, defaults, presets, expected, operation, *, historical_u
         return None
     if cfg.get('_direct_section_045') or cfg.get('bounce',defaults.get('bounce','normal'))!='normal':
         return None
+    if not supports_saved_generations(expected):
+        if historical_uid is not None or selected_uid is not None:
+            return None
+        return _reuse_canonical_session(mod, ini, cfg, defaults, presets, expected, operation)
     mesh=Path(mod)/'Meshes'
     if not all((mesh/(n+'.orig')).is_file() for n in FILES):
         return None
@@ -318,6 +345,35 @@ def reuse(mod, ini, cfg, defaults, presets, expected, operation, *, historical_u
         except (OSError,ValueError,TypeError,RuntimeError) as exc:
             result['warning']=(result['warning'] or '')+' 064D metadata capture failed: '+str(exc)
     return result
+
+
+def _reuse_canonical_session(mod, ini, cfg, defaults, presets, expected, operation):
+    from morphology_library import temporary_result
+    from wwmi_buffer_install import install
+    from wwmi_multibuffer import _geometry_snapshot, _input_stamps, _mod_boundary
+
+    cached = temporary_result(mod, expected)
+    if cached is None:
+        return None
+    row, gen, data = cached
+
+    def current():
+        return (storage.read_section(mod, 'thicc.json', {}) == cfg
+                and dependencies(mod, ini, cfg, defaults, presets) == expected)
+
+    if not current():
+        raise ValueError('Source or settings changed before session reuse.')
+    positions = np.frombuffer(data[FILES[0]], dtype='<f4').reshape(-1, 3)
+    vectors = np.frombuffer(data[FILES[1]], dtype='i1').reshape(-1, 8)
+    installed = False
+    if operation == 'apply':
+        authored_ini = Path(expected['source']['ini'])
+        geometry, stamps = _geometry_snapshot(authored_ini)
+        physical = geometry.split(positions, vectors)
+        installed = bool(install(physical, stamps, _input_stamps, boundary=_mod_boundary(authored_ini),
+                                 verify_settings=current))
+    return {'row': row, 'generation': gen, 'preview_positions': positions.copy(),
+            'installed': installed, 'warning': None}
 
 
 def _install_pair(mesh,data,records,source_valid):

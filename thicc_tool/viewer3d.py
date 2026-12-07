@@ -8,9 +8,15 @@ def load_positions(path):
         raise ValueError('Invalid Position.buf: '+path)
     return a.reshape(-1,3)
 
-def geometry(mod,ini,names,original=False,mode=None,preview_positions=None,include_ids=False):
+def geometry(mod,ini,names,original=False,mode=None,preview_positions=None,include_ids=False,*,layout=None):
     import thicc_edit as te
-    from virtual_subparts import PREFIX, islands, identity, tolerance
+    from wwmi_multibuffer import find_multibuffer_ini, view
+    mode=mode or ('Original' if original else 'Current')
+    if layout is not None:
+        return view(ini, names, mode, preview_positions, include_ids, layout=layout)
+    authored_ini = find_multibuffer_ini(mod, preferred=ini)
+    if authored_ini is not None:
+        return view(authored_ini, names, mode, preview_positions, include_ids)
     meta={}; draws=te.parse_draws(ini,metadata=meta)
     folder=os.path.join(mod,'Meshes'); path=os.path.join(folder,'Position.buf')
     p=load_positions(path); o=None
@@ -22,13 +28,16 @@ def geometry(mod,ini,names,original=False,mode=None,preview_positions=None,inclu
         preview_positions=np.asarray(preview_positions)
         if preview_positions.shape!=p.shape or not np.isfinite(preview_positions).all(): raise ValueError('Invalid preview geometry.')
         p=preview_positions
-    mode=mode or ('Original' if original else 'Current')
     if mode in ('Original','Comparison','Displacement'):
         if not os.path.isfile(original_path): raise ValueError('Position.buf.orig is missing; original geometry cannot be verified.')
         o=source
     idx=np.fromfile(os.path.join(folder,'Index.buf'),dtype='<u4'); out=[]; groups={}
-    from morphology_context import viewer_faces
-    cached_faces=viewer_faces(mod,ini,[n for n in names if n not in draws],len(p))
+    children=[n for n in names if n not in draws]
+    cached_faces={}
+    if children:
+        from virtual_subparts import PREFIX, islands, identity, tolerance
+        from morphology_context import viewer_faces
+        cached_faces=viewer_faces(mod,ini,children,len(p))
     for name in names:
         parent=name if name in draws else name.rsplit(PREFIX,1)[0]
         if parent not in draws: raise ValueError('Unknown part: '+name)
@@ -52,10 +61,11 @@ def geometry(mod,ini,names,original=False,mode=None,preview_positions=None,inclu
 def displacement(p,o):
     return np.linalg.norm(p.astype(np.float64)-o.astype(np.float64),axis=1)
 
-def populate(plot,mod,ini,names,wire=False,original=False,mode=None,preview_positions=None,load_textures=False):
+def populate(plot,mod,ini,names,wire=False,original=False,mode=None,preview_positions=None,load_textures=False,*,data=None,part_actors=None):
     import pyvista as pv
     mode=mode or ('Original' if original else 'Current')
-    data=geometry(mod,ini,names,mode=mode,preview_positions=preview_positions,include_ids=True)
+    if data is None:
+        data=geometry(mod,ini,names,mode=mode,preview_positions=preview_positions,include_ids=True)
     if not data: raise ValueError("No resolved geometry in the default configuration.")
     controller=_texture_controller(plot)
     if controller is not None: controller.begin(mod,ini,mode,wire)
@@ -63,25 +73,32 @@ def populate(plot,mod,ini,names,wire=False,original=False,mode=None,preview_posi
     style='wireframe' if wire else 'surface'
     maximum=max((float(displacement(p,o).max()) for _,p,_,o,_ in data),default=0) if mode=='Displacement' else 0
     handles=[]; texture_parts=[]
+
+    def add_part(name, mesh, **style):
+        actor=plot.add_mesh(mesh,render=False,reset_camera=False,**style)
+        if part_actors is not None:
+            part_actors[actor.GetAddressAsString('')]=(actor,name)
+        return actor
+
     for i,(name,p,t,o,ids) in enumerate(data):
         faces=np.column_stack((np.full(len(t),3),t)).ravel()
         def mesh(points): return pv.PolyData(points,faces)
         if mode=='Comparison':
-            plot.add_mesh(mesh(p),color='#ed6a62',opacity=.55,style=style,label=('Preview' if preview_positions is not None else 'Current') if i==0 else None)
-            plot.add_mesh(mesh(o),color='#69a5ee',opacity=.40,style='wireframe',label='Original' if i==0 else None)
+            add_part(name,mesh(p),color='#ed6a62',opacity=.55,style=style,label=('Preview' if preview_positions is not None else 'Current') if i==0 else None)
+            add_part(name,mesh(o),color='#69a5ee',opacity=.40,style='wireframe',label='Original' if i==0 else None)
         elif mode=='Displacement':
             d=displacement(p,o); m=mesh(p); m['Displacement']=d
-            plot.add_mesh(m,scalars='Displacement',cmap='inferno',clim=(0,maximum or 1),style=style,show_scalar_bar=i==0,scalar_bar_args={'title':'Displacement (model units)'})
+            add_part(name,m,scalars='Displacement',cmap='inferno',clim=(0,maximum or 1),style=style,show_scalar_bar=i==0,scalar_bar_args={'title':'Displacement (model units)'})
         else:
             m=mesh(o if mode=='Original' else p)
             color=['#b7c9dd','#e6af85','#8dcbb5','#c4a7e7'][i%4]
-            actor=plot.add_mesh(m,copy_mesh=False,color=color,style=style,label=name)
+            actor=add_part(name,m,copy_mesh=False,color=color,style=style,label=name)
             texture_parts.append((name,ids,m,actor,color))
             if mode in ('Current','Preview'): handles.append((ids,m))
     if mode=='Displacement': plot.add_text(f'Maximum: {maximum:.4f} model units',font_size=10)
     elif mode=='Comparison' or len(data)<=12: plot.add_legend()
     else: plot.add_text(f'{len(data)} resolved parts',font_size=10)
-    plot.add_axes(); plot.view_isometric(); plot.reset_camera()
+    plot.add_axes(); plot.view_isometric(render=False); plot.reset_camera(render=False)
     if controller is not None:
         controller.finish(texture_parts)
     elif load_textures and texture_mode_allowed(mode,wire):
@@ -204,8 +221,9 @@ def texture_bindings(sections):
             if '=' not in line: continue
             key,value=(x.strip() for x in line.split('=',1)); key=key.lower()
             resource=_resource_name(value)
-            if _BINDING.fullmatch(key) or key.startswith('resource\\rabbitfx\\'):
-                state[key]=frozenset({resource if resource.startswith('resource') else None})
+            if _BINDING.fullmatch(key) or key.startswith('resource'):
+                # Resolve aliases at assignment time, before another draw can rebind them.
+                state[key]=state.get(resource, frozenset({resource if resource.startswith('resource') else None}))
             elif key=='run':
                 if resource in sections:
                     state=walk(resource,state,stack+[section])
@@ -289,8 +307,9 @@ def _default_texture_bindings(sections):
             if '=' not in line: continue
             key,value=(x.strip() for x in line.split('=',1)); key=key.lower()
             resource=_resource_name(value)
-            if _BINDING.fullmatch(key) or key.startswith('resource\\rabbitfx\\'):
-                state[key]=frozenset({resource if resource.startswith('resource') else None})
+            if _BINDING.fullmatch(key) or key.startswith('resource'):
+                # Resolve aliases at assignment time, before another draw can rebind them.
+                state[key]=state.get(resource, frozenset({resource if resource.startswith('resource') else None}))
             elif key=='run':
                 if resource in sections:
                     state,env=walk(resource,state,env,stack+[section],layout)
@@ -318,6 +337,17 @@ def _default_texture_bindings(sections):
     return records,warnings
 
 
+def _texture_geometry(mod, ini):
+    from wwmi_multibuffer import find_multibuffer_ini
+
+    authored_ini = find_multibuffer_ini(mod, preferred=ini)
+    if authored_ini is None:
+        return ini, None
+    from wwmi_geometry import load
+
+    return authored_ini, load(authored_ini)
+
+
 def resolve_textures(mod,ini,names=None,*,metadata=None):
     """Return per-part evidence; never choose arbitrary slots or unknown maps.
 
@@ -325,8 +355,12 @@ def resolve_textures(mod,ini,names=None,*,metadata=None):
     Probable (sRGB only) requires visual confirmation; not proven Albedo.
     """
     if metadata is None:
-        import thicc_edit as te
-        metadata={}; te.parse_draws(ini,metadata=metadata)
+        ini, geometry = _texture_geometry(mod, ini)
+        if geometry is None:
+            import thicc_edit as te
+            metadata={}; te.parse_draws(ini,metadata=metadata)
+        else:
+            metadata = geometry.metadata
     sections=_texture_sections(ini); records,warnings=_default_texture_bindings(sections)
     fallback_records=None
     resources={}
@@ -351,14 +385,15 @@ def resolve_textures(mod,ini,names=None,*,metadata=None):
         if parent not in metadata:
             result[part]={'status':'unknown_part','path':None,'candidates':[]}; continue
         info=metadata[parent]; component=int(info['component'])
-        loc=(str(Path(ini).resolve()),info['line'])
+        loc=(str(Path(info.get('source_file', ini)).resolve()),
+             info['source_line'] if 'source_line' in info else info['line'])
         states=records.get(loc,[])
         if not states:
             # Explicitly inspected non-default/hidden parts retain the conservative resolver.
             if fallback_records is None:
                 fallback_records,extra=texture_bindings(sections); warnings.extend(extra)
             states=fallback_records.get(loc,[])
-        candidates={}; conditional=set()
+        candidates={}; definite=set()
         def add(resource,binding='',optional=False):
             if resource not in resources: return
             path,fmt=resources[resource]
@@ -370,20 +405,27 @@ def resolve_textures(mod,ini,names=None,*,metadata=None):
             order={'other':0,'unknown':1,'probable':2,'explicit':3}
             if old is None or order[role]>order[old['role']]:
                 candidates[path]={'resource':resource,'path':str(path),'role':role,'exists':path.is_file(),'binding':binding}
-            if optional: conditional.add(path)
+            if not optional and role in ('explicit', 'probable'): definite.add(path)
+        has_local_reference = False
         for state in states:
             for slot,values in state.items():
+                has_local_reference |= any(resource in resources for resource in values)
+                # Resource variables carry aliases between commands. Only
+                # shader slots and declared RabbitFX roles bind them to a draw.
+                if not (_BINDING.fullmatch(slot) or slot.startswith('resource\\rabbitfx\\')):
+                    continue
                 for resource in values:
                     if resource: add(resource,slot,len(values)>1 or len(states)>1)
-        # Legacy fallback is allowed only when there is no direct local binding.
-        if not candidates:
+        # Do not guess from component hashes when local resource routing
+        # exists but the effective texture binding is unknown.
+        if not candidates and not has_local_reference:
             for resource in sorted(legacy):
                 if component in _component_hint(resources[resource][0]): add(resource,'legacy hash / component filename')
         explicit=[p for p,d in candidates.items() if d['role']=='explicit']
         probable=[p for p,d in candidates.items() if d['role']=='probable']
         eligible=explicit or probable
         selected=None
-        if len(eligible)>1 or any(p in conditional for p in eligible): status='ambiguous'
+        if len(eligible)>1 or eligible and eligible[0] not in definite: status='ambiguous'
         elif eligible:
             p=eligible[0]
             if p.is_file(): selected=str(p); status='resolved' if explicit else 'probable'
@@ -485,11 +527,14 @@ def apply_view_textures(mod,ini,parts,cache,log):
     clear_view_textures(parts)
     if not parts: return 0
     try:
-        report=resolve_textures(mod,ini,[x[0] for x in parts])
+        ini, geometry = _texture_geometry(mod, ini)
+        metadata = geometry.metadata if geometry is not None else None
+        report=resolve_textures(mod,ini,[x[0] for x in parts],metadata=metadata)
         for warning in report['warnings']: log('[Textures] '+warning)
     except Exception as exc:
         log('[Textures] Could not resolve INI: '+str(exc)); return 0
-    uv=None; uv_error=None; count=0
+    uv=geometry.texcoords if geometry is not None else None
+    uv_error=None; count=0
     for name,ids,mesh,actor,color in parts:
         item=report['parts'].get(name,{})
         status=item.get('status','unknown_part'); path=item.get('path')
