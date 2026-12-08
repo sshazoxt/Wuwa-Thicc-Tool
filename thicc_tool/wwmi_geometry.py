@@ -74,14 +74,10 @@ def _read(path, dtype, columns, original=False):
     return np.fromfile(src, dtype=dtype).reshape(-1, columns)
 
 
-def _palettes(report):
-    """Recover explicit local->global tables, verifying inverse entries.
-
-    Do not infer mappings from matching numeric local IDs or centroid proximity.
-    A resource copy must follow the actual SkeletonRemapper dispatch.
-    """
+def _palette_specs(report, sections=None):
+    """Symbolic remapper dispatch dependencies, without reading palette bytes."""
     maps = {}
-    for lines in read_sections(report['ini']).values():
+    for lines in (read_sections(report['ini']) if sections is None else sections).values():
         remap_id = count = forward = source = None
         dispatch = False
         for _, raw, _ in lines:
@@ -105,6 +101,14 @@ def _palettes(report):
                 if forward is not None and remap_id is not None and count is not None:
                     maps.setdefault(k, set()).add((forward, remap_id, count))
                 dispatch = False
+    return {key: sorted(values) for key, values in maps.items()}
+
+
+def _palettes(report):
+    """Recover explicit local->global tables, verifying inverse entries."""
+    maps = report.get('palette_specs')
+    if maps is None:
+        maps = _palette_specs(report)
     result = {}
     tables = {}
     for key, values in maps.items():
@@ -167,10 +171,25 @@ class Geometry:
         return result
 
 
+def named_draws(report):
+    """The existing canonical draw identity, in canonical allocation order."""
+    seen = set()
+    for draw in report['draws']:
+        base = 'Component %d.%s [%s:%d]' % (
+            draw['component'], draw['label'] or draw['source_section'],
+            Path(draw['source_file']).name, draw['source_line'])
+        name, i = base, 2
+        while name in seen:
+            name = '%s (%d)' % (base, i)
+            i += 1
+        seen.add(name)
+        yield name, draw
+
+
 def load(ini, *, original=False, report=None):
     if report is None:
         report = analyze(ini)
-    if any(d['validation'] != 'valid' for d in report['draws']):
+    if any(d['validation'] not in ('valid', 'size_validated') for d in report['draws']):
         raise ValueError('Unresolved or invalid DrawIndexed resource bindings')
     palettes = _palettes(report)
     positions, vectors, parts, faces, draws, metadata, origins = [], [], [], {}, {}, {}, {}
@@ -179,7 +198,7 @@ def load(ini, *, original=False, report=None):
     index_cache, buffer_cache, ranges, uv_sources = {}, {}, {}, {}
     blocks = {}
     offset = index_offset = 0
-    for d in report['draws']:
+    for name, d in named_draws(report):
         pp, ip = Path(d['position']), Path(d['index'])
         vp = _unique_resource(report, d, 'vb1', 8)
         if vp is None:
@@ -233,17 +252,16 @@ def load(ini, *, original=False, report=None):
             fmt &= {'DXGI_FORMAT_R16_UINT', 'DXGI_FORMAT_R32_UINT'}
             if len(fmt) != 1:
                 raise ValueError('Ambiguous index format: ' + str(ip))
-            index_cache[ip] = np.fromfile(ip, '<u2' if 'DXGI_FORMAT_R16_UINT' in fmt else '<u4')
+            dtype = '<u2' if 'DXGI_FORMAT_R16_UINT' in fmt else '<u4'
+            if ip.stat().st_size % np.dtype(dtype).itemsize:
+                raise ValueError('Invalid index buffer size: ' + str(ip))
+            index_cache[ip] = np.fromfile(ip, dtype)
         local = index_cache[ip][d['start']:d['start']+d['count']].astype(np.int64) + d['base_vertex']
-        if len(local) != d['count'] or local.min() < 0 or local.max() >= n:
+        if not len(local) or len(local) % 3 or len(local) != d['count'] or local.min() < 0 or local.max() >= n:
             raise ValueError('Invalid DrawIndexed range: ' + str(ip))
         global_index = local + start
         if global_index.max() > np.iinfo(np.uint32).max:
             raise ValueError('Canonical index exceeds uint32')
-        name = 'Component %d.%s [%s:%d]' % (d['component'], d['label'] or d['source_section'], Path(d['source_file']).name, d['source_line'])
-        base = name; i = 2
-        while name in draws:
-            name = '%s (%d)' % (base,i); i += 1
         range_key = (key, ip, d['start'], d['count'], d['base_vertex'])
         if range_key not in ranges:
             ranges[range_key] = (index_offset, len(global_index))

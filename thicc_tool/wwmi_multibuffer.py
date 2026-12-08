@@ -1,6 +1,9 @@
 """Adapt authored WWMI geometry to the shared analysis and morphology engines."""
 from contextlib import contextmanager
 from functools import lru_cache
+from collections import OrderedDict
+from threading import RLock
+import os
 from pathlib import Path
 import copy
 import re
@@ -39,7 +42,7 @@ def _candidate(path):
 
 
 @lru_cache(maxsize=64)
-def _candidate_version(path, size, modified):
+def _candidate_version(path, stamp):
     return _candidate(path)
 
 
@@ -53,7 +56,7 @@ def _resource_candidates(mod, preferred=None):
             continue
         try:
             stamp = path.stat()
-            if _candidate_version(path, stamp.st_size, stamp.st_mtime_ns):
+            if _candidate_version(path, (stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns, stamp.st_ino)):
                 yield path
         except OSError:
             continue
@@ -63,30 +66,76 @@ def has_resource_candidates(mod):
     return next(_resource_candidates(mod), None) is not None
 
 
-@lru_cache(maxsize=16)
-def _resource_report_version(path, stamp):
-    from wwmi_draw_resources import analyze
-    return analyze(path, validate=False)
+# One resource inventory cache, replacing the root-only 02 LRU. Include
+# membership and source stamps are validation metadata, not analysis identity.
+_RESOURCE_REPORTS = OrderedDict()
+_RESOURCE_LOCK = RLock()
+
+
+def _ini_members(folder):
+    return tuple(sorted(folder.glob('*.ini')))
+
+
+def _watch_current(watch):
+    return (all(path.resolve() == target for path, target in watch['links'].items())
+            and _input_stamps(watch['files']) == watch['files']
+            and all(tuple(sorted(root.rglob('*.ini'))) == members
+                    for root, members in watch['recursive'].items())
+            and all(_ini_members(root) == members
+                    for root, members in watch['siblings'].items()))
+
+
+def _buffer_sizes(report):
+    # Size-only validation is what the resolver cached; consumers still hash
+    # original contents and validate full indices before using numerical data.
+    paths = {Path(p) for d in report['draws']
+             for p in (d.get('position'), d.get('index')) if p}
+    return {p: stamp[0] if stamp is not None else None
+            for p, stamp in _input_stamps(paths).items()}
 
 
 def resource_report(ini):
-    """Reuse the existing resource inventory when the authored INI is unchanged.
-
-    Includes are deliberately resolved afresh: their file set can change even
-    when the root INI does not. Buffer sizes/content are checked by consumers.
-    """
-    from wwmi_draw_resources import analyze
+    """Reuse the resolved inventory until an actual resolver input changes."""
+    from wwmi_draw_resources import analyze, read_sections
+    from wwmi_geometry import _palette_specs
+    from wwmi_canonical import default_environment
     path = Path(ini).resolve()
-    before = _input_stamps([path])[path]
-    if before is None:
-        raise FileNotFoundError(path)
-    text = path.read_text(encoding='utf-8-sig', errors='replace')
-    if re.search(r'^\s*\[include\]', text, re.I | re.M):
-        return analyze(path, validate=False)
-    report = _resource_report_version(path, before)
-    if _input_stamps([path])[path] != before:
-        raise ValueError('INI changed during resource resolution')
-    return report
+    with _RESOURCE_LOCK:
+        cached = _RESOURCE_REPORTS.get(path)
+        if cached is not None:
+            report, watch, sizes = cached
+            if _watch_current(watch) and _buffer_sizes(report) == sizes:
+                _RESOURCE_REPORTS.move_to_end(path)
+                return report
+        watch = {'files': {}, 'recursive': {}, 'siblings': {}, 'links': {}}
+        sections = read_sections(path, watch=watch)
+        # Record even empty included INIs. Namespace default inputs are the
+        # same siblings read by wwmi_canonical, not arbitrary parent files.
+        included = tuple(sorted(watch['files']))
+        for folder in {path.parent, _mod_boundary(path)}:
+            members = _ini_members(folder)
+            watch['siblings'][folder] = members
+            for member in members:
+                if member != path and 'disabled' not in member.name.casefold():
+                    watch['files'].setdefault(member, _input_stamps([member])[member])
+        report = analyze(path, validate=False, parsed_sections=sections)
+        for key, target in report['resource_paths'].items():
+            filename = report['resources'][key]['filename'].strip('"').replace('\\', '/')
+            lexical = Path(sections[key][0][2]).parent / filename
+            watch['links'][lexical] = Path(target)
+        report['included_files'] = [str(p) for p in included]
+        report['palette_specs'] = _palette_specs(report, sections)
+        conflicts = set()
+        report['default_environment'] = default_environment(report, _mod_boundary(path), conflicts=conflicts)
+        report['namespace_conflicts'] = sorted(conflicts)
+        sizes = _buffer_sizes(report)
+        if not _watch_current(watch):
+            raise ValueError('INI dependencies changed during resource resolution')
+        _RESOURCE_REPORTS[path] = (report, watch, sizes)
+        _RESOURCE_REPORTS.move_to_end(path)
+        while len(_RESOURCE_REPORTS) > 16:
+            _RESOURCE_REPORTS.popitem(last=False)
+        return report
 
 
 def find_multibuffer_ini(mod, preferred=None):
@@ -165,21 +214,17 @@ def _mod_boundary(ini):
 
 def _geometry_snapshot(ini, *, original=True):
     from wwmi_geometry import load
-    from wwmi_draw_resources import analyze as resolve_draws
 
-    initial_ini = _input_stamps([ini])
-    report = resolve_draws(ini, validate=False)
-    paths = {Path(path) for path in report['source_files']}
-    paths.update(p for folder in (ini.parent, ini.parent.parent) for p in folder.glob('*.ini'))
-    declared = {Path(path) for path in report['resource_paths'].values() if Path(path).suffix.casefold() == '.buf'}
-    paths.update(declared)
-    paths.update(Path(str(path) + '.orig') for path in declared)
+    ini = Path(ini).resolve()
+    inventory = resource_report(ini)
+    inis, declared, mutable, _ = analysis_inputs(ini, report=inventory)
+    paths = inis | declared | {Path(str(path) + '.orig') for path in mutable}
     before = _input_stamps(paths)
-    if before[ini] != initial_ini[ini]:
-        raise ValueError('The mod INI changed during resource resolution.')
-    report = resolve_draws(ini)
-    geometry = load(ini, original=original, report=report)
-    if _input_stamps(paths) != before:
+    # The resolver checked layouts/ranges. load() independently reads and
+    # verifies all indices, original vertices, weights and actual stream sizes.
+    # No second INI resolution is needed to obtain the same resource addresses.
+    geometry = load(ini, original=original, report=inventory)
+    if _input_stamps(paths) != before or resource_report(ini) is not inventory:
         raise ValueError('Mod resources changed during geometry preparation.')
     return geometry, before
 
@@ -190,6 +235,7 @@ def canonical_model(ini, cfg, *, owner=None):
     from thicc_edit import parse_draws
     from wwmi_canonical import canonical_ini
 
+    inventory = resource_report(ini)
     geometry, before = _geometry_snapshot(ini)
     if not geometry.bone_verified[geometry.indices].all() or geometry.bone_ids.max() > 65535:
         raise ValueError('Cannot verify global bone indices for all referenced vertices.')
@@ -218,35 +264,96 @@ def canonical_model(ini, cfg, *, owner=None):
         from morphology_context import canonical_input
         with canonical_input(root, owner, ini, cfg):
             yield root, geometry, states, before
-        if _input_stamps(before) != before:
+        if _input_stamps(before) != before or resource_report(ini) is not inventory:
             raise ValueError('Mod resources changed during processing. Analyze the mod again.')
 
 
 def analysis_inputs(ini, *, report=None):
-    """Authored input inventory for the common analysis cache key."""
+    """Physical dependencies plus the same resolved semantics used by the adapter."""
     from wwmi_geometry import _unique_resource
-
     if report is None:
         report = resource_report(ini)
-    inputs = {Path(path) for path in report['source_files']}
-    inputs.update(p for folder in (ini.parent, ini.parent.parent) for p in folder.glob('*.ini'))
+    inputs = {Path(path) for path in report.get('included_files', report['source_files'])}
+    inputs.update(p for folder in (ini.parent, _mod_boundary(ini)) for p in folder.glob('*.ini'))
     buffers = {Path(p) for p in report['resource_paths'].values() if Path(p).suffix.casefold() == '.buf'}
     mutable = {Path(d['position']) for d in report['draws'] if d.get('position')}
     mutable.update(p for d in report['draws'] if (p := _unique_resource(report, d, 'vb1', 8)) is not None)
-    return inputs, buffers, mutable
+    buffers.update(mutable)
+    for draw in report['draws']:
+        for slot in ('ib', 'vb0', 'vb1', 'vb2', 'vb4'):
+            buffers.update(Path(report['resource_paths'][key])
+                           for key in draw['bindings'].get(slot, [])
+                           if key in report['resource_paths'])
+    for values in report['palette_specs'].values():
+        buffers.update(Path(path) for path, _, _ in values)
+    return inputs, buffers, mutable, report
 
 
-def geometry_signature(inputs):
+def legacy_geometry_signature(inputs):
+    """Exact 02A key, only for proof-based migration of old 067 records."""
     from cache_storage import _identity_record
     from detection_cache import digest
-
-    inis, buffers, mutable = inputs
+    _, _, mutable, report = inputs
+    buffers = {Path(p) for p in report['resource_paths'].values() if Path(p).suffix.casefold() == '.buf'}
+    ini = Path(report['ini'])
+    inis = {Path(path) for path in report['source_files']}
+    inis.update(p for folder in (ini.parent, ini.parent.parent) for p in folder.glob('*.ini'))
     records = []
     for path in sorted(inis | buffers):
         backup = Path(str(path) + '.orig')
         source = backup if path in mutable and backup.is_file() else path
         records.append((str(path), _identity_record(source) if source.is_file() else None))
-    return digest([('structure', 'wwmi_multibuffer'), *records])
+    signature = digest([('structure', 'wwmi_multibuffer'), *records])
+    if resource_report(ini) is not report:
+        raise ValueError('INI changed while verifying legacy geometry identity')
+    return signature
+
+
+def geometry_signature(inputs):
+    """Relocatable geometry contract; no hashes of complete INI text.
+
+    Preserve current draw IDs (including line numbers), effective draw guards,
+    visibility and the exact palette/stream dependencies. Physical addresses
+    remain in the I/O manifest, not in this anatomical content identity.
+    """
+    from cache_storage import _identity_record
+    from detection_cache import digest
+    from wwmi_geometry import named_draws
+    from anatomical_reconstruction import VAR
+    _, buffers, mutable, report = inputs
+    root = Path(report['ini']).parent
+    def relative(path):
+        # Fail closed for sources on a different Windows drive. Such layouts
+        # cannot be safely relocated as one mod by this adapter.
+        return Path(os.path.relpath(Path(path), root)).as_posix()
+    records = []
+    for path in buffers:
+        backup = Path(str(path) + '.orig')
+        source = backup if path in mutable and backup.is_file() else path
+        records.append((relative(path), _identity_record(source) if source.is_file() else None))
+    resources = {key: (relative(path), {k: v for k, v in report['resources'][key].items()
+                                      if k != 'filename'})
+                 for key, path in report['resource_paths'].items() if Path(path) in buffers}
+    draws = []
+    for name, d in named_draws(report):
+        # Ignore texture/shader slots: canonical geometry only consumes these
+        # four vertex streams and the index/skeleton bindings.
+        draws.append((name, d['component'], d['start'], d['count'], d['base_vertex'],
+                      relative(d['position']) if d['position'] else None,
+                      relative(d['index']) if d['index'] else None,
+                      {k: d['bindings'].get(k, []) for k in ('ib','vb0','vb1','vb2','vb4')},
+                      d['skeleton_bindings'], d['conditions'], d['visible']))
+    palettes = {key: [(relative(path), row, count) for path, row, count in values]
+                for key, values in report['palette_specs'].items()}
+    variables = {m.group().lower() for d in report['draws'] for guard in d['conditions']
+                 for m in VAR.finditer(guard)}
+    defaults = {key: value for key, value in report['default_environment'].items() if key in variables}
+    signature = digest([('structure', 'wwmi_multibuffer_semantic_02B'),
+                        ('buffers', sorted(records)), ('resources', resources),
+                        ('draws', draws), ('palettes', palettes), ('defaults', defaults)])
+    if resource_report(Path(report['ini'])) is not report:
+        raise ValueError('INI changed while computing semantic geometry identity')
+    return signature
 
 
 def diagnose_model(ini, run, cfg, *, automatic=False, owner=None):
@@ -334,14 +441,15 @@ def restore(ini):
     layout = canonical_resource_layout(report)
     physical = dict.fromkeys(Path(path) for row in layout for path in row[:2])
     # Restore needs resource addresses, not indices, UVs, bones or vertices.
-    inis, _, _ = analysis_inputs(ini, report=report)
+    inis, _, _, _ = analysis_inputs(ini, report=report)
     paths = set(inis) | set(physical) | {Path(str(p) + '.orig') for p in physical}
     stamps = _input_stamps(paths)
-    if resource_report(ini) != report:
+    if resource_report(ini) is not report:
         raise ValueError('Resource inventory changed during Restore preparation')
     assert_unchanged()
     prepared = perf_counter()
-    changed = install(physical, stamps, _input_stamps, boundary=_mod_boundary(ini), restore=True)
+    changed = install(physical, stamps, _input_stamps, boundary=_mod_boundary(ini), restore=True,
+                      verify_settings=lambda: resource_report(ini) is report)
     print(f'Multibuffer Restore: {changed} of {len(physical)} physical buffers restored.', flush=True)
     print(f'[Resource I/O] Restore inventory {prepared-started:.3f}s | installation {perf_counter()-prepared:.3f}s', flush=True)
 

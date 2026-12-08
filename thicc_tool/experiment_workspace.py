@@ -75,10 +75,16 @@ class ExperimentWorkspace(QWidget):
         if not names:return
         if batch and any(Path(n).name in INTERACTIVE or experiment_details(self.root/n).get('batch') is False or experiment_details(self.root/n).get('writes') is True for n in names):
             QMessageBox.warning(self,'Experiments','Interactive-only or mod-writing scripts must be run individually.'); return
+        # Opt-in read-only discovery scripts must not require an existing anatomy.
+        details=[experiment_details(self.root/n) for n in names]
+        source_only=all(d.get('source_only') is True and d.get('writes') is False and parameter_source(d)=='protocol' and not d.get('analysis') for d in details)
+        if any(d.get('source_only') for d in details) and not source_only:
+            QMessageBox.warning(self,'Experiments','Run source-only discovery scripts separately from standard experiments.'); return
         m=self.app.mod.get().strip(); m=os.path.abspath(m) if m else ''; ini=''; writer=not batch and Path(names[0]).name in WRITERS
         work=None
         try:
-            if m and library is None:
+            if source_only and not m and library is None: raise ValueError('Select a mod first.')
+            if m and library is None and not source_only:
                 try: ini=os.path.abspath(self.find_ini(m))
                 except SystemExit as exc: raise ValueError(str(exc)) from exc
             sources={n:parameter_source(experiment_details(self.root/n)) for n in names}
@@ -93,7 +99,7 @@ class ExperimentWorkspace(QWidget):
             if batch:
                 out=self.root.parent/'experiment_results'/(datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f')+' - Experiment Results'); out.mkdir(parents=True); self.last_output=out
                 (out/'run.json').write_text(json.dumps({'mod':m,'ini':ini,'scripts':names,'settings':'script-declared','library':library,'parameter_sources':sources,'current_morphology':morphology_only(cfg) if cfg is not None else None},ensure_ascii=False,indent=2),encoding='utf-8')
-            self.run=dict(names=names,index=0,mod=m,ini=ini,writer=writer,batch=batch,work=work,out=out,stop=False,results=[],start=time.monotonic(),cfg=cfg,sources=sources)
+            self.run=dict(source_only=source_only,names=names,index=0,mod=m,ini=ini,writer=writer,batch=batch,work=work,out=out,stop=False,results=[],start=time.monotonic(),cfg=cfg,sources=sources)
             self.controls()
             if library is not None:
                 self.run.update(library=library,mod_index=0,root_out=out,root_work=work,mod_results=[])
@@ -119,6 +125,10 @@ class ExperimentWorkspace(QWidget):
         r['work']=r['root_work']/folder; r['work'].mkdir()
         r['ini']=''
         try:
+            if r.get('source_only'):
+                (r['out']/'run.json').write_text(json.dumps(dict(mod=r['mod'],scripts=r['names'],parameter_sources=r['sources'],source_only=True),ensure_ascii=False,indent=2),encoding='utf-8')
+                self.record(f"\n===== LIBRARY MOD {r['mod_index']+1}/{len(r['library'])}: {r['mod']} | source-only discovery (no pre-analysis) =====\n")
+                self.next(); return
             r['ini']=os.path.abspath(self.find_ini(r['mod']))
             (r['out']/'run.json').write_text(json.dumps(dict(mod=r['mod'],ini=r['ini'],scripts=r['names'],parameter_sources=r['sources']),ensure_ascii=False,indent=2),encoding='utf-8')
             log=r['work']/'analysis.log'; exe=Path(sys.executable)
@@ -150,25 +160,28 @@ class ExperimentWorkspace(QWidget):
             env['THICC_EXPERIMENT_MODE']='batch' if r['batch'] else 'legacy'
             source=r['sources'][name]
             env['THICC_PARAMETER_MODE']=source
-            for key in ('THICC_EXPERIMENT_CONFIG','THICC_EXPERIMENT_CONFIG_KIND','THICC_EXPERIMENT_BASE_CONFIG','THICC_EXPERIMENT_SNAPSHOT','THICC_LIVE_CONFIG','THICC_APPLIED_MARKER','THICC_EXPERIMENT_OUTPUT','THICC_EXPERIMENT_STEM'):
+            for key in ('THICC_EXPERIMENT_CONFIG','THICC_EXPERIMENT_CONFIG_KIND','THICC_EXPERIMENT_BASE_CONFIG','THICC_EXPERIMENT_SNAPSHOT','THICC_LIVE_CONFIG','THICC_APPLIED_MARKER','THICC_EXPERIMENT_OUTPUT','THICC_EXPERIMENT_STEM','THICC_EXPERIMENT_SOURCE_MOD'):
                 env.pop(key,None)
             if source=='current' and not r['writer']:
                 config=r['work']/'current_config.json'
                 write_json(config,morphology_only(r['cfg']) if 'library' in r else r['cfg'])
                 env['THICC_EXPERIMENT_CONFIG']=str(config)
                 env['THICC_EXPERIMENT_CONFIG_KIND']='morphology' if 'library' in r else 'full'
-            if r['mod'] and not r['writer']:
+            if r['mod'] and not r['writer'] and not r.get('source_only'):
                 env['THICC_EXPERIMENT_BASE_CONFIG']=str(r['work']/'base_config.json')
-            if 'library' in r:
+            if r.get('source_only'):
+                env['THICC_EXPERIMENT_SOURCE_MOD']=r['mod']
+            elif 'library' in r:
                 snapshot=r['work']/'model'
                 env['THICC_MOD_DIR']=str(snapshot); env['THICC_INI']=str(snapshot/Path(r['ini']).name)
                 env.pop('THICC_EXPERIMENT_SNAPSHOT',None)
-            elif r['mod'] and not r['writer']: env['THICC_EXPERIMENT_SNAPSHOT']=str(r['work']/'model')
+            elif r['mod'] and not r['writer'] and not r.get('source_only'): env['THICC_EXPERIMENT_SNAPSHOT']=str(r['work']/'model')
             if r['out']:
                 env['THICC_EXPERIMENT_OUTPUT']=str(r['out']); env['THICC_EXPERIMENT_STEM']=f"{r['index']+1:02d}_{Path(name).stem}"
             if r['writer']:
                 config=r['work']/'live_config.json'; config.write_text(json.dumps(r['cfg'],ensure_ascii=False),encoding='utf-8'); env['THICC_LIVE_CONFIG']=str(config); env['THICC_APPLIED_MARKER']=str(r['work']/'applied.json')
-            cmd=[*cmd[:-1],str(self.engine/'experiment_worker.py'),cmd[-1]]
+            if not r.get('source_only'):
+                cmd=[*cmd[:-1],str(self.engine/'experiment_worker.py'),cmd[-1]]
             with log.open('wb') as f: proc=subprocess.Popen(cmd,cwd=str(self.root),env=env,stdout=f,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             self.job=dict(proc=proc,log=log,offset=0,decoder=codecs.getincrementaldecoder('utf-8')(errors='replace'),start=time.monotonic(),name=name,source=source)
             self.record(f'\n===== EXPERIMENT: {name} =====\nMod: {r["mod"]}\nParameter source: {source}\n'); self.timer.start(); self.status(f'{name} — Running — 0 s')

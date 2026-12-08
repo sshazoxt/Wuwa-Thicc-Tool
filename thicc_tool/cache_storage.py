@@ -632,9 +632,19 @@ def _contract_key(section, keys):
             if k not in _CODE_PROVENANCE_067 and k != 'mod_path'}
 
 
-def _compatible_record(section, record, expected):
+def _compatible_record(section, record, expected, *, legacy_mesh_hash=None):
     keys = _shared_key(section, record)
-    return keys is not None and _contract_key(section, keys) == _contract_key(section, expected)
+    if keys is None:
+        return False
+    actual = _contract_key(section, keys)
+    required = _contract_key(section, expected)
+    if actual == required:
+        return True
+    # 02B: legacy identity is accepted only when the old content hash was
+    # independently reproduced from the current source, never from a record.
+    return (legacy_mesh_hash is not None and section in _CONTRACT_SECTIONS_067
+            and 'experiment_ini_hash' not in expected
+            and actual == dict(required, mesh_hash=legacy_mesh_hash))
 
 
 def _require_fields(value, names, label):
@@ -988,12 +998,12 @@ def _shared_records(directory, section, keys, *, legacy=False):
     return out
 
 
-def _candidate_records_067(directory, section, expected, local=None, cutoff=0):
+def _candidate_records_067(directory, section, expected, local=None, cutoff=0, *, legacy_mesh_hash=None):
     # Prefer an accepted local result to any other copy's analysis. Never let
     # a newer detector on another instance silently replace valid Wardrobe.
     seen = set()
     def eligible(record):
-        if not _compatible_record(section, record, expected):
+        if not _compatible_record(section, record, expected, legacy_mesh_hash=legacy_mesh_hash):
             return False
         if cutoff and _record_stamp(section, record) <= cutoff:
             return False
@@ -1008,10 +1018,14 @@ def _candidate_records_067(directory, section, expected, local=None, cutoff=0):
         # If the local bytes failed validation, still try the shared copy.
         if section in ('morphology_context', 'morphology_frame'):
             seen.discard(local['integrity'])
-    for legacy in (False, True):
-        for record in _shared_records(directory, section, expected, legacy=legacy):
-            if eligible(record):
-                yield record
+    variants = [expected]
+    if legacy_mesh_hash is not None and legacy_mesh_hash != expected.get('mesh_hash'):
+        variants.append(dict(expected, mesh_hash=legacy_mesh_hash))
+    for variant in variants:
+        for legacy in (False, True):
+            for record in _shared_records(directory, section, variant, legacy=legacy):
+                if eligible(record):
+                    yield record
 
 
 def _expected_shared(mod, cfg):
@@ -1036,7 +1050,7 @@ def _expected_shared(mod, cfg):
         from morphology_context import normalized_key
         analysis = dc.analysis_key(mod, find_ini, cfg, authored_ini=authored,
                                    inputs=analysis_inputs(authored))
-        context = normalized_key(mod, authored, cfg, options)
+        context = normalized_key(mod, authored, cfg, options, geometry_hash=analysis['mesh_hash'])
         return str(authored), options, analysis, context
     ini = str(find_ini(str(mod)))
     signature = dc.ini_geometry_signature(ini)
@@ -1061,7 +1075,7 @@ def _expected_shared(mod, cfg):
     return ini, options, analysis, context
 
 
-def _rebind_analysis(record, expected, ini):
+def _rebind_analysis(record, expected, ini, *, legacy_mesh_hash=None):
     """Rebind only after input identity and required consumer data match.
 
     Wardrobe must never write to the source instance's INI or use stale line
@@ -1071,7 +1085,7 @@ def _rebind_analysis(record, expected, ini):
     from thicc_edit import parse_draws
     from anatomical_reconstruction import reconstruct
     keys = {k: v for k, v in expected.items() if k != 'mod_path'}
-    if not _compatible_record('analysis', record, keys):
+    if not _compatible_record('analysis', record, keys, legacy_mesh_hash=legacy_mesh_hash):
         return None
     candidate = deepcopy(record)
     payload = candidate['payload']
@@ -1079,30 +1093,36 @@ def _rebind_analysis(record, expected, ini):
     if not isinstance(payload.get('console'), str):
         raise ValueError('Missing analysis console payload')
     if result.get('multibuffer'):
-        # The authored geometry key currently includes the actual source
-        # paths and full INI contents. Until that key is path-independent,
-        # only the same authored inventory can be rebound safely.
-        if Path(result['ini']).resolve() != Path(ini).resolve():
-            return None
-        from wwmi_multibuffer import resource_report, _input_stamps
-        from wwmi_geometry import canonical_resource_layout
+        from wwmi_multibuffer import resource_report, analysis_inputs, geometry_signature, _input_stamps
+        from wwmi_geometry import canonical_resource_layout, named_draws
         report = resource_report(Path(ini))
         layout = canonical_resource_layout(report)
         viewer = result['viewer_layout']  # packed JSON form
         origins = [[p, start, count] for p, _, start, count in layout]
-        if (viewer['origins'] != origins or viewer['size'] != sum(row[3] for row in layout)
-                or set(viewer['faces']) != set(result['draw_meta'])
-                or set(result['geometry_sources']) != set(result['draw_meta'])):
+        names = dict(named_draws(report))
+        if ([(start, count) for _, start, count in viewer['origins']]
+                != [(start, count) for _, start, count in origins]
+                or viewer['size'] != sum(row[3] for row in layout)
+                or set(viewer['faces']) != set(names)
+                or set(result['draw_meta']) != set(names)
+                or set(result['geometry_sources']) != set(names)):
             return None
-        addresses = {(str(Path(d['source_file']).resolve()), d['source_line']) for d in report['draws']}
-        if any((str(Path(p).resolve()), line) not in addresses
-               for p, line in result['geometry_sources'].values()):
+        if any(result['draw_meta'][name].get('visible') != draw['visible']
+               for name, draw in names.items()):
             return None
         _validate_analysis_067(result, result['draw_meta'])
-        # The content key above proves identical authored inputs. Refresh only
-        # filesystem stamps after equivalent copies; do not rebuild anatomy.
+        # Semantic identity includes ordered draws, original content, resource
+        # layouts and skeleton/guard inputs. Rebind physical addresses only.
+        # Never copy old absolute paths into a relocated instance's viewer.
+        inputs = analysis_inputs(Path(ini), report=report)
+        if geometry_signature(inputs) != expected['mesh_hash']:
+            return None
+        inis, buffers, mutable, _ = inputs
+        viewer['origins'] = origins
         viewer['stamps'] = {str(p): list(stamp) if stamp is not None else None
-                            for p, stamp in _input_stamps([Path(p) for p in viewer['stamps']]).items()}
+                            for p, stamp in _input_stamps(inis | (buffers - mutable)).items()}
+        result['geometry_sources'] = {name: [draw['source_file'], draw['source_line']]
+                                      for name, draw in names.items()}
         result['ini'] = str(ini)
         if payload['keys'] != expected:
             payload.setdefault('compatibility_origin_keys_067', deepcopy(payload['keys']))
@@ -1168,7 +1188,8 @@ def _restore_context_payload_067(source, target, directory, checksum):
     print('[Context 067] Corrupt local sidecar archived; verified shared bytes restored.', flush=True)
 
 
-def _restore_shared_context(directory, expected, *, force=False, vertices=None, analysis_result=None):
+def _restore_shared_context(directory, expected, *, force=False, vertices=None, analysis_result=None,
+                            legacy_mesh_hash=None, migration=None):
     """Activate a validated consumer-compatible context for the current API.
 
     The local 062 writer remains transactional. Old code versions are kept as
@@ -1184,12 +1205,17 @@ def _restore_shared_context(directory, expected, *, force=False, vertices=None, 
     with lock(directory / '.mod.lock'):
         index_path = directory / 'cache.json'
         index = read_json(index_path, {})
+        if migration is not None:
+            previous, rebound, cfg = migration
+            if index.get('analysis') != previous or index.get('settings', {}) != cfg:
+                return False
         local = index.get('morphology_context')
         cutoff = index.get('shared_cache_invalidated', {})
         parent = None
         changed = False
         for record in _candidate_records_067(directory, 'morphology_context', expected,
-                                              local, cutoff.get('morphology_context', 0)):
+                                              local, cutoff.get('morphology_context', 0),
+                                              legacy_mesh_hash=legacy_mesh_hash):
             try:
                 if record is local:
                     source = directory / record['file']
@@ -1228,7 +1254,8 @@ def _restore_shared_context(directory, expected, *, force=False, vertices=None, 
         frame_selected = False
         try:
             for record in _candidate_records_067(directory, 'morphology_frame', expected,
-                                                  frame, cutoff.get('morphology_frame', 0)):
+                                                  frame, cutoff.get('morphology_frame', 0),
+                                                  legacy_mesh_hash=legacy_mesh_hash):
                 if record.get('parent_sha256') != parent['sha256']:
                     continue
                 try:
@@ -1265,8 +1292,13 @@ def _restore_shared_context(directory, expected, *, force=False, vertices=None, 
                 index.pop('morphology_frame', None)
                 changed = True
                 print('[Context 067] Optional frame unavailable; will be rebuilt by morphology only.', flush=True)
+            if migration is not None:
+                index['analysis'] = rebound
+                changed = True
             if changed:
                 atomic_json(index_path, index)
+            if migration is not None:
+                print('[Cache 02B] Semantic identity migrated; existing numerical context retained.', flush=True)
         except BaseException:
             if installed:
                 if rollback is not None:
@@ -1303,11 +1335,22 @@ def _read_shared_section(mod, directory, section, local, cfg, invalidated=None):
         _import_shared_peers(directory)
         cutoff = (invalidated or {}).get(section, 0)
         if section == 'analysis':
-            from wwmi_multibuffer import find_multibuffer_ini, resource_report
+            from wwmi_multibuffer import (find_multibuffer_ini, resource_report,
+                                          analysis_inputs, legacy_geometry_signature)
             authored = find_multibuffer_ini(mod, preferred=ini)
+            legacy_mesh_hash = None
             if authored is not None:
                 from wwmi_geometry import canonical_vertex_count
-                vertices = canonical_vertex_count(resource_report(authored))
+                report = resource_report(authored)
+                vertices = canonical_vertex_count(report)
+                # Avoid even the old full-file hash on normal warm hits.
+                if not report['namespace_conflicts'] and not _compatible_record('analysis', local, keys):
+                    inputs = analysis_inputs(authored, report=report)
+                    # The 02A hash covered only declared .buf files. Do not
+                    # migrate a source if the new adapter covers extra streams
+                    # for which the old hash could not prove content identity.
+                    if all(p.suffix.casefold() == '.buf' for p in inputs[1]):
+                        legacy_mesh_hash = legacy_geometry_signature(inputs)
             else:
                 mesh = Path(mod) / 'Meshes'
                 pos = mesh / 'Position.buf.orig'
@@ -1317,13 +1360,17 @@ def _read_shared_section(mod, directory, section, local, cfg, invalidated=None):
                 if size <= 0 or size % 12:
                     raise ValueError('Invalid original Position.buf layout')
                 vertices = size//12
-            for record in _candidate_records_067(directory, section, keys, local, cutoff):
+            for record in _candidate_records_067(directory, section, keys, local, cutoff,
+                                                 legacy_mesh_hash=legacy_mesh_hash):
                 try:
-                    rebound = _rebind_analysis(record, expected, ini)
+                    migrated = record['payload']['keys']['mesh_hash'] != expected['mesh_hash']
+                    rebound = _rebind_analysis(record, expected, ini, legacy_mesh_hash=legacy_mesh_hash)
                     if rebound is None:
                         raise ValueError('Current draw inventory or active assembly differs')
                     if not _restore_shared_context(directory, context, vertices=vertices,
-                                                   analysis_result=rebound['payload']['result']):
+                                                   analysis_result=rebound['payload']['result'],
+                                                   legacy_mesh_hash=legacy_mesh_hash,
+                                                   migration=(local, rebound, cfg) if migrated else None):
                         raise ValueError('Required numerical context unavailable')
                 except (OSError, ValueError, TypeError, KeyError, AttributeError, EOFError, RuntimeError, IndexError, OverflowError, zipfile.BadZipFile) as exc:
                     print('[Cache 067] Candidate rejected:', str(exc), flush=True)

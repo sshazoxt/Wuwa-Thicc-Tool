@@ -32,6 +32,15 @@ def digest(value):
         ensure_ascii=False, allow_nan=False).encode('utf-8')).hexdigest()
 
 
+def source_geometry_hash(source):
+    """Physical installation addresses are not the identity of canonical bytes."""
+    if 'resource_layout' in source:
+        return digest({'resource_layout': source['resource_layout'],
+                       'vertex_count': source['vertex_count']})
+    # Keep existing monobuffer generation/library records bit-compatible.
+    return digest(source)
+
+
 def file_record(path):
     path = Path(path)
     return {'size': path.stat().st_size, 'sha256': storage.sha256(path)}
@@ -83,7 +92,7 @@ def _dependencies(cfg, defaults, presets, source, version, engine_hashes):
     engine=params['morphology_engine']
     if engine not in engine_hashes:
         engine_hashes[engine]=morphology_key(engine)
-    identity = {'schema':SCHEMA,'source_geometry_hash':digest(source),
+    identity = {'schema':SCHEMA,'source_geometry_hash':source_geometry_hash(source),
                 'configuration_hash':history.configuration_hash(params),
                 'anatomy_settings_hash':digest(anatomical),
                 'engine':engine,
@@ -112,7 +121,7 @@ def _generation_folder(directory, generation):
         return None
     try:
         if generation['key']!=digest(generation['identity']): return None
-        if generation['identity']['source_geometry_hash']!=digest(generation['source']): return None
+        if generation['identity']['source_geometry_hash']!=source_geometry_hash(generation['source']): return None
         if set(generation['buffers'])!=set(FILES): return None
         pos_size=generation['buffers'][FILES[0]]['size']
         vec_size=generation['buffers'][FILES[1]]['size']

@@ -11,10 +11,16 @@ DRAW = re.compile(r'(\d+)\s*,\s*(\d+)(?:\s*,\s*(-?\d+))?$')
 SLOT = re.compile(r'ib|vb\d+|vs-cb\d+|ps-t\d+|cs-t\d+|cs-u\d+', re.I)
 UNKNOWN = frozenset({None})
 
-def read_sections(path, seen=None):
-    path = Path(path).resolve(); seen = set() if seen is None else seen
+def read_sections(path, seen=None, *, watch=None):
+    lexical = Path(path)
+    path = lexical.resolve(); seen = set() if seen is None else seen
+    if watch is not None:
+        watch['links'][lexical] = path
     if path in seen: raise ValueError('Repeated INI: '+str(path))
     seen.add(path); sections = {}; current = None
+    if watch is not None:
+        from wwmi_buffer_install import input_stamps
+        watch['files'].update(input_stamps([path]))
     for n, raw in enumerate(path.read_text(encoding='utf-8-sig', errors='replace').splitlines(),1):
         line = raw.strip()
         if not line: continue
@@ -27,10 +33,15 @@ def read_sections(path, seen=None):
         elif current is not None: sections[current].append((n,line,str(path)))
     for _, line, _ in sections.pop('include',[]):
         if line.startswith(';') or '=' not in line: continue
-        key,value = map(str.strip,line.split('=',1)); target = (path.parent/value.strip('"').replace('\\','/')).resolve()
+        key,value = map(str.strip,line.split('=',1)); lexical = path.parent/value.strip('"').replace('\\','/')
+        target = lexical.resolve()
+        if watch is not None:
+            watch['links'][lexical] = target
         files = [target] if key.lower()=='include' else sorted(target.rglob('*.ini')) if key.lower()=='include_recursive' else []
+        if watch is not None and key.lower() == 'include_recursive':
+            watch['recursive'][target] = tuple(files)
         for f in files:
-            for name, rows in read_sections(f,seen).items():
+            for name, rows in read_sections(f,seen,watch=watch).items():
                 if name in sections: raise ValueError('Duplicate included section: '+name)
                 sections[name]=rows
     return sections
@@ -41,8 +52,9 @@ def section_values(lines):
 def merge(states):
     return {k:frozenset().union(*(s.get(k,UNKNOWN) for s in states)) for k in set().union(*(s.keys() for s in states))}
 
-def analyze(ini, validate=True):
-    ini=Path(ini).resolve(); sections=read_sections(ini)
+def analyze(ini, validate=True, *, parsed_sections=None):
+    ini=Path(ini).resolve()
+    sections=read_sections(ini) if parsed_sections is None else parsed_sections
     resources={n:section_values(rows) for n,rows in sections.items() if n.startswith('resource')}
     paths={n:str((Path(sections[n][0][2]).parent/r['filename'].strip('"').replace('\\','/')).resolve()) for n,r in resources.items() if 'filename' in r}
     initial={n:frozenset({n}) for n in resources}; warnings=set(); draws=[]; index_cache={}

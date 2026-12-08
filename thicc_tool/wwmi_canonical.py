@@ -4,21 +4,32 @@ from collections import defaultdict
 import re
 from wwmi_geometry import _palettes
 
-def _default_states(report, metadata, family):
-    from anatomical_reconstruction import expression, tri, UNKNOWN
+def default_environment(report, family, *, conflicts=None):
     env = {'$'+k:float(v) for k,v in report['variables'].items()}
     ini = Path(report['ini'])
-    for folder in {ini.parent,family}:
+    for folder in sorted({ini.parent,family}):
         for path in sorted(folder.glob('*.ini')):
             if path == ini or 'disabled' in path.name.casefold(): continue
             text = path.read_text(encoding='utf-8-sig',errors='replace')
             ns = re.search(r'^\s*namespace\s*=\s*([^;\r\n]+)',text,re.I|re.M)
             if not ns: continue
             for match in re.finditer(r'^\s*global\s+(?:persist\s+)?\$(\w+)\s*=\s*(-?\d+(?:\.\d+)?)',text,re.I|re.M):
-                env.setdefault('$\\'+ns[1].strip().casefold()+'\\'+match[1].casefold(),float(match[2]))
+                key = '$\\'+ns[1].strip().casefold()+'\\'+match[1].casefold()
+                value = float(match[2])
+                if conflicts is not None and key in env and env[key] != value:
+                    conflicts.add(key)
+                env.setdefault(key, value)
     env.update({'$mod_enabled':1,'$object_detected':1,'$active':1})
     for key in env:
         if re.fullmatch(r'\$merge_status_id(?:_\d+)?',key): env[key]=2
+    return env
+
+
+def _default_states(report, metadata, family):
+    from anatomical_reconstruction import expression, tri, UNKNOWN
+    env = report.get('default_environment')
+    if env is None:
+        env = default_environment(report, family)
     palettes = _palettes(report)
     result = {}
     for name,d in metadata.items():

@@ -193,17 +193,20 @@ def _valid_context_file(name):
         re.fullmatch(r'context/anatomy-[0-9a-f]{64}\.npz',name) is not None)
 
 
-def normalized_key(mod, ini, cfg, options):
+def normalized_key(mod, ini, cfg, options, *, geometry_hash=None):
     from thicc_edit import DEFAULT_CFG, normalize_legacy_part_names, parse_draws
     normalized=copy.deepcopy(DEFAULT_CFG)
     normalized.update(copy.deepcopy(cfg or {}))
-    from wwmi_multibuffer import find_multibuffer_ini, analysis_inputs, geometry_signature
+    from wwmi_multibuffer import find_multibuffer_ini, analysis_inputs, geometry_signature, legacy_geometry_signature
+    from experiment_cache import active
     authored = find_multibuffer_ini(mod, preferred=ini)
     if authored is not None:
         # The source key uses saved authored settings, not temporary draw
         # aliases. The adapter maps them before executing the common engine.
-        return key(mod, authored, normalized, options,
-                   geometry_hash=geometry_signature(analysis_inputs(authored)))
+        if geometry_hash is None:
+            signature = legacy_geometry_signature if active(mod) else geometry_signature
+            geometry_hash = signature(analysis_inputs(authored))
+        return key(mod, authored, normalized, options, geometry_hash=geometry_hash)
     normalize_legacy_part_names(normalized,parse_draws(str(ini),{},{}))
     return key(mod,ini,normalized,options)
 

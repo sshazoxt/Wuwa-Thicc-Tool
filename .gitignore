@@ -30,5 +30,8 @@ logs/
 .idea/
 Thumbs.db
 
+# Experiment result folder content
+experiment_results/
+
 # Updater staging, package archives and application backups
 /.updates/

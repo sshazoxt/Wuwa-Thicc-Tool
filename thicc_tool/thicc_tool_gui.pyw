@@ -1230,7 +1230,9 @@ class App(QMainWindow):
             path=path or QFileDialog.getExistingDirectory(d,'Add mod folder',start)
             if not path:return
             path=os.path.abspath(path)
-            if not self.valid_folder(path):return QMessageBox.warning(d,'Library','Select a valid mod folder containing Meshes/Position.buf.')
+            from mod_library_sources import has_recursive_geometry_source
+            if not self.valid_folder(path) and not has_recursive_geometry_source(path):
+                return QMessageBox.warning(d,'Library','Select a WWMI mod folder containing geometry or an enabled INI with indexed draw instructions in its subfolders.')
             self.library_last_dir=os.path.dirname(path)
             if not any(os.path.normcase(x)==os.path.normcase(path) for x in self.library):
                 self.library.append(path); w.addItem(path)

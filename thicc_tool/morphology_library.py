@@ -277,8 +277,14 @@ def temporary_result(mod,expected):
     if not item:return None
     gen=item['generation']
     if (gen.get('identity')!=expected.get('identity') or gen.get('key')!=expected.get('key') or
-        gen.get('source')!=expected.get('source') or gen.get('settings_hash')!=expected.get('settings_hash') or
+        gen.get('settings_hash')!=expected.get('settings_hash') or
         gen.get('application_hash')!=expected.get('application_hash')):return None
+    try:
+        if (buffers.source_geometry_hash(gen['source']) != gen['identity']['source_geometry_hash']
+                or buffers.source_geometry_hash(expected['source']) != gen['identity']['source_geometry_hash']):
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
     if item['entry'] is not None and item['entry']['geometry']!=geometry(mod):return None
     if _bytes_records(item['data'])!=gen['buffers']:return None
     return deepcopy(item['row']),deepcopy(gen),dict(item['data'])
@@ -340,7 +346,7 @@ def _recover_current_metadata(mod,instance,universal,geom,records,defaults=None,
                     if not isinstance(row,dict):continue
                     for gen in row.get('generations',[]):
                         if (not isinstance(gen,dict) or gen.get('buffers')!=records or not _legacy_compatible(gen,geom) or
-                            gen.get('key')!=digest(gen.get('identity')) or gen.get('identity',{}).get('source_geometry_hash')!=digest(gen.get('source')) or
+                            gen.get('key')!=digest(gen.get('identity')) or gen.get('identity',{}).get('source_geometry_hash')!=buffers.source_geometry_hash(gen['source']) or
                             gen.get('configuration_uid')!=row.get('uid')):continue
                         return _entry_from_generation(row,gen,geom,universal,records)
         except (OSError,ValueError,TypeError,KeyError,AttributeError):continue
@@ -478,7 +484,7 @@ def _original_smart_match(entry, expected, version, geom):
             return False
         if gen.get('key')!=digest(identity) or gen.get('source')!=expected.get('source'):
             return False
-        if identity.get('source_geometry_hash')!=digest(gen['source']): return False
+        if identity.get('source_geometry_hash')!=buffers.source_geometry_hash(gen['source']): return False
         if gen.get('configuration_uid')!=row.get('uid') or gen.get('engine')!=identity.get('engine'):
             return False
         if gen.get('buffers')!=entry.get('buffers') or digest(entry['buffers'])!=entry.get('result_hash'):
