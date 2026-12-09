@@ -72,19 +72,10 @@ def analyze_body(body, inventory, destination, source):
     try:
         # Disposable copy: the 101 artifacts and real mod remain read-only.
         with tempfile.TemporaryDirectory(prefix='102-private-', dir=dest) as tmp:
-            model = storage.mark_private(Path(tmp)/'model')
-            mesh = model/'Meshes'; mesh.mkdir()
-            filenames = ['Position.buf','Vector.buf','Index.buf','Blend.buf','TexCoord.buf']
-            if body['detector_input']=='verified_canonical': filenames.append('BlendRemapVertexVG.buf')
-            for name in filenames:
-                shutil.copy2(canonical/'Meshes'/name, mesh/name)
-            shutil.copy2(canonical/'mod.ini', model/'mod.ini')
+            from wwmi_body_input import copy_canonical_input
+            model = copy_canonical_input(canonical, Path(tmp)/'model', body)
             draws = te.parse_draws(str(model/'mod.ini'))
-            if draws != {k:tuple(v) for k,v in body['draw_ranges'].items()}:
-                raise ValueError('Canonical draw ranges no longer match 101 inventory')
-            N = (mesh/'Position.buf').stat().st_size//12
-            if N != body['vertices'] or (mesh/'Position.buf').stat().st_size != N*12:
-                raise ValueError('Canonical position count mismatch')
+            N = body['vertices']
             # Opt into the existing experimental context mechanism, but redirect
             # its root to this disposable model's output, never production cache.
             storage.CACHE_ROOT = Path(tmp)/'isolated_cache'

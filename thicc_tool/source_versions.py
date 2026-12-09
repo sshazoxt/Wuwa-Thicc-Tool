@@ -27,6 +27,9 @@ UI_ONLY = {'thicc_tool_gui.pyw', 'viewer3d.py', 'morphology_help.py',
            'experiment_worker.py', 'experiment_workspace.py', 'library_experiment_analysis.py',
            'test_runner.py', 'morphology_defaults.py', 'morphology/__init__.py', 'morphology/engine.py', 'morphology/regional.py', 'morphology/viewer.py',
            'live_preview.py', 'analysis_worker.py', 'morphology_history.py', 'morphology_history_dialog.py', 'generated_buffers.py', 'morphology_library.py', 'morphology_reuse_ui.py'}
+# Input preparation only; its outputs are validated before any detector or
+# engine sees them. Not an engine algorithm or common numeric dependency.
+INPUT_BOUNDARY = {'wwmi_body_input.py', 'wwmi_body_analysis.py'}
 DETECTION = {'analysis_context.py', 'wwmi_role_evidence.py', 'wwmi_structure.py',
              'wwmi_draw_resources.py', 'wwmi_geometry.py', 'wwmi_canonical.py', 'wwmi_multibuffer.py',
              'wwmi_buffer_install.py',
@@ -186,7 +189,7 @@ def inventory(root=ROOT):
            'numpy': np.__version__, 'scipy': scipy.__version__}
     cls, det = ast_parts(raw['detection002/fusion.py'])
     loader = loader_ast(raw['thicc_edit.py'])
-    known = UI_ONLY | DETECTION | CACHE_INFRA | ANATOMY | MEASURE | ADS | LEGACY | FIELD_SHARED | POST | EXPORT | RUNTIME_FILES | {'thicc_edit.py'}
+    known = UI_ONLY | INPUT_BOUNDARY | DETECTION | CACHE_INFRA | ANATOMY | MEASURE | ADS | LEGACY | FIELD_SHARED | POST | EXPORT | RUNTIME_FILES | {'thicc_edit.py'}
     # New modules not yet assigned are shared conservatively, never ignored.
     unknown = {n for n in hashes if n not in known and not n.startswith('detection002/')}
     common = unknown | {'requirements.txt'}

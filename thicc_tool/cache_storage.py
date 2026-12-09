@@ -433,7 +433,7 @@ def _archive_legacy(root, universal, uid, identity, canonical):
     return candidates
 
 
-def _initial_instance(universal, directory, identity, canonical, mod, candidates):
+def _initial_instance(universal, directory, identity, canonical, mod, candidates, *, body_scope=None):
     """Keep distinct settings and old histories. Seed a new physical instance.
 
     Prefer exact prior path, then an already-known identical instance, then
@@ -446,7 +446,7 @@ def _initial_instance(universal, directory, identity, canonical, mod, candidates
     source = exact[0][2] if len(exact) == 1 else None
     prior = []
     provenance = exact[0][3] if source else None
-    if source is None and identity['original_pair'] != 'incomplete':
+    if source is None and body_scope is None and identity['original_pair'] != 'incomplete':
         prior = []
         for p in sorted((universal/'instances').glob('*/cache.json')):
             if p.parent == directory:
@@ -472,6 +472,11 @@ def _initial_instance(universal, directory, identity, canonical, mod, candidates
         with lock(source/'.mod.lock'):
             try:
                 meta = read_json(source/'cache.json', {})
+                if body_scope is not None:
+                    if meta.get('index_schema', INDEX_SCHEMA) != INDEX_SCHEMA:
+                        raise ValueError('Unsupported legacy body cache schema')
+                    if 'body_scope' in meta and meta['body_scope'] != body_scope:
+                        raise ValueError('Legacy body cache ownership mismatch')
                 # Copy payload before publishing cache.json, so interruption is
                 # resumable without exposing references to missing files.
                 for p in sorted(source.rglob('*')) if provenance != 'unknown' else ():
@@ -495,7 +500,7 @@ def _initial_instance(universal, directory, identity, canonical, mod, candidates
             settings_only = [r for r in old_history if isinstance(r, dict) and not r.get('generations')] if isinstance(old_history, list) else []
             meta = {k: v for k, v in meta.items() if k == 'settings'}
             meta['morphology_history'] = settings_only
-    if source is None and identity['original_pair'] != 'incomplete' and prior:
+    if source is None and body_scope is None and identity['original_pair'] != 'incomplete' and prior:
         anatomical_keys = ('skin', 'freeze', 'move', 'anatomy', 'virtual_subparts', 'landmarks')
         common = []
         for _, prior_meta in prior:
@@ -510,32 +515,111 @@ def _initial_instance(universal, directory, identity, canonical, mod, candidates
     meta.update(schema=SCHEMA, mod_uid=instance_uid, universal_mod_id=identity['uid'],
                 mod_path=str(mod), canonical_path=canonical, display_name=mod.name,
                 identity_schema=IDENTITY_SCHEMA)
+    # Scope metadata belongs to the current instance, never to a peer.
+    meta.pop('body_scope', None)
+    if body_scope is not None:
+        meta['body_scope'] = body_scope
+        meta['display_name'] = Path(body_scope['source_path']).name + ' — ' + body_scope['ini']
     meta.setdefault('created_at', now())
     meta.setdefault('original_revisions', {})
     meta.setdefault('morphology_history', [])
     if source is not None:
-        meta['migration_064a'] = {'source': str(source), 'evidence': provenance, 'at': now()}
+        field = 'migration_02e' if body_scope is not None else 'migration_064a'
+        meta[field] = {'source': str(source), 'evidence': provenance, 'at': now()}
     atomic_json(path, meta)
-    print('[Identity 064A] Instance:', instance_uid, '|', mod, flush=True)
-    if source is not None:
-        print('[Migration 064A] Settings recovered:', int(isinstance(meta.get('settings'), dict)),
-              '| configurations:', len(meta.get('morphology_history', [])), flush=True)
+    if body_scope is None:
+        print('[Identity 064A] Instance:', instance_uid, '|', mod, flush=True)
+        if source is not None:
+            print('[Migration 064A] Settings recovered:', int(isinstance(meta.get('settings'), dict)),
+                  '| configurations:', len(meta.get('morphology_history', [])), flush=True)
+
+
+def source_scope_key(source):
+    return hashlib.sha256(canonical_path(source).encode('utf-8')).hexdigest()
+
+
+def body_scope_record(source, body):
+    """Logical body ownership, independent of geometry revision or input route."""
+    key = body['body_key']
+    ini = body['ini']
+    if not _hex64(key) or not isinstance(ini, str) or not ini:
+        raise ValueError('Invalid body cache identity')
+    canonical = canonical_path(source)
+    return {'schema': 1, 'source_path': canonical,
+            'source_key': source_scope_key(canonical),
+            'body_key': key, 'ini': ini}
+
+
+def _body_storage_identity(scope):
+    # A logical, source-instance/body identity is deliberately NOT a claim
+    # that two prepared geometries have identical original buffer content.
+    # The unchanged 067 keys validate each numerical revision independently.
+    manifest = {'schema': IDENTITY_SCHEMA, 'kind': 'logical_body',
+                'source_key': scope['source_key'], 'body_key': scope['body_key']}
+    return {'uid': _digest(manifest), 'manifest': manifest,
+            'original_pair': 'prepared'}
+
+
+def _register_body_scope(registry, scope, directory):
+    """Registry locator only. The instance cache.json remains authoritative."""
+    logical = _body_storage_identity(scope)
+    entry = registry.setdefault('body_scopes', {}).setdefault(
+        logical['uid'], {'manifest': logical['manifest'], 'created_at': now(), 'instances': {}})
+    if entry.get('manifest') != logical['manifest']:
+        raise ValueError('Registry body identity mismatch')
+    instance = Path(directory).name
+    info = {'path': scope['source_path'], 'canonical_path': scope['source_path'],
+            'name': Path(scope['source_path']).name, 'body_scope': scope,
+            'storage_uid': Path(directory).parent.parent.name}
+    previous = entry.setdefault('instances', {}).get(instance, {})
+    if all(previous.get(k) == v for k, v in info.items()):
+        return False
+    info['last_seen'] = now()
+    entry['instances'][instance] = info
+    return True
+
+
+def _body_legacy_candidate(model, canonical, body_scope):
+    """The 02D-B/C cache location is uniquely determined by the validated marker."""
+    legacy = Path(model).parent / 'cache'
+    if not legacy.exists():
+        return []
+    if legacy.is_symlink() or (legacy / 'cache.json').is_symlink():
+        raise ValueError('Unsafe legacy body cache; existing files retained')
+    if not (legacy / 'cache.json').is_file():
+        # A genuinely empty/never-published legacy directory is harmless.
+        # Retain unreferenced sidecars in place instead of inventing a manifest.
+        return []
+    return [(body_scope['body_key'], canonical, legacy, '02D-B exact body scope')]
 
 
 def mod_cache_dir(mod):
+    """One persistent index/sidecar store for all production detector inputs.
+
+    Conventional mods retain their verified content identity and existing
+    instance paths. Prepared bodies use the original source + stable body key
+    as their storage owner; their canonical workspace remains input-only.
+    """
     mod = Path(mod).resolve()
     if is_private(mod):
         return mod
-    root = initialize()
-    canonical = canonical_path(mod)
-    identity = mod_identity(mod)
+    from wwmi_body_analysis import scope_for_model
+    prepared = scope_for_model(mod)
+    scope = body_scope_record(prepared['source'], prepared['body']) if prepared else None
+    if scope is not None and scope['body_key'] != prepared['body_key']:
+        raise ValueError('Prepared body marker identity mismatch')
+    owner = Path(prepared['source']).resolve() if prepared else mod
+    root = CACHE_ROOT.resolve()
+    canonical = canonical_path(owner)
+    identity = _body_storage_identity(scope) if scope else mod_identity(mod)
     uid = identity['uid']
     instance_uid = hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]
     universal = root/'mods'/uid
     directory = universal/'instances'/instance_uid
     key = (str(root), uid, instance_uid)
-    if key in _READY and (directory/'cache.json').is_file():
+    if key in _READY and (directory/'cache.json').is_file() and (root/'registry.json').is_file():
         return directory
+    initialize()
     universal.mkdir(parents=True, exist_ok=True)
     with lock(universal/'.identity.lock'):
         manifest_path = universal/'identity.json'
@@ -545,39 +629,83 @@ def mod_cache_dir(mod):
         if not current:
             atomic_json(manifest_path, {'uid': uid, 'manifest': identity['manifest'], 'created_at': now()})
         (universal/'instances').mkdir(exist_ok=True)
-        # Registry is read under its own lock before legacy directories are
-        # locked. No code holds registry lock while waiting on a mod lock.
-        # Existing instances are already migrated; a new instance triggers a
-        # fresh scan of old directories, including those discovered since then.
-        candidates = [] if (directory/'cache.json').is_file() else _archive_legacy(root, universal, uid, identity, canonical)
+        # Only the matching legacy body scope can seed a prepared instance.
+        # The generic physical-mod archive matcher requires original buffers,
+        # and must never be asked to infer identity from canonical workspaces.
+        if (directory/'cache.json').is_file():
+            candidates = []
+        elif scope:
+            candidates = _body_legacy_candidate(mod, canonical, scope)
+        else:
+            candidates = _archive_legacy(root, universal, uid, identity, canonical)
         directory.mkdir(parents=True, exist_ok=True)
         with lock(directory/'.mod.lock'):
-            _initial_instance(universal, directory, identity, canonical, mod, candidates)
+            _initial_instance(universal, directory, identity, canonical, owner, candidates, body_scope=scope)
             meta = read_json(directory/'cache.json', {})
             if meta.get('universal_mod_id') != uid or meta.get('canonical_path') != canonical:
                 raise ValueError('Cache instance identity mismatch: ' + str(directory))
+            if scope is not None and meta.get('body_scope') != scope:
+                raise ValueError('Cache body ownership mismatch: ' + str(directory))
             for name in ('original', 'buffers', 'context', 'temp'):
                 (directory/name).mkdir(exist_ok=True)
             _merge_legacy(directory, meta)
-            _migrate(mod, directory)
+            if not scope:
+                # Root-level legacy JSON is not evidence for every sibling.
+                # The input adapter already maps the proven root body roles.
+                _migrate(mod, directory)
             try:
                 _publish_shared_index(directory, read_json(directory/'cache.json', {}))
             except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
                 print('[Shared Cache 064B] Existing instance retained; import deferred:', str(exc), flush=True)
         with lock(root/'.registry.lock'):
             registry = read_json(root/'registry.json', {})
-            identities = registry.setdefault('identities', {})
-            entry = identities.setdefault(uid, {'manifest': identity['manifest'], 'created_at': now(), 'instances': {}})
-            if entry.get('manifest') != identity['manifest']:
-                raise ValueError('Registry universal identity mismatch: ' + uid)
-            entry.setdefault('instances', {})[instance_uid] = {'path': str(mod), 'canonical_path': canonical,
-                                                               'name': mod.name, 'last_seen': now()}
+            if scope:
+                # Logical bodies are not independently installed mods.
+                _register_body_scope(registry, scope, directory)
+            else:
+                identities = registry.setdefault('identities', {})
+                entry = identities.setdefault(uid, {'manifest': identity['manifest'], 'created_at': now(), 'instances': {}})
+                if entry.get('manifest') != identity['manifest']:
+                    raise ValueError('Registry universal identity mismatch: ' + uid)
+                entry.setdefault('instances', {})[instance_uid] = {'path': str(owner), 'canonical_path': canonical,
+                                                                   'name': owner.name, 'last_seen': now()}
             atomic_json(root/'registry.json', registry)
-        print('[Identity 064A] Universal Mod ID:', uid, '| originals:', identity['original_pair'], flush=True)
-        print('[Patch 064A] Universal Mod Identity & Safe Migration completed.', flush=True)
-        print('[Patch 064B] Shared Cache & Instance Management completed.', flush=True)
-        print('[Patch 067] Consumer Contract Analysis & Context Cache completed.', flush=True)
+        if scope:
+            print('[02E] Body cache ready: '+owner.name+' — '+scope['ini'], flush=True)
+            if candidates:
+                print('[02E] Existing body settings, analysis and sidecars migrated; legacy cache retained.', flush=True)
+        else:
+            print('[Identity 064A] Universal Mod ID:', uid, '| originals:', identity['original_pair'], flush=True)
+            print('[Patch 064A] Universal Mod Identity & Safe Migration completed.', flush=True)
+            print('[Patch 064B] Shared Cache & Instance Management completed.', flush=True)
+            print('[Patch 067] Consumer Contract Analysis & Context Cache completed.', flush=True)
         _READY.add(key)
+    return directory
+
+
+def bind_direct_body(mod, body):
+    """Record the same logical ownership on the existing conventional index.
+
+    No key/payload rewriting, no second store, and no format-dependent detector
+    or numerical context. A legacy direct fallback without a proven body does
+    not receive invented ownership metadata.
+    """
+    if is_private(mod):
+        return Path(mod).resolve()
+    scope = body_scope_record(mod, body)
+    directory = mod_cache_dir(mod)
+    with lock(directory/'.mod.lock'):
+        path = directory/'cache.json'
+        meta = read_json(path, {})
+        if meta.get('body_scope') != scope:
+            meta['body_scope'] = scope
+            atomic_json(path, meta)
+    # Update only a locator, never copy or regenerate the direct analysis.
+    root = CACHE_ROOT.resolve()
+    with lock(root/'.registry.lock'):
+        registry = read_json(root/'registry.json', {})
+        if _register_body_scope(registry, scope, directory):
+            atomic_json(root/'registry.json', registry)
     return directory
 
 
@@ -792,7 +920,7 @@ def _universal_directory(directory, meta=None):
     universal = directory.parent.parent
     if len(universal.name) != 64 or any(c not in '0123456789abcdef' for c in universal.name):
         return None
-    if universal.parent != CACHE_ROOT / 'mods':
+    if universal.parent.resolve() != (CACHE_ROOT / 'mods').resolve():
         return None
     if meta is not None and meta.get('universal_mod_id') != universal.name:
         return None
@@ -913,7 +1041,9 @@ def _publish_shared_index(directory, meta):
     # The 064A half-original identity is deliberately isolated. It must not
     # be promoted to a shared identity or used to seed another instance.
     identity = read_json(universal / 'identity.json', {}).get('manifest', {})
-    if 'incomplete_original_pair' in identity:
+    if 'incomplete_original_pair' in identity or identity.get('kind') == 'logical_body':
+        # Logical scopes have no verified content peers. Do not create a
+        # redundant immutable copy of their own numerical context.
         return
     for section in _SHARED_SECTION_NAMES:
         record = meta.get(section)
@@ -933,6 +1063,8 @@ def _import_shared_peers(directory):
     """Lazy one-time import per instance revision; 064A data stays in place."""
     universal = _universal_directory(directory)
     if universal is None:
+        return
+    if read_json(universal / 'identity.json', {}).get('manifest', {}).get('kind') == 'logical_body':
         return
     for parent in ('instances', 'legacy'):
         for path in sorted((universal / parent).glob('*/cache.json')):
@@ -972,6 +1104,8 @@ def _import_shared_peers(directory):
 def _shared_records(directory, section, keys, *, legacy=False):
     universal = _universal_directory(directory)
     if universal is None:
+        return []
+    if read_json(universal / 'identity.json', {}).get('manifest', {}).get('kind') == 'logical_body':
         return []
     bucket = _shared_bucket(universal, section, keys)
     if legacy:
@@ -1058,6 +1192,10 @@ def _expected_shared(mod, cfg):
     identity = mod_identity(mod)
     fingerprint = (identity['uid'], _digest(signature), _digest(code),
                    options.effective_detection_mode, bool(options.debug), options.analysis_profile)
+    from wwmi_body_analysis import scope_for_model
+    scope = scope_for_model(mod)
+    if scope is not None and scope['body'].get('virtual_activation'):
+        fingerprint += (_digest(scope['body']['default_states']),)
     with _HASH_LOCK:
         base = _SHARED_EXPECTED.get(fingerprint)
     if base is None:
@@ -1325,6 +1463,7 @@ def _read_shared_section(mod, directory, section, local, cfg, invalidated=None):
         return local
     try:
         identity = read_json(universal / 'identity.json', {}).get('manifest', {})
+        scoped = identity.get('kind') == 'logical_body'
         if 'incomplete_original_pair' in identity:
             # Do not activate unverified cross-version/peer records for half
             # original pairs. Normal analysis owns the recovery decision.
@@ -1335,6 +1474,31 @@ def _read_shared_section(mod, directory, section, local, cfg, invalidated=None):
         _import_shared_peers(directory)
         cutoff = (invalidated or {}).get(section, 0)
         if section == 'analysis':
+            if scoped and isinstance(local, dict):
+                payload = local.get('payload', {})
+                result = payload.get('result', {})
+                if (result.get('ready') is False and not cutoff
+                        and _compatible_record('analysis', local, keys)):
+                    # Incomplete Wardrobe snapshots may be retained across
+                    # code-only changes if their exact input assembly matches.
+                    # This is not acceptance of a numerical morphology context.
+                    from wwmi_body_analysis import validate_result
+                    from thicc_edit import parse_draws
+                    from anatomical_reconstruction import reconstruct
+                    from copy import deepcopy
+                    if local.get('integrity') == _wrapper_integrity(payload):
+                        rebound = deepcopy(local)
+                        res = rebound['payload']['result']
+                        validate_result(mod, res)
+                        metadata = {}; parse_draws(ini, {}, metadata)
+                        assembly = reconstruct(ini, metadata)
+                        if res.get('draw_meta') == metadata and res.get('full_body') == assembly:
+                            record = rebound['payload']
+                            if record['keys'] != expected:
+                                record.setdefault('compatibility_origin_keys_067', deepcopy(record['keys']))
+                                record['keys'] = dict(expected)
+                                rebound['integrity'] = _wrapper_integrity(record)
+                            return rebound
             from wwmi_multibuffer import (find_multibuffer_ini, resource_report,
                                           analysis_inputs, legacy_geometry_signature)
             authored = find_multibuffer_ini(mod, preferred=ini)
@@ -1550,6 +1714,11 @@ def backup_originals(mod, *, required=False):
     """
     mod = Path(mod).resolve()
     if is_private(mod):
+        return None
+    from wwmi_body_analysis import scope_for_model
+    if scope_for_model(mod) is not None:
+        if required:
+            raise ValueError('Physical morphology export for prepared bodies is not enabled yet.')
         return None
     directory = mod_cache_dir(mod)
     mesh = mod / 'Meshes'

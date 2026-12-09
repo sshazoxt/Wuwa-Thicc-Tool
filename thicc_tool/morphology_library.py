@@ -23,6 +23,9 @@ def record(path):
 
 def locations(mod):
     if storage.is_private(mod): raise ValueError('Private snapshots have no library.')
+    from wwmi_body_analysis import scope_for_model
+    if scope_for_model(mod) is not None:
+        raise ValueError('Body morphology library requires the coordinated output stage.')
     instance = storage.mod_cache_dir(mod)
     universal = storage._universal_directory(instance)
     if universal is None: raise ValueError('64B universal storage required.')

@@ -99,6 +99,17 @@ def hashes(mod, ini, options=None, *, geometry_hash=None):
          mesh / 'BlendRemapVertexVG.buf')
     ])
 
+    # Canonical body activation changes ARF/default-reference inputs even
+    # when all geometry bytes and DrawIndexed ranges are identical. Keep the
+    # historical key for unaffected bodies and conventional mods.
+    from wwmi_body_analysis import scope_for_model
+    scope = scope_for_model(mod)
+    if scope is not None and scope['body'].get('virtual_activation'):
+        keys['mesh_hash'] = digest([
+            ('geometry', keys['mesh_hash']),
+            ('body_default_states', scope['body']['default_states']),
+        ])
+
     from experiment_cache import active
     if active(mod):
         # Branch conditions may change without changing DrawIndexed ranges.

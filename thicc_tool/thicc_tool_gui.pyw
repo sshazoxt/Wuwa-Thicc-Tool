@@ -170,6 +170,8 @@ class App(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle('Thicc Tool — WWMI | 2.2.10 · Workspace'); self.resize(1500,900); self.setMinimumSize(1000,650)
         self.preview_positions=None; self.busy=False; self.job=None; self.analysis=None; self.analyzed_mod=None; self.anatomy=set(); self.auto_lm={}; self.pending_mod=None; self.plot=None; self._populate_viewer=None; self._viewer_has_geometry=False; self._closing=False; self.library=[]; self.batch=None; self.library_last_dir=""
+        self._body_catalog=None; self._body_source=None; self._body_key=None; self._body_model=None; self._wardrobe_dirty=False
+        self._morphology_binding=None; self._morphology_loaded=None
         try: self._distribution_version=(Path(HERE).parent/'VERSION').read_text(encoding='utf-8-sig').strip()
         except OSError: self._distribution_version='unknown'
         self.setWindowTitle('Thicc Tool — WWMI | '+self._distribution_version+' · Workspace')
@@ -211,6 +213,10 @@ class App(QMainWindow):
         warning=QLabel('Weighted automatic classification (002). Hover over Role for score and evidence; review in 3D.'); warning.setWordWrap(True); warning.setObjectName('warning'); ll.addWidget(warning)
         self.cache_note=QLabel(''); self.cache_note.setWordWrap(True); self.cache_note.hide(); ll.addWidget(self.cache_note); self.mod.w.textChanged.connect(lambda _:self.cache_note.hide())
         self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(); self._virtual_hidden=set(); self._virtual_base_roles={}; self._virtual_specs={}; self._virtual_roles={}; self._virtual_labels={}
+        self.body_selector_row=QWidget(); body_row=QHBoxLayout(self.body_selector_row); body_row.setContentsMargins(0,0,0,0)
+        body_row.addWidget(QLabel('Body / variant')); self.body_selector=FocusWheelCombo(); self.body_selector.setFocusPolicy(Qt.FocusPolicy.StrongFocus); body_row.addWidget(self.body_selector,1)
+        self.body_selector.currentIndexChanged.connect(self._body_changed); self.body_selector_row.hide(); ll.addWidget(self.body_selector_row)
+        self.body_notice=QLabel(''); self.body_notice.setWordWrap(True); self.body_notice.hide(); ll.addWidget(self.body_notice)
         self.tree=Table(); ll.addWidget(self.tree,1); self.tree.cellDoubleClicked.connect(self.part_double_clicked); self.tree.cellClicked.connect(self.visibility_clicked); self.tree.horizontalHeaderItem(0).setToolTip("Double-click a Part to view its geometry"); self.tree.horizontalHeaderItem(1).setToolTip("Double-click a Label to rename it")
         row=QHBoxLayout(); ll.addLayout(row)
         for k in ROLES: button(row,ROLES[k],lambda k=k:self.set_role(k))
@@ -221,7 +227,7 @@ class App(QMainWindow):
         self.viewer_status=QLabel("3D engine: starting…"); self.viewer_status.setWordWrap(True); cl.addWidget(self.viewer_status)
         self.viewhost=QFrame(); self.viewhost.setObjectName("viewerHost"); self.viewlayout=QVBoxLayout(self.viewhost); self.viewlayout.setContentsMargins(0,0,0,0); self.placeholder=QLabel('Analyze a mod and select one or more parts.'); self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter); self.placeholder.setWordWrap(True); self.viewlayout.addWidget(self.placeholder,1); cl.addWidget(self.viewhost,1)
         row=QHBoxLayout(); cl.addLayout(row); button(row,'Front',lambda:self.camera('xz')); button(row,'Side',lambda:self.camera('yz')); button(row,'Perspective',lambda:self.camera('iso')); button(row,'Fit',lambda:self.camera('fit')); button(row,'Screenshot',self.viewer_screenshot).setToolTip('Save a high-resolution PNG of the current 3D view.')
-        right=QStackedWidget(); right.setObjectName("inspector"); self.workspace_tabs=right; split.addWidget(right); split.addWidget(center); right.addWidget(left); shape=QWidget(); shape.setObjectName("workspacePanel"); sh=QVBoxLayout(shape); sh.setContentsMargins(12,12,12,12); sh.setSpacing(8); scroll=QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame); scroll.setWidget(shape); right.addWidget(scroll); self.morph_engine=combo(['Legacy','Direct Section']); self.morph_engine.w.hide(); self.engine_tabs=QTabBar(); self.engine_tabs.addTab('Legacy'); self.engine_tabs.addTab('ADS'); sh.addWidget(self.engine_tabs); button(sh,'Configuration History',self.configuration_history); button(sh,'Manage Buffers',self.manage_buffers)
+        right=QStackedWidget(); right.setObjectName("inspector"); self.workspace_tabs=right; split.addWidget(right); split.addWidget(center); right.addWidget(left); shape=QWidget(); shape.setObjectName("workspacePanel"); sh=QVBoxLayout(shape); sh.setContentsMargins(12,12,12,12); sh.setSpacing(8); scroll=QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame); scroll.setWidget(shape); right.addWidget(scroll); self.morph_engine=combo(['Legacy','Direct Section']); self.morph_engine.w.hide(); self.engine_tabs=QTabBar(); self.engine_tabs.addTab('Legacy'); self.engine_tabs.addTab('ADS'); sh.addWidget(self.engine_tabs); self.morphology_group_notice=QLabel(''); self.morphology_group_notice.setWordWrap(True); self.morphology_group_notice.hide(); sh.addWidget(self.morphology_group_notice); button(sh,'Configuration History',self.configuration_history); button(sh,'Manage Buffers',self.manage_buffers)
         self.direct_warning=QWidget(); warning_layout=QHBoxLayout(self.direct_warning); warning_layout.setContentsMargins(0,0,0,0); warning_layout.setSpacing(8)
         warning_icon=QLabel(); warning_icon.setPixmap(self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning).pixmap(20,20)); warning_layout.addWidget(warning_icon,0,Qt.AlignmentFlag.AlignTop)
         warning_text=QLabel('ADS — adaptive Anny reference curves. Extreme settings may cause deformation or clipping.'); warning_text.setObjectName('warning'); warning_text.setWordWrap(True); warning_layout.addWidget(warning_text,1); sh.addWidget(self.direct_warning); self.direct_warning.hide()
@@ -377,8 +383,10 @@ class App(QMainWindow):
     def _start_live(self):
         if not self._live_dirty or self._live_drag or self.busy or not self.live_check.isChecked(): return
         if self._live_job: return  # latest request waits for the previous process to exit
-        if not self.analysis or not self.analysis.get('ready') or self.analyzed_mod!=os.path.abspath(self.mod.get()):
+        if not self.analysis or not self.analysis.get('ready') or self.analyzed_mod!=self._active_model():
             self._live_dirty=False; self.live_status.setText('Analyze first'); return
+        if self._body_is_complex():
+            self._live_dirty=False; self.live_status.setText('Body analysis only — linked morphology pending'); return
         if self.analysis.get('multibuffer'):
             self._live_dirty=False; self.live_status.setText('Use Preview for multibuffer geometry'); return
         try:
@@ -410,7 +418,7 @@ class App(QMainWindow):
             return
         self._live_job=None; self._live_poll.stop()
         try:
-            current=j['generation']==self._live_generation and not self._live_drag and self.live_check.isChecked() and not self.busy and self.analyzed_mod==j['mod'] and os.path.abspath(self.mod.get())==j['mod'] and self.analysis and self.analysis.get('ready')
+            current=j['generation']==self._live_generation and not self._live_drag and self.live_check.isChecked() and not self.busy and self.analyzed_mod==j['mod'] and self._active_model()==j['mod'] and self.analysis and self.analysis.get('ready')
             if not current: return
             if j['expired'] or elapsed>2.0:
                 self.live_check.setChecked(False); self.live_status.setText('Live >2 s — use Preview'); self.say('[Live] Budget exceeded; automatic preview disabled. Manual Preview remains available.\n'); return
@@ -616,7 +624,7 @@ class App(QMainWindow):
         if self.busy: return
         if self.plot is None or not self._viewer_has_geometry:
             return messagebox.showinfo('Screenshot','Display geometry first.')
-        name = Path(self.analyzed_mod or 'Thicc Tool').name
+        name = Path(self.mod.get() or 'Thicc Tool').name
         default = str(Path.home() / (name + '_' + self.viewer_mode.get() + '_' + time.strftime('%Y%m%d_%H%M%S') + '.png'))
         path, _ = QFileDialog.getSaveFileName(self, 'Save 3D screenshot', default, 'PNG image (*.png)')
         if not path: return
@@ -698,7 +706,7 @@ class App(QMainWindow):
 
     def _pick_wardrobe_part(self, widget, point):
         picker=getattr(self,'_viewer_picker',None)
-        if not picker or self.busy or not self._viewer_has_geometry or self.analyzed_mod!=os.path.abspath(self.mod.get()):
+        if not picker or self.busy or not self._viewer_has_geometry or self.analyzed_mod!=self._active_model():
             return
         width,height=self.plot.render_window.GetSize()
         if not width or not height or not widget.width() or not widget.height():
@@ -746,7 +754,7 @@ class App(QMainWindow):
         total_started=time.monotonic() if _viewer_started is None else _viewer_started
         if not live: self._stop_live()
         if self.busy:return
-        if not self.analysis or self.analyzed_mod!=os.path.abspath(self.mod.get()): return messagebox.showinfo('Viewer','Analyze the mod first.')
+        if not self.analysis or self.analyzed_mod!=self._active_model(): return messagebox.showinfo('Viewer','Analyze the mod first.')
         names=[self.tree.item(i,'text') for i in self.tree.selection()]
         full_body=FULL_BODY in names
         if full_body and self.analysis.get('multibuffer'):
@@ -773,7 +781,13 @@ class App(QMainWindow):
             return messagebox.showinfo('Viewer','No visible selected parts.')
         if not live: self.busy=True
         generation=self._live_generation
-        mod=self.analyzed_mod; ini=self.analysis['ini']; wire=self.wire.get(); mode=self.viewer_mode.get(); preview=self.preview_positions if mode in ('Preview','Comparison','Displacement') else None
+        mod=self.analyzed_mod
+        if self._body_is_complex():
+            from wwmi_body_analysis import assert_current
+            try: assert_current(mod)
+            except (ValueError,OSError) as exc:
+                self.busy=False; messagebox.showwarning('Viewer',str(exc)); return
+        ini=self.analysis['ini']; wire=self.wire.get(); mode=self.viewer_mode.get(); preview=self.preview_positions if mode in ('Preview','Comparison','Displacement') else None
         if mode=='Preview' and preview is None:
             if not live: self.busy=False; return messagebox.showinfo('Viewer','Run Preview first.')
             return
@@ -885,6 +899,8 @@ class App(QMainWindow):
         if self.busy:return
         m=self._check_mod()
         if not m:return
+        if self._body_is_complex():
+            return messagebox.showinfo('Morphology','Body analysis is available. Preview, Apply and Restore for prepared bodies require the shared-resource output coordinator.')
         if mode in ('write','restore') and self.experiments.blocks_write(m):
             return messagebox.showwarning('Experiments','Close Live Belly Lab before writing the same mod.')
         config=None
@@ -956,7 +972,7 @@ class App(QMainWindow):
             lambda: self._prepare_operation(m,mode,done,config),
             lambda data: self._finish_preflight(m,mode,done,force,operation_started,data))
 
-    def _operation_preflight(self,label,work,complete):
+    def _operation_preflight(self,label,work,complete,failed=None):
         from queue import Empty, SimpleQueue
         from threading import Thread
 
@@ -984,7 +1000,9 @@ class App(QMainWindow):
             if error is not None:
                 self.status.setText('Preparation failed. Check the log.')
                 self.say('[Preparation] '+error+'\n')
-                if self.batch is None:
+                if failed is not None:
+                    failed(error)
+                elif self.batch is None:
                     messagebox.showerror('Thicc Tool',error)
                 else:
                     QTimer.singleShot(0,self.next_library)
@@ -997,6 +1015,18 @@ class App(QMainWindow):
     def _prepare_operation(self,m,mode,done,config):
         from source_versions import assert_unchanged
         assert_unchanged()
+        if mode != 'diagnose':
+            from wwmi_body_analysis import scope_for_model, catalog, _ini_stamps
+            if scope_for_model(m) is not None:
+                raise ValueError('Prepared body export is not enabled yet.')
+            # Restore can be invoked without an earlier analysis. Also guard
+            # newly added body INIs before any physical operation on an old view.
+            previous=self._body_catalog
+            if (previous is None or previous['source']!=str(Path(m).resolve())
+                    or previous['ini_stamps']!=_ini_stamps(Path(m).resolve())):
+                previous=catalog(m)
+            if not previous['direct']:
+                raise ValueError('Multiple or adapted bodies require the coordinated output stage. Analyze first.')
         cfg=None
         if config is not None or mode in ('dry','write'):
             cfg=self.read_cfg(m)
@@ -1006,7 +1036,8 @@ class App(QMainWindow):
                 candidate['landmarks']={
                     **{k:v for k,v in cfg.get('landmarks',{}).items() if k not in landmark_names},
                     **config['landmarks']}
-                candidate.pop('waist_morphology',None)
+                if not (mode=='diagnose' and self._body_is_complex()):
+                    candidate.pop('waist_morphology',None)
                 if candidate!=cfg:
                     write_section(m,'thicc.json',candidate)
                 cfg=candidate
@@ -1090,9 +1121,12 @@ class App(QMainWindow):
         try:
             with open(log,'wb') as f: proc=subprocess.Popen([exe,'-u',os.path.join(HERE,'analysis_worker.py'),m,result,mode]+(['--force'] if force else []),stdout=f,stderr=subprocess.STDOUT,env={**os.environ,'PYTHONIOENCODING':'utf-8'},creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         except Exception:
-            shutil.rmtree(work,ignore_errors=True);return messagebox.showerror('Process',traceback.format_exc())
+            shutil.rmtree(work,ignore_errors=True)
+            if self.batch is not None:
+                self.say(traceback.format_exc()); QTimer.singleShot(0,self.next_library); return
+            return messagebox.showerror('Process',traceback.format_exc())
         self.cache_note.hide(); self.status.setStyleSheet(''); self.status.setText('Working…'); self.busy=True; self.job=dict(mod=m,proc=proc,work=work,result=result,log=log,done=done,mode=mode,start=time.monotonic(),cancelled=False,offset=0,decoder=codecs.getincrementaldecoder('utf-8')(errors='replace'),tail='',history_cfg=history_cfg,generation_inputs=generation_inputs,operation_started=operation_started,worker_started=worker_started); self.say('\n'); self.main.setEnabled(False); self.menuBar().setEnabled(False)
-        self.overlay=QDialog(self); self.overlay.setWindowTitle('Thicc Tool'); self.overlay.setWindowModality(Qt.WindowModality.ApplicationModal); self.overlay.setWindowFlags(Qt.WindowType.Dialog|Qt.WindowType.CustomizeWindowHint|Qt.WindowType.WindowTitleHint); p=QVBoxLayout(self.overlay); p.setContentsMargins(28,25,28,25); p.addWidget(QLabel('Analyzing mod…' if mode=='diagnose' else 'Processing geometry…')); self.elapsed=QLabel('0 s'); p.addWidget(QLabel(f"Mod {self.batch['index']}/{self.batch['total']} — {os.path.basename(m)}") if self.batch else QLabel(os.path.basename(m))); p.addWidget(self.elapsed); progress=QProgressBar(); progress.setRange(0,0); p.addWidget(progress); self.cancel_button=QPushButton('Cancel analysis'); self.cancel_button.clicked.connect(self.cancel_analysis); p.addWidget(self.cancel_button); self.cancel_button.setVisible(mode=='diagnose'); self.overlay.reject=lambda:None; self.overlay.resize(380,150); self.overlay.show(); self.timer=QTimer(self); self.timer.timeout.connect(self.poll_analysis); self.timer.start(100)
+        self.overlay=QDialog(self); self.overlay.setWindowTitle('Thicc Tool'); self.overlay.setWindowModality(Qt.WindowModality.ApplicationModal); self.overlay.setWindowFlags(Qt.WindowType.Dialog|Qt.WindowType.CustomizeWindowHint|Qt.WindowType.WindowTitleHint); p=QVBoxLayout(self.overlay); p.setContentsMargins(28,25,28,25); p.addWidget(QLabel('Analyzing mod…' if mode=='diagnose' else 'Processing geometry…')); self.elapsed=QLabel('0 s'); p.addWidget(QLabel(f"Mod {self.batch['index']}/{self.batch['total']} — {self._analysis_display_name(m)}") if self.batch else QLabel(self._analysis_display_name(m))); p.addWidget(self.elapsed); progress=QProgressBar(); progress.setRange(0,0); p.addWidget(progress); self.cancel_button=QPushButton('Cancel analysis'); self.cancel_button.clicked.connect(self.cancel_analysis); p.addWidget(self.cancel_button); self.cancel_button.setVisible(mode=='diagnose'); self.overlay.reject=lambda:None; self.overlay.resize(380,150); self.overlay.show(); self.timer=QTimer(self); self.timer.timeout.connect(self.poll_analysis); self.timer.start(100)
     def cancel_analysis(self):
         j=self.job
         if not j or j['mode']!='diagnose' or j['cancelled']:return
@@ -1178,7 +1212,7 @@ class App(QMainWindow):
         except Exception:
             self.say(traceback.format_exc()); self.status.setText('Error: check the log.');
             if j['mode'] == 'diagnose':
-                self.say(f"\n[Analysis failed] {os.path.basename(j['mod'])}. See the error above.\n")
+                self.say(f"\n[Analysis failed] {self._analysis_display_name(j['mod'])}. See the error above.\n")
                 if self.batch is None:
                     self.notify_analysis_completion()
             elif self.batch is None:
@@ -1200,12 +1234,13 @@ class App(QMainWindow):
         self.navigate72(1)  # Show Wardrobe after accepted analysis.
         c=res.get('_cache',{}); source=c.get('source','real'); seconds=c.get('seconds',0)
         labels={'real':'Real analysis','full_cache':'FULL CACHE','detection_cache':'DETECTION CACHE + new morphology','reclassified':'CACHED DETECTORS + new classification'}
-        label=labels.get(source,source); cached=source!='real'
+        labels['inventory_only']='Inventory only — classification unavailable'
+        label=labels.get(source,source); cached=source in ('full_cache','detection_cache','reclassified')
         status='Ready' if res.get('ready') else 'Incomplete — review parts'
-        self.cache_note.setText(label + (' — Analyze → Force analyze to rebuild.' if cached else ' — detection recalculated.')); self.cache_note.setStyleSheet('color:#2e9d70' if cached else 'color:#748ec7'); self.cache_note.show()
+        self.cache_note.setText(label + (' — Analyze → Force analyze to rebuild.' if cached else '' if source=='inventory_only' else ' — detection recalculated.')); self.cache_note.setStyleSheet('color:#2e9d70' if cached else 'color:#748ec7'); self.cache_note.show()
         self.status.setStyleSheet('color:#2e9d70' if cached else '')
         self.status.setText(f'{label} | {seconds:.2f} s | {status}'+(' | Analyze > Force analyze to rebuild' if cached else ''))
-        self.say(f'\n[Analysis finished] {os.path.basename(mod)}\n'
+        self.say(f'\n[Analysis finished] {self._analysis_display_name(mod)}\n'
                  f'{label} | Time: {seconds:.2f} s | {status}\n')
         if cached:
             self.say('Use Analyze → Force analyze to rebuild.\n')
@@ -1216,7 +1251,10 @@ class App(QMainWindow):
         if self.batch is None:
             self.notify_analysis_completion()
         else:
-            self.batch['sources'].append(source)
+            if self.batch.get('body_scope') is not None:
+                self.batch['body_scope']['results'].append(source)
+            else:
+                self.batch['sources'].append(source)
 
     def manage_library(self):
         if self.busy: return
@@ -1250,7 +1288,8 @@ class App(QMainWindow):
         if any(os.path.isfile(os.path.join(m,'Meshes',n)) for n in ('Position.buf','Position.buf.orig')):
             return True
         from wwmi_multibuffer import has_resource_candidates
-        return has_resource_candidates(m)
+        from mod_library_sources import has_recursive_geometry_source
+        return has_resource_candidates(m) or has_recursive_geometry_source(m)
     def analyze_library(self,force=False):
         self._stop_live()
         if self.busy:return
@@ -1260,6 +1299,16 @@ class App(QMainWindow):
     def next_library(self):
         b=self.batch
         if b is None:return
+        scope=b.get('body_scope')
+        if scope is not None:
+            if scope['pending']:
+                self._prepare_selected_body(scope['pending'].pop(0),force=b['force'])
+                return
+            results=scope['results']
+            self.say('[02D-B] Body analyses: %d/%d\n'%(len(results),scope['total']))
+            if len(results)==scope['total']:
+                b['sources'].append('real' if any(x not in ('full_cache','detection_cache','reclassified') for x in results) else 'full_cache')
+            b.pop('body_scope',None)
         while b['paths']:
             m=b['paths'].pop(0); b['index']+=1
             self.say(f"\n=== Mod {b['index']}/{b['total']}: {m} ===\n")
@@ -1273,7 +1322,8 @@ class App(QMainWindow):
         sources=self.batch.get("sources",[]) if self.batch else []
         total=self.batch.get('total',0) if self.batch else 0
         self.batch=None
-        if self.analyzed_mod:self.mod.set(self.analyzed_mod)
+        if self.analyzed_mod and self._body_source:self.mod.set(self._body_source)
+        elif self.analyzed_mod:self.mod.set(self.analyzed_mod)
         elif original:self.mod.set(original)
         msg='Library analysis cancelled.' if cancelled else 'Library analysis finished. Review the diagnostic log.'
         self.say('\n'+msg+'\n'); self.status.setText(msg); self._save_settings()
@@ -1283,6 +1333,8 @@ class App(QMainWindow):
                      f'Failed or skipped: {total-len(sources)}\n'
                      f'Real: {real}\nCached: {cached}\n')
             self.notify_analysis_completion()
+            if self._body_is_complex() and self.analysis:
+                self.viewer_mode.set('Current'); QTimer.singleShot(0,self.show_full_body)
     def analyze_saved(self):
         old=self.analysis; self.analysis=None
         try:self.analyze()
@@ -1380,6 +1432,7 @@ class App(QMainWindow):
         if self.busy:event.ignore();return
         if self.experiments.run:
             messagebox.showinfo('Experiments','Finish or cancel the experiment run before closing Thicc Tool.'); event.ignore(); return
+        if not self._save_body_morphology_safe(): event.ignore(); return
         self._stop_live(); self._save_settings(); self._closing=True
         if self._live_job:
             j=self._live_job; j["proc"].kill(); j["proc"].wait(); shutil.rmtree(j["work"],ignore_errors=True); self._live_job=None
@@ -1437,7 +1490,7 @@ class App(QMainWindow):
         if self.busy: return False
         folder=os.path.normpath(folder)
         if not self.valid_folder(folder):
-            messagebox.showwarning("Thicc Tool", "Select a valid WWMI mod folder containing Meshes/Position.buf or its original backup.")
+            messagebox.showwarning("Thicc Tool", "Select a WWMI mod folder containing geometry or enabled indexed-draw INIs.")
             return False
         self.mod.set(folder); self.navigate72(1); self.analyze()
         return True
@@ -1446,13 +1499,155 @@ class App(QMainWindow):
         if os.path.isdir(self.mod.get()):
             os.startfile(self.mod.get())
 
-    def _check_mod(self):
+    def _check_source(self):
         m = self.mod.get().strip()
         if not m or not self.valid_folder(m):
-            messagebox.showwarning("Thicc Tool", "This folder does not contain Meshes\\Position.buf.\n"
-                                   "Select the mod folder containing the INI and Meshes folder.")
+            messagebox.showwarning('Thicc Tool','Select a WWMI mod folder containing geometry or enabled indexed-draw INIs.')
             return None
-        return m
+        return str(Path(m).resolve())
+
+    def _active_model(self):
+        source=self.mod.get().strip()
+        if not source: return None
+        root=str(Path(source).resolve())
+        if root==self._body_source and self._body_catalog is not None:
+            return self._body_model
+        return root
+
+    def _body_is_complex(self):
+        return bool(self._body_catalog is not None and self._body_source==str(Path(self.mod.get()).resolve()) and not self._body_catalog['direct'])
+
+    def _check_mod(self):
+        if self._check_source() is None: return None
+        model=self._active_model()
+        if model is None:
+            messagebox.showinfo('Thicc Tool','Select and analyze a body in Wardrobe first.')
+        return model
+
+    def _analysis_display_name(self, model):
+        if self._body_is_complex() and model==self._body_model:
+            label=self.body_selector.currentText()
+            return Path(self._body_source).name+' — '+label
+        return Path(model).name
+
+    def _clear_body_view(self):
+        self._morphology_binding=None; self._morphology_loaded=None
+        self.morphology_group_notice.hide(); self.workspace_tabs.widget(1).setEnabled(True)
+        self.analysis=None; self.analyzed_mod=None; self.pending_mod=None
+        self.preview_positions=None; self._viewer_has_geometry=False
+        self._wardrobe_dirty=False; self.anatomy=set(); self.auto_lm={}
+        self.tree.setRowCount(0); self.cache_note.hide()
+        for field in self.lm.values(): field.set('')
+        if self.plot is not None:
+            self.plot.clear(); self.plot.render()
+
+    def _body_changed(self, index):
+        if self.busy or index<0 or not self._body_is_complex():return
+        key=self.body_selector.itemData(index)
+        if key==self._body_key:return
+        self._stop_live()
+        if not self._save_body_morphology_safe():
+            self.body_selector.blockSignals(True)
+            self.body_selector.setCurrentIndex(self.body_selector.findData(self._body_key))
+            self.body_selector.blockSignals(False)
+            return
+        if self._wardrobe_dirty and self.analysis and self.analyzed_mod==self._active_model():
+            try: self.write_cfg(self.analyzed_mod)
+            except (ValueError,OSError) as exc:
+                self.body_selector.blockSignals(True)
+                self.body_selector.setCurrentIndex(self.body_selector.findData(self._body_key))
+                self.body_selector.blockSignals(False)
+                messagebox.showerror('Wardrobe',str(exc)); return
+            self.say('[02D-B] Manual assignments saved for the previous body.\n')
+        # Refresh the inventory in case the source changed since selection.
+        self._discover_for_analysis(self._body_source,key,None,False)
+
+    def _discover_for_analysis(self, source, key, config, force):
+        from wwmi_body_analysis import catalog
+        if not self._save_body_morphology_safe():
+            return
+        self._operation_preflight('Discovering body resources…',lambda:catalog(source),
+            lambda data:self._catalog_ready(data,key,config,force),
+            lambda error:self._body_prepare_failed(error))
+
+    def _catalog_ready(self,data,key,config,force):
+        old_source=self._body_source
+        previous=self._body_catalog
+        if old_source==data['source'] and previous is not None and previous['direct']!=data['direct']:
+            # Do not apply settings from a differently named representation.
+            self._clear_body_view(); self._body_model=None; self._body_key=None; config=None
+        if old_source!=data['source']:
+            self._clear_body_view()
+            self._body_model=None; self._body_key=None
+        self._body_catalog=data; self._body_source=data['source']
+        inv=data['inventory']; bodies=inv['bodies']
+        for issue in inv['issues']: self.say('[02D-B] Discovery: '+issue+'\n')
+        self.body_selector.blockSignals(True)
+        self.body_selector.clear()
+        if data['direct']:
+            self.body_selector_row.hide(); self.body_notice.hide()
+            self._body_key=None; self._body_model=data['source']
+            self.body_selector.blockSignals(False)
+            self._analyze_model(self._body_model,force=force,config=config)
+            return
+        for i,b in enumerate(bodies,1):
+            label=b['ini']
+            if sum(other['ini']==b['ini'] for other in bodies)>1: label+=' · Body '+str(i)
+            if b['errors']: label+=' (unresolved resources)'
+            self.body_selector.addItem(label,b['body_key'])
+        self.body_selector_row.setVisible(len(bodies)>1)
+        self.body_selector.blockSignals(False)
+        self.say('[02D-B] Discovered %d bodies | %d morphology groups | %d shared physical buffers\n'%
+                 (len(bodies),len(inv['morphology_groups']),len(inv['shared_physical_buffers'])))
+        keys=[b['body_key'] for b in bodies]
+        if self.batch is not None:
+            self.batch['body_scope']={'total':len(keys),'pending':keys[1:],'results':[]}
+            key=keys[0]; config=None
+        elif key not in keys:
+            key=keys[0]; config=None
+        self._prepare_selected_body(key,force=force,config=config)
+
+    def _prepare_selected_body(self,key,force=False,config=None):
+        from wwmi_body_analysis import prepare_body, assert_current
+        from wwmi_body_input import select_body
+        data=self._body_catalog; body=select_body(data['inventory'],key)
+        if self._body_key!=key:
+            self._clear_body_view(); self._body_model=None
+        elif self._body_model is not None:
+            try: assert_current(self._body_model)
+            except (ValueError,OSError):
+                self._clear_body_view(); self._body_model=None
+        self._body_key=key
+        self.body_selector.blockSignals(True)
+        self.body_selector.setCurrentIndex(self.body_selector.findData(key))
+        self.body_selector.blockSignals(False)
+        group=next((g for g in data['inventory']['morphology_groups'] if key in g['body_keys']),None)
+        note='Body analysis only — physical morphology output is not enabled yet.'
+        if group and group['linked']:
+            note+=' Linked morphology settings: %d bodies share %d Position/Vector buffers.'%(len(group['members']),len(group['shared_physical_buffers']))
+        self.body_notice.setText(note); self.body_notice.show()
+        self.say('[02D-B] Preparing '+body['ini']+' | %d elements\n'%len(body['draws']))
+        self._operation_preflight('Preparing selected body…',lambda:prepare_body(data,key),
+            lambda prepared:self._body_prepared(prepared,force,config),
+            lambda error:self._body_prepare_failed(error,body))
+
+    def _body_prepared(self,prepared,force,config):
+        model,body=prepared; self._body_model=model
+        self._analyze_model(model,force=force,config=config)
+
+    def _body_prepare_failed(self,error,body=None):
+        self._clear_body_view(); self._body_model=None
+        if body is None:
+            self._body_catalog=None; self._body_source=None; self._body_key=None
+            self.body_selector_row.hide(); self.body_notice.hide()
+        else:
+            # Even unresolved resource bindings are listed rather than hidden.
+            # No editing or analysis is claimed until safe geometry exists.
+            for draw in body['draws']:
+                self.tree.insert('', 'end', text=draw['name'],values=('', 'Visible' if draw['visible'] else 'Hidden','Frozen','No','Resources unresolved','—','—','—'),tags=('frozen',))
+            self.body_notice.setText('Body input unavailable: '+error); self.body_notice.show()
+        if self.batch is None: messagebox.showerror('Thicc Tool',error)
+        else: QTimer.singleShot(0,self.next_library)
 
     def read_cfg(self, m):
         cfg = read_section(m, "thicc.json", {})
@@ -1544,13 +1739,49 @@ class App(QMainWindow):
         self._stop_live()
         self._live_changed()
 
+    def _capture_body_morphology(self):
+        from morphology_groups import morphology_values
+        active=self._morphology_values()
+        profiles={**self.engine_profiles,self.morph_engine.get():active}
+        return morphology_values({**active,'engine_profiles':profiles})
+
+    def _save_body_morphology(self):
+        binding=self._morphology_binding
+        if binding is None: return
+        from morphology_groups import save, edited_parameters
+        current=self._capture_body_morphology()
+        if current==self._morphology_loaded: return
+        if save(binding,edited_parameters(binding['parameters'],current)):
+            self.say('[02H] '+('Linked group' if binding['linked'] else 'Independent body')+' morphology settings saved.\n')
+        self._morphology_loaded=current
+
+    def _save_body_morphology_safe(self):
+        try:
+            self._save_body_morphology()
+            return True
+        except (ValueError,OSError,RuntimeError) as exc:
+            self.say('[02H] Settings not saved: '+str(exc)+'\n')
+            if messagebox.askyesno('Morphology settings',str(exc)+'\n\nDiscard unsaved morphology changes and continue? Existing saved data will be retained.'):
+                self._morphology_binding=None; self._morphology_loaded=None
+                return True
+            return False
+
     def write_cfg(self, m, dry=False, *, base=None):
         cfg = self.read_cfg(m) if base is None else dict(base)
         active=self._morphology_values()
         self.engine_profiles[self.morph_engine.get()]=active
-        cfg.update(active)
-        cfg["engine_profiles"]=dict(self.engine_profiles)
-        cfg.pop("waist_morphology",None)
+        binding=self._morphology_binding
+        owned=bool(self._body_is_complex() and m==self._active_model()) or bool(binding and os.path.abspath(m)==os.path.abspath(binding['model']))
+        if not owned:
+            cfg.update(active)
+            cfg["engine_profiles"]=dict(self.engine_profiles)
+            cfg.pop("waist_morphology",None)
+        elif not dry:
+            # For adapted inputs, parameter ownership is separate from the
+            # Wardrobe transaction. Refresh the body-local base after saving
+            # singleton settings, without copying a linked group into it.
+            self._save_body_morphology()
+            if base is None: cfg=self.read_cfg(m)
         if self.analysis and self.analyzed_mod == os.path.abspath(m):
             roles = {self.tree.item(i, "text"): ROLE_KEYS.get(self.tree.set(i, "role"),self._virtual_base_roles.get(self.tree.item(i,"text"),'garment'))
                      for i in self.tree.get_children() if self.tree.item(i,"text")!=FULL_BODY and self.tree.item(i,"text") not in self._virtual_parent}
@@ -1577,22 +1808,26 @@ class App(QMainWindow):
 
     def analyze(self, save_current=True, force=False):
         self._stop_live()
-        if self.busy:
-            return
-        m = self._check_mod()
-        if not m:
-            return
+        if self.busy:return
+        source=self._check_source()
+        if source is None:return
+        current=self._active_model()
+        key=self._body_key if source==self._body_source else None
         config=None
-        if not force and save_current and self.analysis and self.analyzed_mod == os.path.abspath(m):
-            try:
-                config=self.write_cfg(m,dry=True,base={})
-            except ValueError as e:
-                messagebox.showerror("Thicc Tool", str(e)); return
+        if not force and save_current and self.analysis and self.analyzed_mod==current:
+            try: config=self.write_cfg(current,dry=True,base={})
+            except ValueError as exc: messagebox.showerror('Thicc Tool',str(exc)); return
+        self._discover_for_analysis(source,key,config,force)
+
+    def _analyze_model(self,m,force=False,config=None):
         self.pending_mod = None
         def done(res):
             if not res:
                 return False
-            if force:
+            if self._body_is_complex():
+                from wwmi_body_analysis import assert_current, validate_result
+                assert_current(m); validate_result(m,res)
+            if force and res.get('_proposal'):
                 from detection_cache import accept_proposal
                 saved=self.read_cfg(m)
                 old_roles={n:r for k,r in (('skin','skin'),('freeze','frozen'),('move','garment')) for n in saved.get(k,[])}
@@ -1623,6 +1858,7 @@ class App(QMainWindow):
                 self.say('[Patch 071E] Proposal Publication Optimization completed.\n')
                 self.say('\n[Force analyze] Accepted configuration saved; analysis reused.\n')
             self.analysis = res
+            self._wardrobe_dirty=False
             self._viewer_has_geometry=False
             self.preview_positions=None
             self.analyzed_mod = os.path.abspath(m)
@@ -1636,7 +1872,7 @@ class App(QMainWindow):
                                  values=(res["cfg"].get("labels", {}).get(n, ""), "Visible" if res["draw_meta"][n]["visible"] else "Hidden", ROLES[role], "Yes" if n in self.anatomy else "No", reg or "-", "%.1f" % z0, "%.1f" % z1, nv),
                                  tags=(role,))
                 parent_row=self.tree.rowCount()-1
-                self.tree.item(parent_row,2).setToolTip("Click to show/hide immediately in the INI")
+                self.tree.item(parent_row,2).setToolTip("Visibility editing for prepared bodies is pending" if self._body_is_complex() else "Click to show/hide immediately in the INI")
                 self.refresh_role_tooltip(parent_row)
                 specs=res.get('subparts',{}).get(n,[])
                 if specs:
@@ -1657,16 +1893,45 @@ class App(QMainWindow):
                         else:self.anatomy.discard(key)
                     self._virtual_summary(n)
             self.say('[Patch 073] Lazy Wardrobe completed | rows=%d | islands deferred=%d\n'%(self.tree.rowCount(),len(self._virtual_parent)))
+            if self._body_is_complex():
+                self.say('[Patch 02D-B] Body Analyze & Wardrobe integration completed | %d physical elements\n'%len(res['parts']))
             cfg = res["cfg"]
+            self._morphology_binding=None; self._morphology_loaded=None
+            self.morphology_group_notice.hide(); self.workspace_tabs.widget(1).setEnabled(True)
+            morph_cfg=cfg
+            if self._body_is_complex():
+                from morphology_groups import load, effective_config
+                try:
+                    self._morphology_binding=load(self._body_source,self._body_catalog['inventory'],self._body_key,m,cfg)
+                    morph_cfg=effective_config(cfg,self._morphology_binding)
+                    for message in self._morphology_binding['messages']:
+                        self.say('[02H] '+message+'\n')
+                    if self._morphology_binding['linked']:
+                        keys=self._morphology_binding['identity']['body_keys']
+                        labels=[b['ini'] for b in self._body_catalog['inventory']['bodies'] if b['body_key'] in keys]
+                        self.morphology_group_notice.setText('Linked morphology settings: '+', '.join(labels)+'. Changes apply to the whole group; Wardrobe remains independent.')
+                        self.morphology_group_notice.show()
+                        self.say('[02H] Shared morphology configuration loaded; Wardrobe and anatomy remain independent.\n')
+                except (ValueError,OSError,RuntimeError) as exc:
+                    # Keep Wardrobe usable even if a group index is damaged.
+                    # Never overwrite or silently repair that index.
+                    self.say('[02H] Morphology settings unavailable: '+str(exc)+'\n')
+                    self.body_notice.setText(self.body_notice.text()+' Morphology settings unavailable: '+str(exc))
+                    self.morphology_group_notice.setText('Morphology settings unavailable: '+str(exc))
+                    self.morphology_group_notice.show()
+                    self.workspace_tabs.widget(1).setEnabled(False)
             self._engine_loading=True
             try:
-                self.engine_profiles=dict(cfg.get("engine_profiles",{}))
-                engine=cfg.get("morphology_engine","Legacy")
+                self.engine_profiles=dict(morph_cfg.get("engine_profiles",{}))
+                engine=morph_cfg.get("morphology_engine","Legacy")
                 if engine not in ("Legacy","Direct Section"): engine="Legacy"
                 self.morph_engine.set(engine); self.engine_tabs.setCurrentIndex(0 if engine=="Legacy" else 1)
-                self._load_morphology_values(active_profile(cfg,engine))
+                self._load_morphology_values(active_profile(morph_cfg,engine))
                 self.engine_profiles[engine]=self._morphology_values()
             finally: self._engine_loading=False
+            if self._morphology_binding is not None:
+                self._morphology_loaded=self._capture_body_morphology()
+                self.say('[Patch 02H] Morphology Group Linking completed.\n')
             over = cfg.get("landmarks", {})
             L = res["landmarks"]
             self.auto_lm = res.get("natural", L)
@@ -1711,7 +1976,7 @@ class App(QMainWindow):
     def toggle_visibility(self, rows=None):
         if self.busy or not self.analysis or not self.analyzed_mod:
             return
-        if os.path.abspath(self.mod.get()) != self.analyzed_mod:
+        if self._active_model() != self.analyzed_mod:
             messagebox.showwarning("Wardrobe", "Analyze this folder first.")
             return
         rows = [i for i in (self.tree.selection() if rows is None else rows)
@@ -1723,6 +1988,8 @@ class App(QMainWindow):
         physical = [i for i in rows if i not in children]
         # Commit real DrawIndexed changes first. A failed write must not alter
         # the table, virtual visibility, or report a successful operation.
+        if physical and self._body_is_complex():
+            return messagebox.showinfo('Wardrobe','Editing source INI visibility for prepared bodies is pending.')
         if physical and self.analysis.get('multibuffer'):
             return messagebox.showinfo('Wardrobe','Editing draw visibility is unavailable for multibuffer mods.')
         if physical:
@@ -1766,7 +2033,7 @@ class App(QMainWindow):
     def edit_label(self, row, col):
         self._stop_live()
         if self.busy or col != 1 or not self.analyzed_mod: return
-        if self.analyzed_mod != os.path.abspath(self.mod.get()): return
+        if self.analyzed_mod != self._active_model(): return
         if self.tree.item(row,"text")==FULL_BODY:return
         value, ok = QInputDialog.getText(self, "Label", "Custom name:", text=self.tree.set(row,"label"))
         if not ok: return
@@ -1779,12 +2046,13 @@ class App(QMainWindow):
 
     def set_role(self, role):
         self._stop_live()
-        if self.busy or self.analyzed_mod != os.path.abspath(self.mod.get()): return
+        if self.busy or not self.analysis or self.analyzed_mod != self._active_model(): return
         sel = [i for i in self.tree.selection() if self.tree.item(i,"text")!=FULL_BODY]
         if not sel:
             messagebox.showinfo("Thicc Tool", "Select one or more parts in the table.")
             return
         if self.analysis: self.analysis["ready"] = False
+        self._wardrobe_dirty=True
         affected=set()
         for i in sel:
             n=self.tree.item(i,'text')
@@ -1803,11 +2071,12 @@ class App(QMainWindow):
 
     def set_anatomy(self, include):
         self._stop_live()
-        if self.busy or self.analyzed_mod != os.path.abspath(self.mod.get()):
+        if self.busy or not self.analysis or self.analyzed_mod != self._active_model():
             return
         rows=[i for i in self.tree.selection() if self.tree.item(i,"text")!=FULL_BODY]
         if not rows:return
         if self.analysis: self.analysis["ready"] = False
+        self._wardrobe_dirty=True
         affected=set()
         for i in rows:
             n = self.tree.item(i, "text")
@@ -1842,7 +2111,7 @@ class App(QMainWindow):
             try:
                 self.write_cfg(m)
                 cfg = self.read_cfg(m)
-            except ValueError as e:
+            except (ValueError,OSError,RuntimeError) as e:
                 messagebox.showerror("Thicc Tool", str(e))
                 return
         write_section(m, "thicc.json", cfg)
@@ -1869,6 +2138,8 @@ class App(QMainWindow):
         if not m or not self.analysis or self.analyzed_mod!=os.path.abspath(m):
             return messagebox.showwarning('Configuration History','Analyze the mod first.')
         self._stop_live()
+        if self._body_is_complex():
+            return messagebox.showinfo('Configuration History','Body morphology history will be enabled with the coordinated output stage.')
         if self.analysis.get('multibuffer'):
             return messagebox.showinfo('Configuration History','Buffer history is unavailable for multibuffer mods.')
         from morphology_history_dialog import show_history
@@ -1881,6 +2152,8 @@ class App(QMainWindow):
         if not m or not self.analysis or self.analyzed_mod!=os.path.abspath(m):
             return messagebox.showwarning('Manage Buffers','Analyze the mod first.')
         self._stop_live()
+        if self._body_is_complex():
+            return messagebox.showinfo('Manage Buffers','Body morphology history will be enabled with the coordinated output stage.')
         if self.analysis.get('multibuffer'):
             return messagebox.showinfo('Manage Buffers','Buffer history is unavailable for multibuffer mods.')
         from morphology_history_dialog import show_buffers
@@ -1889,7 +2162,8 @@ class App(QMainWindow):
 
     def use_history_buffer(self, m, row, uid, operation):
         started=time.monotonic(); self._stop_live()
-        if self.busy or self.analyzed_mod!=os.path.abspath(m) or os.path.abspath(self.mod.get())!=os.path.abspath(m):
+        if self._body_is_complex(): raise ValueError('Prepared body export is not enabled yet.')
+        if self.busy or self.analyzed_mod!=os.path.abspath(m) or self._active_model()!=os.path.abspath(m):
             raise ValueError('Mod changed or application busy.')
         if not self.analysis or not self.analysis.get('ready'):
             raise ValueError('Analysis incomplete or Anatomy changed. Save/analyze first.')

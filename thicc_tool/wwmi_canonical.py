@@ -25,9 +25,9 @@ def default_environment(report, family, *, conflicts=None):
     return env
 
 
-def _default_states(report, metadata, family):
+def _default_states(report, metadata, family, *, environment=None):
     from anatomical_reconstruction import expression, tri, UNKNOWN
-    env = report.get('default_environment')
+    env = environment if environment is not None else report.get('default_environment')
     if env is None:
         env = default_environment(report, family)
     palettes = _palettes(report)
@@ -46,9 +46,51 @@ def _default_states(report, metadata, family):
     return result
 
 
-def canonical_ini(g, family):
+# Only a declared, namespaced scalar equality common to every authored live
+# draw can be used as an offline body selector. Never solve arbitrary runtime
+# predicates, internal outfit toggles or conflicting namespace declarations.
+_SELECTOR = re.compile(r"(\$\\[\w\\.]+)\s*==\s*(-?\d+(?:\.\d+)?)", re.I)
+
+
+def body_default_states(report, metadata, family):
+    """Return virtual states and evidence without changing the authored env."""
+    original = _default_states(report, metadata, family)
+    live = [name for name, d in metadata.items() if d['visible']]
+    if not live or any(original[n] != 'inactive' for n in live):
+        return original, {}
+    env = report.get('default_environment')
+    if env is None:
+        return original, {}
+    conflicts = set(report.get('namespace_conflicts', ()))
+    common = None
+    for name in live:
+        matches = set()
+        for guard in metadata[name]['conditions']:
+            m = _SELECTOR.fullmatch(guard.strip())
+            if m:
+                key, value = m[1].casefold(), float(m[2])
+                if key in env and key not in conflicts and env[key] != value:
+                    matches.add((key, value))
+        common = matches if common is None else common & matches
+    # Multiple possible selector changes are ambiguous; stay conservative.
+    if not common or len(common) != 1:
+        return original, {}
+    key, value = next(iter(common))
+    virtual = dict(env, **{key: value})
+    states = _default_states(report, metadata, family, environment=virtual)
+    if not any(states[n] == 'active' for n in live):
+        return original, {}
+    return states, {key: {'original': env[key], 'selected': value}}
+
+
+def canonical_ini(g, family, *, selected_body=False, activation=None):
     report = g.report
-    state = _default_states(report,g.metadata,family)
+    if selected_body:
+        state, changes = body_default_states(report, g.metadata, family)
+        if activation is not None:
+            activation.update(changes)
+    else:
+        state = _default_states(report,g.metadata,family)
     lines = ['; Canonical CPU geometry; the original INI remains authoritative.']
     for resource,filename,fmt,stride in (
         ('ResourcePositionBuffer','Position.buf','R32G32B32_FLOAT',12),
