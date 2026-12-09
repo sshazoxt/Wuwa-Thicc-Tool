@@ -261,12 +261,17 @@ def capture_generated(mod,row,gen,data):
     return deepcopy(entry)
 
 
-def capture_session(mod, row, gen, data, *, entry=None):
-    """Retain one verified canonical output pair in the common session cache."""
+def capture_session(mod, row, gen, data, *, entry=None, retain_models=None):
+    """Retain verified outputs for the active group, otherwise one result."""
     if _bytes_records(data) != gen['buffers']:
         raise ValueError('Generated session bytes do not match their manifest.')
     instance = storage.mod_cache_dir(mod)
-    _SESSION_RESULTS.clear()
+    if retain_models is None:
+        _SESSION_RESULTS.clear()
+    else:
+        keep={_session_key(storage.mod_cache_dir(model)) for model in retain_models}
+        for key in list(_SESSION_RESULTS):
+            if key not in keep: _SESSION_RESULTS.pop(key,None)
     _SESSION_RESULTS[_session_key(instance)] = {
         'entry': entry, 'row': deepcopy(row), 'generation': deepcopy(gen),
         'data': {name: bytes(data[name]) for name in FILES},

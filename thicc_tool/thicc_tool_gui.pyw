@@ -227,7 +227,7 @@ class App(QMainWindow):
         self.viewer_status=QLabel("3D engine: starting…"); self.viewer_status.setWordWrap(True); cl.addWidget(self.viewer_status)
         self.viewhost=QFrame(); self.viewhost.setObjectName("viewerHost"); self.viewlayout=QVBoxLayout(self.viewhost); self.viewlayout.setContentsMargins(0,0,0,0); self.placeholder=QLabel('Analyze a mod and select one or more parts.'); self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter); self.placeholder.setWordWrap(True); self.viewlayout.addWidget(self.placeholder,1); cl.addWidget(self.viewhost,1)
         row=QHBoxLayout(); cl.addLayout(row); button(row,'Front',lambda:self.camera('xz')); button(row,'Side',lambda:self.camera('yz')); button(row,'Perspective',lambda:self.camera('iso')); button(row,'Fit',lambda:self.camera('fit')); button(row,'Screenshot',self.viewer_screenshot).setToolTip('Save a high-resolution PNG of the current 3D view.')
-        right=QStackedWidget(); right.setObjectName("inspector"); self.workspace_tabs=right; split.addWidget(right); split.addWidget(center); right.addWidget(left); shape=QWidget(); shape.setObjectName("workspacePanel"); sh=QVBoxLayout(shape); sh.setContentsMargins(12,12,12,12); sh.setSpacing(8); scroll=QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame); scroll.setWidget(shape); right.addWidget(scroll); self.morph_engine=combo(['Legacy','Direct Section']); self.morph_engine.w.hide(); self.engine_tabs=QTabBar(); self.engine_tabs.addTab('Legacy'); self.engine_tabs.addTab('ADS'); sh.addWidget(self.engine_tabs); self.morphology_group_notice=QLabel(''); self.morphology_group_notice.setWordWrap(True); self.morphology_group_notice.hide(); sh.addWidget(self.morphology_group_notice); button(sh,'Configuration History',self.configuration_history); button(sh,'Manage Buffers',self.manage_buffers)
+        right=QStackedWidget(); right.setObjectName("inspector"); self.workspace_tabs=right; split.addWidget(right); split.addWidget(center); right.addWidget(left); shape=QWidget(); shape.setObjectName("workspacePanel"); sh=QVBoxLayout(shape); sh.setContentsMargins(12,12,12,12); sh.setSpacing(8); scroll=QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame); scroll.setWidget(shape); right.addWidget(scroll); self.morph_engine=combo(['Legacy','Direct Section']); self.morph_engine.w.hide(); self.engine_tabs=QTabBar(); self.engine_tabs.addTab('Legacy'); self.engine_tabs.addTab('ADS'); sh.addWidget(self.engine_tabs); self.morph_body_row=QWidget(); morph_body_layout=QHBoxLayout(self.morph_body_row); morph_body_layout.setContentsMargins(0,0,0,0); morph_body_layout.addWidget(QLabel('Body / variant')); self.morph_body_selector=FocusWheelCombo(); morph_body_layout.addWidget(self.morph_body_selector,1); self.morph_body_selector.currentIndexChanged.connect(self._morph_body_changed); self.morph_body_row.hide(); sh.addWidget(self.morph_body_row); self.morphology_group_notice=QLabel(''); self.morphology_group_notice.setWordWrap(True); self.morphology_group_notice.hide(); sh.addWidget(self.morphology_group_notice); button(sh,'Configuration History',self.configuration_history); button(sh,'Manage Buffers',self.manage_buffers)
         self.direct_warning=QWidget(); warning_layout=QHBoxLayout(self.direct_warning); warning_layout.setContentsMargins(0,0,0,0); warning_layout.setSpacing(8)
         warning_icon=QLabel(); warning_icon.setPixmap(self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning).pixmap(20,20)); warning_layout.addWidget(warning_icon,0,Qt.AlignmentFlag.AlignTop)
         warning_text=QLabel('ADS — adaptive Anny reference curves. Extreme settings may cause deformation or clipping.'); warning_text.setObjectName('warning'); warning_text.setWordWrap(True); warning_layout.addWidget(warning_text,1); sh.addWidget(self.direct_warning); self.direct_warning.hide()
@@ -386,7 +386,7 @@ class App(QMainWindow):
         if not self.analysis or not self.analysis.get('ready') or self.analyzed_mod!=self._active_model():
             self._live_dirty=False; self.live_status.setText('Analyze first'); return
         if self._body_is_complex():
-            self._live_dirty=False; self.live_status.setText('Body analysis only — linked morphology pending'); return
+            self._live_dirty=False; self.live_status.setText('Live Preview for prepared bodies is pending'); return
         if self.analysis.get('multibuffer'):
             self._live_dirty=False; self.live_status.setText('Use Preview for multibuffer geometry'); return
         try:
@@ -900,7 +900,7 @@ class App(QMainWindow):
         m=self._check_mod()
         if not m:return
         if self._body_is_complex():
-            return messagebox.showinfo('Morphology','Body analysis is available. Preview, Apply and Restore for prepared bodies require the shared-resource output coordinator.')
+            return self._run_body_output(mode,started)
         if mode in ('write','restore') and self.experiments.blocks_write(m):
             return messagebox.showwarning('Experiments','Close Live Belly Lab before writing the same mod.')
         config=None
@@ -1532,7 +1532,7 @@ class App(QMainWindow):
 
     def _clear_body_view(self):
         self._morphology_binding=None; self._morphology_loaded=None
-        self.morphology_group_notice.hide(); self.workspace_tabs.widget(1).setEnabled(True)
+        self.morphology_group_notice.hide(); self.morph_body_row.hide(); self.workspace_tabs.widget(1).setEnabled(True)
         self.analysis=None; self.analyzed_mod=None; self.pending_mod=None
         self.preview_positions=None; self._viewer_has_geometry=False
         self._wardrobe_dirty=False; self.anatomy=set(); self.auto_lm={}
@@ -1540,6 +1540,96 @@ class App(QMainWindow):
         for field in self.lm.values(): field.set('')
         if self.plot is not None:
             self.plot.clear(); self.plot.render()
+
+    def _refresh_morph_body_selector(self, states=None):
+        if not self._body_is_complex():
+            self.morph_body_row.hide(); return
+        bodies=self._body_catalog['inventory']['bodies']
+        if states is None:
+            from wwmi_body_output import readiness
+            states=readiness(self._body_catalog)
+        combo=self.morph_body_selector
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            for body in bodies:
+                key=body['body_key']; ready,reason=states.get(key,(False,'Not analyzed'))
+                if key==self._body_key and self.analysis and not self.analysis.get('ready'):
+                    ready=False; reason='Review in Wardrobe'
+                label=self.body_selector.itemText(self.body_selector.findData(key)) or body['ini']
+                combo.addItem(label+(' — Ready' if ready else ' — Review'),key)
+                item=combo.model().item(combo.count()-1)
+                item.setForeground(QColor('#28a745' if ready else '#e69532'))
+                item.setEnabled(ready); item.setSelectable(ready); item.setToolTip(reason)
+            idx=combo.findData(self._body_key)
+            combo.setCurrentIndex(idx if idx>=0 and combo.model().item(idx).isEnabled() else -1)
+            combo.setPlaceholderText('Select a ready body')
+            self.morph_body_row.setVisible(len(bodies)>1)
+        finally: combo.blockSignals(False)
+
+    def _morph_body_changed(self,index):
+        if self.busy or index<0 or not self._body_is_complex(): return
+        item=self.morph_body_selector.model().item(index)
+        if item is None or not item.isEnabled(): return
+        key=self.morph_body_selector.itemData(index)
+        if key==self._body_key: return
+        ward=self.body_selector.findData(key)
+        if ward>=0: self.body_selector.setCurrentIndex(ward)
+        if not self.busy: self._refresh_morph_body_selector()
+
+    def _run_body_output(self,mode,started):
+        from copy import deepcopy
+        from wwmi_body_output import run
+        from detection_cache import anatomy_settings
+        if mode in ('write','restore') and self.experiments.blocks_write(self._body_source):
+            return messagebox.showwarning('Experiments','Close Live Belly Lab before writing the same mod.')
+        try:
+            if mode!='restore':
+                if not self.analysis or not self.analysis.get('ready') or self._wardrobe_dirty or self._morphology_binding is None:
+                    raise ValueError('Review Wardrobe and use Save and analyze first.')
+                model=self._active_model()
+                saved=self.read_cfg(model)
+                candidate=self.write_cfg(model,dry=True)
+                # Measurement overrides are anatomical dependencies, not group sliders.
+                if anatomy_settings(candidate)['landmarks']!=anatomy_settings(saved)['landmarks']:
+                    raise ValueError('Anatomical assignments or measurements changed. Save and analyze first.')
+                self._save_body_morphology()
+            params=deepcopy(self._morphology_binding['parameters']) if self._morphology_binding else {}
+        except (ValueError,OSError,RuntimeError) as exc:
+            return messagebox.showwarning('Morphology',str(exc))
+        source,key=self._body_source,self._body_key
+        def work():
+            import io, contextlib
+            log=io.StringIO()
+            with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                try: result=run(source,key,mode,params); error=None
+                except (Exception,SystemExit) as exc:
+                    result=None; error=str(exc); traceback.print_exc()
+            return result,error,log.getvalue()
+        def complete(data):
+            result,error,log=data
+            if log: self.say(log)
+            if error is not None:
+                self.status.setText('Body output failed. Check the log.')
+                return messagebox.showerror('Morphology',error)
+            self._body_output_done(result,started)
+        self._operation_preflight({'dry':'Generating body preview…','write':'Generating linked bodies…','restore':'Restoring group…'}[mode],work,complete)
+
+    def _body_output_done(self,result,started):
+        mode=result['mode']
+        for warning in result.get('warnings',[]): self.say('[02J] Output committed; refresh warning: '+warning+'\n')
+        self.say('[Patch 02J] %s completed | %d bodies | %d physical buffers | %d changed.\n'%
+                 (mode,result['bodies'],result['physical'],result['changed']))
+        if mode=='dry':
+            self.preview_positions=result['positions']; self.viewer_mode.set('Comparison')
+            self.status.setText('Body Preview ready; game buffers unchanged.')
+            self.show_full_body(operation_started=started)
+        else:
+            self.preview_positions=None; self.viewer_mode.set('Current')
+            self.status.setText('Group applied. Press F10 in game.' if mode=='write' else 'Group original buffers restored.')
+            # Reprepare from verified physical originals after the transaction.
+            # Normal Analyze reuses the accepted context if its contract still matches.
+            self._discover_for_analysis(self._body_source,self._body_key,None,False)
 
     def _body_changed(self, index):
         if self.busy or index<0 or not self._body_is_complex():return
@@ -1585,7 +1675,7 @@ class App(QMainWindow):
         self.body_selector.blockSignals(True)
         self.body_selector.clear()
         if data['direct']:
-            self.body_selector_row.hide(); self.body_notice.hide()
+            self.body_selector_row.hide(); self.body_notice.hide(); self.morph_body_row.hide()
             self._body_key=None; self._body_model=data['source']
             self.body_selector.blockSignals(False)
             self._analyze_model(self._body_model,force=force,config=config)
@@ -1622,7 +1712,7 @@ class App(QMainWindow):
         self.body_selector.setCurrentIndex(self.body_selector.findData(key))
         self.body_selector.blockSignals(False)
         group=next((g for g in data['inventory']['morphology_groups'] if key in g['body_keys']),None)
-        note='Body analysis only — physical morphology output is not enabled yet.'
+        note='Body-specific analysis and morphology.'
         if group and group['linked']:
             note+=' Linked morphology settings: %d bodies share %d Position/Vector buffers.'%(len(group['members']),len(group['shared_physical_buffers']))
         self.body_notice.setText(note); self.body_notice.show()
@@ -1639,13 +1729,14 @@ class App(QMainWindow):
         self._clear_body_view(); self._body_model=None
         if body is None:
             self._body_catalog=None; self._body_source=None; self._body_key=None
-            self.body_selector_row.hide(); self.body_notice.hide()
+            self.body_selector_row.hide(); self.body_notice.hide(); self.morph_body_row.hide()
         else:
             # Even unresolved resource bindings are listed rather than hidden.
             # No editing or analysis is claimed until safe geometry exists.
             for draw in body['draws']:
                 self.tree.insert('', 'end', text=draw['name'],values=('', 'Visible' if draw['visible'] else 'Hidden','Frozen','No','Resources unresolved','—','—','—'),tags=('frozen',))
             self.body_notice.setText('Body input unavailable: '+error); self.body_notice.show()
+            self._refresh_morph_body_selector()
         if self.batch is None: messagebox.showerror('Thicc Tool',error)
         else: QTimer.singleShot(0,self.next_library)
 
@@ -1939,6 +2030,7 @@ class App(QMainWindow):
                 value = over.get(k, L.get(k))
                 self.lm[k].set(str(value) if value is not None else "")
             self.status.config(text="Analysis ready." if res.get("ready") else "Analysis incomplete: review parts and analyze again.")
+            self._refresh_morph_body_selector()
             self._stop_live()  # loading saved values is not a user edit
             if self.batch is None:
                 self.viewer_mode.set("Current"); QTimer.singleShot(0,self.show_full_body)
@@ -2053,6 +2145,7 @@ class App(QMainWindow):
             return
         if self.analysis: self.analysis["ready"] = False
         self._wardrobe_dirty=True
+        if self._body_is_complex(): self._refresh_morph_body_selector()
         affected=set()
         for i in sel:
             n=self.tree.item(i,'text')
@@ -2077,6 +2170,7 @@ class App(QMainWindow):
         if not rows:return
         if self.analysis: self.analysis["ready"] = False
         self._wardrobe_dirty=True
+        if self._body_is_complex(): self._refresh_morph_body_selector()
         affected=set()
         for i in rows:
             n = self.tree.item(i, "text")

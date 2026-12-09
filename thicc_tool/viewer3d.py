@@ -19,17 +19,22 @@ def geometry(mod,ini,names,original=False,mode=None,preview_positions=None,inclu
         return view(authored_ini, names, mode, preview_positions, include_ids)
     meta={}; draws=te.parse_draws(ini,metadata=meta)
     folder=os.path.join(mod,'Meshes'); path=os.path.join(folder,'Position.buf')
+    from wwmi_body_analysis import scope_for_model
+    prepared = scope_for_model(mod) is not None
     p=load_positions(path); o=None
+    if prepared and preview_positions is None and mode != 'Original':
+        from wwmi_body_output import current_positions
+        p=current_positions(mod)
     # Membership is always evaluated on the original, not the deformed mesh.
     original_path=path+'.orig'
-    source=load_positions(original_path) if os.path.isfile(original_path) else p
+    source=load_positions(path) if prepared else (load_positions(original_path) if os.path.isfile(original_path) else p)
     if source.shape!=p.shape: raise ValueError('Original and current buffers differ in size.')
     if preview_positions is not None:
         preview_positions=np.asarray(preview_positions)
         if preview_positions.shape!=p.shape or not np.isfinite(preview_positions).all(): raise ValueError('Invalid preview geometry.')
         p=preview_positions
     if mode in ('Original','Comparison','Displacement'):
-        if not os.path.isfile(original_path): raise ValueError('Position.buf.orig is missing; original geometry cannot be verified.')
+        if not prepared and not os.path.isfile(original_path): raise ValueError('Position.buf.orig is missing; original geometry cannot be verified.')
         o=source
     idx=np.fromfile(os.path.join(folder,'Index.buf'),dtype='<u4'); out=[]; groups={}
     children=[n for n in names if n not in draws]

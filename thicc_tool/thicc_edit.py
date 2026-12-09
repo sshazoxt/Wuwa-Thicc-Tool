@@ -910,7 +910,16 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     session(publish=not is_private(mod))
     M = os.path.join(mod, "Meshes")
     POS, VEC = os.path.join(M, "Position.buf"), os.path.join(M, "Vector.buf")
-    backup_originals(mod, required=mode in ("dry", "write"))
+    from wwmi_body_analysis import scope_for_model
+    prepared_body = scope_for_model(mod) is not None
+    if prepared_body:
+        if mode not in ("dry", "diagnose"):
+            raise ValueError("Prepared body physical writes require the group coordinator")
+        if mode == "dry":
+            from wwmi_body_output import canonical_originals
+            canonical_originals(mod)
+    else:
+        backup_originals(mod, required=mode in ("dry", "write"))
     if mode == "restore":
         if not all(os.path.isfile(f + ".orig") for f in (POS, VEC)):
             raise ValueError("Both original Position and Vector backups are required to Restore.")
@@ -920,7 +929,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
         return
     saved_cfg = read_section(mod, "thicc.json")
     cfg = json.loads(json.dumps(DEFAULT_CFG))
-    if saved_cfg is not None:
+    if saved_cfg is not None and not (prepared_body and config_override is not None):
         cfg.update(saved_cfg)
     if config_override is not None:
         import copy
@@ -1054,6 +1063,8 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     cached_context = (load_morphology_context(context_owner, persistent_key, N)
                       if persistent_key is not None and mode != 'diagnose' else None)
     from central_bone_axis import analyze as analyze_central_axis, attach as attach_central_axis, to_local, to_world, center_x
+    if prepared_body and mode == 'dry' and cached_context is None:
+        raise ValueError('Accepted body context is unavailable. Save and analyze first.')
     if cached_context is not None:
         physical_faces = dict(faces)
         DRAWS = {n:tuple(cached_context['draws'][n]) for n in cached_context['names']}
@@ -1549,7 +1560,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
             return diagnostic
         if warn:
             raise ValueError('Apply blocked: '+ '; '.join(warn))
-    if saved_cfg is None:
+    if saved_cfg is None and not prepared_body:
         out = dict(DEFAULT_CFG)
         out["_auto_skin"] = list(dict.fromkeys(child_parent[n] for n in SKIN))
         out["_auto_frozen"] = list(dict.fromkeys(child_parent[n] for n in auto_frozen))

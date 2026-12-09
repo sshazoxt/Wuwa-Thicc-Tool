@@ -183,7 +183,7 @@ def _output(result, expected):
     return {FILES[0]:p.tobytes(order='C'),FILES[1]:v.tobytes(order='C')}
 
 
-def save(mod, ini, cfg, defaults, presets, expected, result, console, operation):
+def save(mod, ini, cfg, defaults, presets, expected, result, console, operation, *, settings_valid=None, session_only=False, retain_models=None):
     """064D: retain worker output in memory, never auto-save a library entry."""
     if operation not in ('preview','apply') or storage.is_private(mod):
         raise ValueError('Invalid generation operation')
@@ -193,14 +193,16 @@ def save(mod, ini, cfg, defaults, presets, expected, result, console, operation)
     records={n:{'size':len(b),'sha256':hashlib.sha256(b).hexdigest()} for n,b in data.items()}
     directory=storage.mod_cache_dir(mod)
     params=history.parameters(cfg,defaults,presets)
-    saved_library = supports_saved_generations(expected)
+    saved_library = supports_saved_generations(expected) and not session_only
     from morphology_library import capture_generated, capture_session, remember_applied, tool_version, revalidate_generated
     with storage.lock(directory/'.mod.lock'):
         meta=storage.read_json(directory/'cache.json',{})
-        if meta.get('settings',{})!=cfg:
+        if settings_valid is None and meta.get('settings',{})!=cfg:
             raise ValueError('Settings changed during morphology; result not recorded')
         if operation=='apply' and saved_library and any(file_record(Path(mod)/'Meshes'/n)!=records[n] for n in FILES):
             raise ValueError('Applied buffer differs from generated output')
+    if settings_valid is not None and not settings_valid():
+        raise ValueError('Settings changed during morphology; result not recorded')
     stamp=storage.now(); uid=uuid4().hex
     row={'uid':uid,'name':'Session only (not saved)','engine':params['morphology_engine'],
          'configuration_hash':history.configuration_hash(params),'parameters':params}
@@ -211,7 +213,7 @@ def save(mod, ini, cfg, defaults, presets, expected, result, console, operation)
          'versions':expected['versions'],'settings_hash':expected['settings_hash'],
          'tool_version':tool_version(),'buffers':records,'console':str(console)}
     if not saved_library:
-        capture_session(mod, row, gen, data)
+        capture_session(mod, row, gen, data, retain_models=retain_models)
         print('[Buffers 064D] Canonical session result captured.', flush=True)
         return deepcopy(row), deepcopy(gen), False
     captured=capture_generated(mod,row,gen,data)
