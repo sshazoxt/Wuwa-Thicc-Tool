@@ -18,6 +18,16 @@ if __name__=='__main__':
             opts=AnalysisOptions(debug=args.debug,detection_mode=args.detection_mode,analysis_profile=args.analysis_profile)
             proposal=None if args.wardrobe is None else args.wardrobe=='automatic'
             result=diagnose_prepared(sys.argv[1],te.run,te.find_ini,force=args.force,automatic_proposal=proposal,options=opts)
+        elif mode=='body-output':
+            # Trusted, private IPC file made by the current GUI process. The
+            # existing session generation registry travels with the request;
+            # no second persistent generation cache is introduced.
+            from morphology_library import _SESSION_RESULTS
+            from wwmi_body_output import run
+            with open(sys.argv[4],'rb') as f: request=pickle.load(f)
+            _SESSION_RESULTS.update(request['session'])
+            body_result=run(sys.argv[1],request['key'],request['mode'],request['parameters'])
+            result={'body_result':body_result,'session':_SESSION_RESULTS}
         elif mode=='dry':
             # Optional reusable baseline for the GUI's Belly-only live requests.
             # Failure to prepare it must never prevent an ordinary Preview.

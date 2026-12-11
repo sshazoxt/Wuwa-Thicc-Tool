@@ -972,7 +972,7 @@ class App(QMainWindow):
             lambda: self._prepare_operation(m,mode,done,config),
             lambda data: self._finish_preflight(m,mode,done,force,operation_started,data))
 
-    def _operation_preflight(self,label,work,complete,failed=None):
+    def _operation_preflight(self,label,work,complete,failed=None,progress=None):
         from queue import Empty, SimpleQueue
         from threading import Thread
 
@@ -981,6 +981,16 @@ class App(QMainWindow):
         self.main.setEnabled(False)
         self.menuBar().setEnabled(False)
         responses=SimpleQueue()
+        begun=time.monotonic()
+
+        def drain_progress():
+            if progress is None: return
+            chunks=[]
+            # Bound work per GUI tick so a verbose engine cannot starve Qt.
+            for _ in range(64):
+                try: chunks.append(progress.get_nowait())
+                except Empty: break
+            if chunks: self.say(''.join(chunks))
 
         def prepare():
             try:
@@ -989,10 +999,18 @@ class App(QMainWindow):
                 responses.put((None,str(exc)))
 
         def poll():
+            drain_progress()
             try:
                 result,error=responses.get_nowait()
             except Empty:
-                QTimer.singleShot(16,poll)
+                if progress is not None:
+                    self.status.setText('%s  (%d s elapsed)'%(label,time.monotonic()-begun))
+                QTimer.singleShot(50 if progress is not None else 16,poll)
+                return
+            # Worker has exited, so the remaining progress is finite.
+            if progress is not None and not progress.empty():
+                responses.put((result,error))
+                QTimer.singleShot(0,poll)
                 return
             self.main.setEnabled(True)
             self.menuBar().setEnabled(True)
@@ -1579,50 +1597,91 @@ class App(QMainWindow):
 
     def _run_body_output(self,mode,started):
         from copy import deepcopy
-        from wwmi_body_output import run
+        from queue import SimpleQueue
         from detection_cache import anatomy_settings
+        from morphology_groups import save, edited_parameters
         if mode in ('write','restore') and self.experiments.blocks_write(self._body_source):
             return messagebox.showwarning('Experiments','Close Live Belly Lab before writing the same mod.')
         try:
+            binding=deepcopy(self._morphology_binding)
+            candidate=None; current=None
             if mode!='restore':
-                if not self.analysis or not self.analysis.get('ready') or self._wardrobe_dirty or self._morphology_binding is None:
+                if not self.analysis or not self.analysis.get('ready') or self._wardrobe_dirty or binding is None:
                     raise ValueError('Review Wardrobe and use Save and analyze first.')
                 model=self._active_model()
-                saved=self.read_cfg(model)
-                candidate=self.write_cfg(model,dry=True)
-                # Measurement overrides are anatomical dependencies, not group sliders.
-                if anatomy_settings(candidate)['landmarks']!=anatomy_settings(saved)['landmarks']:
-                    raise ValueError('Anatomical assignments or measurements changed. Save and analyze first.')
-                self._save_body_morphology()
-            params=deepcopy(self._morphology_binding['parameters']) if self._morphology_binding else {}
+                # Read widget state on the Qt thread, but no storage/locks here.
+                candidate=self.write_cfg(model,dry=True,base={})
+                current=self._capture_body_morphology()
         except (ValueError,OSError,RuntimeError) as exc:
             return messagebox.showwarning('Morphology',str(exc))
         source,key=self._body_source,self._body_key
+        loaded=deepcopy(self._morphology_loaded)
+        progress=SimpleQueue()
+        saved_binding=[]
         def work():
-            import io, contextlib
-            log=io.StringIO()
-            with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
-                try: result=run(source,key,mode,params); error=None
-                except (Exception,SystemExit) as exc:
-                    result=None; error=str(exc); traceback.print_exc()
-            return result,error,log.getvalue()
-        def complete(data):
-            result,error,log=data
-            if log: self.say(log)
-            if error is not None:
-                self.status.setText('Body output failed. Check the log.')
-                return messagebox.showerror('Morphology',error)
+            from morphology_library import _SESSION_RESULTS
+            if candidate is not None:
+                saved=read_section(model,'thicc.json',{}) or {}
+                # Preserve hidden measurement overrides that write_cfg normally
+                # carries over from its storage base.
+                candidate['landmarks']={**{k:v for k,v in saved.get('landmarks',{}).items()
+                                            if k not in dict(LANDMARKS)},**candidate['landmarks']}
+                if anatomy_settings(candidate)['landmarks']!=anatomy_settings(saved)['landmarks']:
+                    raise ValueError('Anatomical assignments or measurements changed. Save and analyze first.')
+                if current!=loaded and save(binding,edited_parameters(binding['parameters'],current)):
+                    progress.put('[02H] '+('Linked group' if binding['linked'] else 'Independent body')+' morphology settings saved.\n')
+                saved_binding.append(binding)
+            params=binding['parameters'] if binding else {}
+            # The normal worker process isolates CPU-heavy Python/GIL work from
+            # Qt. Use the same session registry and verified generation lookup.
+            exe=sys.executable
+            if os.path.basename(exe).lower()=='pythonw.exe':
+                exe=os.path.join(os.path.dirname(exe),'python.exe')
+            with tempfile.TemporaryDirectory(prefix='thicc-body-output-') as folder:
+                request=Path(folder)/'request.pkl'; result=Path(folder)/'result.pkl'; log=Path(folder)/'worker.log'
+                with request.open('wb') as stream:
+                    pickle.dump({'key':key,'mode':mode,'parameters':params,'session':_SESSION_RESULTS},stream)
+                decoder=codecs.getincrementaldecoder('utf-8')(errors='replace')
+                with log.open('wb') as stream:
+                    proc=subprocess.Popen([exe,'-u',os.path.join(HERE,'analysis_worker.py'),source,str(result),'body-output',str(request)],
+                        stdout=stream,stderr=subprocess.STDOUT,env={**os.environ,'PYTHONIOENCODING':'utf-8'},
+                        creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                tail=''
+                with log.open('rb') as stream:
+                    while True:
+                        finished=proc.poll() is not None
+                        chunk=decoder.decode(stream.read(),final=finished)
+                        if chunk:
+                            progress.put(chunk); tail=(tail+chunk)[-2500:]
+                        if finished: break
+                        time.sleep(.05)
+                if proc.returncode or not result.is_file():
+                    raise RuntimeError(tail.strip().splitlines()[-1] if tail.strip() else 'Body output worker failed.')
+                with result.open('rb') as stream: response=pickle.load(stream)
+                _SESSION_RESULTS.clear(); _SESSION_RESULTS.update(response['session'])
+                return response['body_result']
+        def sync_saved():
+            # Settings may already have committed even when geometry fails.
+            if saved_binding:
+                self._morphology_binding=saved_binding[-1]
+                self._morphology_loaded=current
+        def complete(result):
+            sync_saved()
             self._body_output_done(result,started)
-        self._operation_preflight({'dry':'Generating body preview…','write':'Generating linked bodies…','restore':'Restoring group…'}[mode],work,complete)
+        def failed(error):
+            sync_saved()
+            self.status.setText('Body output failed. Check the log.')
+            messagebox.showerror('Morphology',error)
+        self._operation_preflight({'dry':'Generating body preview…','write':'Generating linked bodies…','restore':'Restoring group…'}[mode],work,complete,failed,progress=progress)
 
     def _body_output_done(self,result,started):
         mode=result['mode']
         for warning in result.get('warnings',[]): self.say('[02J] Output committed; refresh warning: '+warning+'\n')
-        self.say('[Patch 02J] %s completed | %d bodies | %d physical buffers | %d changed.\n'%
+        self.say('[Patch 02J-B] %s completed | %d bodies | %d physical buffers | %d changed.\n'%
                  (mode,result['bodies'],result['physical'],result['changed']))
         if mode=='dry':
             self.preview_positions=result['positions']; self.viewer_mode.set('Comparison')
-            self.status.setText('Body Preview ready; game buffers unchanged.')
+            self.status.setText('Selected-body preview only; linked bodies need analysis.' if result.get('provisional') else 'Body Preview ready; game buffers unchanged.')
             self.show_full_body(operation_started=started)
         else:
             self.preview_positions=None; self.viewer_mode.set('Current')

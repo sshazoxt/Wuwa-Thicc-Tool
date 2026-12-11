@@ -29,6 +29,9 @@ class BodyOutputTests(unittest.TestCase):
         self.params={'amounts':{'hips':1}}
         mg.load(self.root,self.data['inventory'],self.keys['A'],self.models['A'],{})
         self.before=self.snapshot()
+        self.real_mobility=output._mobility
+        protection=patch.object(output,'_mobility',side_effect=lambda model,cfg,original:np.ones(len(original)))
+        protection.start(); self.addCleanup(protection.stop)
     def snapshot(self):
         return {str(p.relative_to(self.root)):p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
     def accepted(self,model):
@@ -40,17 +43,18 @@ class BodyOutputTests(unittest.TestCase):
     def test_preview_apply_restore(self):
         with patch.object(output,'accepted',side_effect=self.accepted), patch.object(output,'generate',side_effect=self.generate) as generator:
             p=output.run(self.root,self.keys['A'],'dry',self.params)
-            self.assertEqual(generator.call_count,1); self.assertEqual(p['bodies'],1)
+            self.assertEqual(generator.call_count,2); self.assertEqual(p['bodies'],2)
+            self.assertFalse(p['provisional'])
             self.assertEqual(self.snapshot(),self.before)
             a=output.run(self.root,self.keys['A'],'write',self.params)
             self.assertEqual(a['bodies'],2); self.assertEqual(a['physical'],2); self.assertEqual(a['changed'],1); self.assertEqual(a['warnings'],[])
-            self.assertEqual(generator.call_count,3)
+            self.assertEqual(generator.call_count,4)
             self.assertEqual((self.root/'Shared/Position.buf.orig').read_bytes(),self.before['Shared/Position.buf'])
             self.assertEqual((self.root/'Private/Position.buf').read_bytes(),self.before['Private/Position.buf'])
             np.testing.assert_allclose(output.current_positions(self.models['B']),p['positions'])
             r=output.run(self.root,self.keys['B'],'restore',{})
             self.assertEqual(r['changed'],1); self.assertEqual(r['warnings'],[])
-            self.assertEqual(generator.call_count,3)
+            self.assertEqual(generator.call_count,4)
             self.assertEqual((self.root/'Shared/Position.buf').read_bytes(),self.before['Shared/Position.buf'])
     def test_conflict_aborts_before_any_write(self):
         def conflict(model,cfg,valid,retain_models=None):
@@ -68,7 +72,8 @@ class BodyOutputTests(unittest.TestCase):
                 raise ValueError('Anatomy incomplete')
             return self.accepted(model)
         with patch.object(output,'accepted',side_effect=accepted),patch.object(output,'generate',side_effect=self.generate) as generator:
-            output.run(self.root,self.keys['A'],'dry',self.params)
+            preview=output.run(self.root,self.keys['A'],'dry',self.params)
+            self.assertTrue(preview['provisional']); self.assertEqual(preview['bodies'],1)
             with self.assertRaisesRegex(ValueError,'Anatomy incomplete'):
                 output.run(self.root,self.keys['A'],'write',self.params)
             self.assertEqual(generator.call_count,1)
@@ -79,6 +84,123 @@ class BodyOutputTests(unittest.TestCase):
             a=output.run(self.root,self.keys['C'],'write',self.params)
             self.assertEqual(a['bodies'],1); self.assertEqual(a['physical'],2)
             self.assertEqual((self.root/'Shared/Position.buf').read_bytes(),self.before['Shared/Position.buf'])
+    def test_consensus_same_from_either_selected_body(self):
+        def compatible(model,cfg,valid,retain_models=None):
+            data=self.generate(model,cfg,valid)
+            if cfg['skin']==['B']:
+                p=np.frombuffer(data['Position.buf'],dtype='<f4').copy(); p+=.5
+                data['Position.buf']=p.tobytes()
+            return data
+        with patch.object(output,'accepted',side_effect=self.accepted),patch.object(output,'generate',side_effect=compatible):
+            a=output.run(self.root,self.keys['A'],'dry',self.params)
+            b=output.run(self.root,self.keys['B'],'dry',self.params)
+            self.assertEqual(self.snapshot(),self.before)
+            original=np.frombuffer(self.before['Shared/Position.buf'],dtype='<f4').reshape(-1,3)
+            np.testing.assert_array_equal(a['positions'],original+.5)
+            np.testing.assert_array_equal(a['positions'],b['positions'])
+            output.run(self.root,self.keys['B'],'write',self.params)
+            np.testing.assert_array_equal(output.current_positions(self.models['A']),a['positions'])
+
+    def test_preview_apply_reuses_real_session_generation_lookup(self):
+        import thicc_edit as te
+        from morphology_library import _SESSION_RESULTS
+        _SESSION_RESULTS.clear(); self.addCleanup(_SESSION_RESULTS.clear)
+        def engine(model,mode,config_override):
+            self.assertEqual(mode,'dry')
+            data=self.generate(model,config_override,lambda:True)
+            return {'preview_positions':np.frombuffer(data['Position.buf'],dtype='<f4').reshape(-1,3),
+                    'generated_vectors':np.frombuffer(data['Vector.buf'],dtype='i1').reshape(-1,8)}
+        with patch.object(output,'accepted',side_effect=self.accepted),patch.object(te,'run',side_effect=engine) as deform:
+            p=output.run(self.root,self.keys['A'],'dry',self.params)
+            self.assertEqual(deform.call_count,2)
+            output.run(self.root,self.keys['B'],'write',self.params)
+            self.assertEqual(deform.call_count,2)
+            np.testing.assert_array_equal(output.current_positions(self.models['B']),p['positions'])
+
+    def test_disjoint_actual_draws_ignore_unreferenced_proposals(self):
+        n=7; original=np.arange(n*3,dtype='<f4').reshape(n,3)
+        vec=np.zeros((n,8),dtype='i1')
+        a=original+1; b=original-1
+        ma=np.array([True,True,True,False,False,False,False]); mb=np.array([False,False,False,True,True,True,False])
+        got,count=output._consensus('Position.buf',original,[(ma,a),(mb,b)])
+        self.assertEqual(count,0)
+        np.testing.assert_array_equal(got[:3],a[:3]); np.testing.assert_array_equal(got[3:6],b[3:6]); np.testing.assert_array_equal(got[6],original[6])
+        # Conflicting soft fields are solved; true protection is separate.
+        got,count=output._consensus('Position.buf',original,[(ma,a),(ma,b)])
+        np.testing.assert_array_equal(got,original); self.assertEqual(count,3)
+        got,count=output._consensus('Position.buf',original,[(ma,a),(ma,original)])
+        np.testing.assert_array_equal(got[:3],original[:3]+.5)
+        pin=np.zeros(n); free=np.ones(n)
+        got,count=output._consensus('Position.buf',original,[(ma,a),(ma,original)],mobility=[free,pin])
+        np.testing.assert_array_equal(got,original)
+        got,count=output._consensus('Position.buf',original,[(ma,a),(ma,a)],mobility=[free,pin])
+        np.testing.assert_array_equal(got,original)
+        got,count=output._consensus('Position.buf',original,[(ma,a),(ma,original+.5)],mobility=[free,free*.5])
+        np.testing.assert_array_equal(got[:3],original[:3]+.5)
+        va=vec.copy(); vb=vec.copy(); va[:,0]=127; vb[:,0]=100; vb[:,1]=50
+        va[:,4]=vb[:,4]=127; va[:,3]=vb[:,3]=-127
+        merged,changed=output._consensus('Vector.buf',vec,[(ma,va),(ma,vb)],vector=True)
+        self.assertEqual(changed,3); self.assertTrue((merged[:3,3]==-127).all())
+        self.assertTrue((merged[:3,1]>0).all()); self.assertTrue((merged[3:]==0).all())
+        vb[:,3]=127
+        with self.assertRaisesRegex(ValueError,'different vector metadata'):
+            output._consensus('Vector.buf',vec,[(ma,va),(ma,vb)],vector=True)
+
+    def test_stationary_body_preview_and_apply(self):
+        def stationary(model,cfg,valid,retain_models=None):
+            data=self.generate(model,cfg,valid)
+            if cfg['skin']==['B']:
+                data['Position.buf']=(Path(model)/'Meshes'/'Position.buf').read_bytes()
+            return data
+        with patch.object(output,'accepted',side_effect=self.accepted),patch.object(output,'generate',side_effect=stationary):
+            a=output.run(self.root,self.keys['A'],'dry',self.params)
+            b=output.run(self.root,self.keys['B'],'dry',self.params)
+            original=np.frombuffer(self.before['Shared/Position.buf'],dtype='<f4').reshape(-1,3)
+            np.testing.assert_array_equal(a['positions'],original+.125)
+            np.testing.assert_array_equal(a['positions'],b['positions'])
+            self.assertEqual(self.snapshot(),self.before)
+            output.run(self.root,self.keys['A'],'write',self.params)
+            np.testing.assert_array_equal(output.current_positions(self.models['B']),a['positions'])
+
+    def test_preflight_protection_before_generation(self):
+        events=[]
+        def protection(model,cfg,original):
+            events.append('protection')
+            return np.zeros(len(original)) if cfg['skin']==['B'] else np.ones(len(original))
+        def generate(model,cfg,valid,retain_models=None):
+            events.append('generation')
+            return self.generate(model,cfg,valid)
+        with patch.object(output,'accepted',side_effect=self.accepted),patch.object(output,'_mobility',side_effect=protection),patch.object(output,'generate',side_effect=generate):
+            result=output.run(self.root,self.keys['A'],'dry',self.params)
+        self.assertEqual(events,['protection','protection','generation','generation'])
+        np.testing.assert_array_equal(result['positions'],np.frombuffer(self.before['Shared/Position.buf'],dtype='<f4').reshape(-1,3))
+        self.assertEqual(self.snapshot(),self.before)
+
+    def test_accepted_protection_uses_frozen_arms_and_seams(self):
+        original=np.array([[0,0,0],[0,0,0],[1,0,0],[2,0,0],[3,0,0]],dtype='<f4')
+        context={'armw':np.array([0.,0.,.01,.005,0.]),'frozen':['fixed'],
+                 'faces':{'fixed':np.array([[0,0,0]])},'central_axis':np.empty((0,3)), 'height':100.}
+        with patch('morphology_context.normalized_key',return_value={}),patch('morphology_context.load',return_value=context):
+            mobility=self.real_mobility(self.models['A'],{'seam_guard':False},original)
+            np.testing.assert_array_equal(mobility[[0,1,2,4]],[0.,1.,0.,1.])
+            self.assertTrue(0<mobility[3]<1)
+            guarded=self.real_mobility(self.models['A'],{'seam_guard':True},original)
+            self.assertEqual(guarded[1],0.)
+            self.assertTrue(np.all(guarded<=mobility))
+
+    def test_new_reversal_blocks_shared_field(self):
+        original=np.array([[0,0,0],[1,0,0],[0,1,0]],dtype='<f4')
+        final=original.copy(); final[2,1]=-1
+        with self.assertRaisesRegex(ValueError,'reverse/collapse'):
+            output._validate_correction(self.models['A'],np.array([[0,1,2]]),original,original,final)
+
+    def test_missing_protection_context_blocks_before_generation(self):
+        with patch.object(output,'accepted',side_effect=self.accepted),patch.object(output,'_mobility',side_effect=ValueError('Accepted body context unavailable')),patch.object(output,'generate') as generate:
+            with self.assertRaisesRegex(ValueError,'context unavailable'):
+                output.run(self.root,self.keys['A'],'write',self.params)
+            generate.assert_not_called()
+        self.assertEqual(self.snapshot(),self.before)
+
     def test_source_change_blocks_apply(self):
         def changed(model,cfg,valid,retain_models=None):
             data=self.generate(model,cfg,valid)
