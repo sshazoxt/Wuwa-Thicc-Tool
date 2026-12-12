@@ -191,7 +191,9 @@ def save(binding, values):
         return False
     if binding['linked']:
         identity = binding['identity']; path = _record_path(identity)
+        require_output_owner(identity,binding['body_key'])
         with storage.lock(path.parent / '.settings.lock'):
+            require_output_owner(identity,binding['body_key'])
             record = _read(path, identity)
             if record is None or record['parameters'] != expected:
                 raise ValueError('Linked morphology settings changed elsewhere. Reopen the body before editing.')
@@ -207,3 +209,43 @@ def save(binding, values):
                                expected_settings=cfg, check_settings=True)
     binding['parameters'] = deepcopy(values)
     return True
+
+
+# 02J-G: durable output restriction, independent of anatomy and settings.
+# Serialized by the source output lock in wwmi_body_output.run. Readers see
+# either the old or the new atomic record; no analysis cache is rewritten.
+def fallback_owner(identity):
+    if len(identity['body_keys']) < 2:
+        return None
+    path = _record_path(identity).with_name('fallback.json')
+    record = storage.read_json(path, None)
+    if record is None:
+        return None
+    if record.get('identity') != identity or record.get('body_key') not in identity['body_keys']:
+        raise ValueError('Invalid single-state fallback record; Restore original required.')
+    return record['body_key']
+
+
+def restrict_output(identity, key):
+    if len(identity['body_keys']) < 2 or key not in identity['body_keys']:
+        raise ValueError('Invalid single-state fallback selection')
+    path=_record_path(identity).with_name('fallback.json')
+    with storage.lock(path.parent/'.settings.lock'):
+        owner = fallback_owner(identity)
+        if owner is not None and owner != key:
+            raise ValueError('Another body is restricted to morphological output. Restore original first.')
+        if owner is None:
+            storage.atomic_json(path,{'identity':identity,'body_key':key})
+
+
+def clear_output_restriction(identity):
+    path=_record_path(identity).with_name('fallback.json')
+    with storage.lock(path.parent/'.settings.lock'):
+        path.unlink(missing_ok=True)
+
+
+def require_output_owner(identity,key):
+    owner = fallback_owner(identity)
+    if owner is not None and owner != key:
+        raise ValueError('Morphological changes disabled for this state until Restore original. Shared elements may already be modified.')
+    return owner

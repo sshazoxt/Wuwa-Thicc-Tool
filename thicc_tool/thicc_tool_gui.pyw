@@ -307,7 +307,7 @@ class App(QMainWindow):
         for key,label,default in [('strength','Strength',0.35),('tolerance','Noise tolerance',0.20)]:
             spin=FocusWheelSpin(); spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus); spin.setRange(0,1); spin.setDecimals(2); spin.setSingleStep(.05); spin.setValue(default)
             rl.addRow(help_label(label,key)[0],spin); self.final_reg_controls[key]=Var(spin)
-        rl.addRow(help_label('Regularization help','regularization')[0]); advanced_layout.addWidget(self.final_reg_group); sh.addStretch(); actions=QWidget(); al=QHBoxLayout(actions); al.setContentsMargins(0,0,0,0); al.setSpacing(5); button(al,'Preview (no buffer writes)',self.preview); button(al,'Apply to mod',self.apply).setObjectName('primary'); button(al,'Restore original',self.restore);
+        rl.addRow(help_label('Regularization help','regularization')[0]); advanced_layout.addWidget(self.final_reg_group); sh.addStretch(); actions=QWidget(); al=QHBoxLayout(actions); al.setContentsMargins(0,0,0,0); al.setSpacing(5); self.body_preview_button=button(al,'Preview (no buffer writes)',self.preview); self.body_apply_button=button(al,'Apply to mod',self.apply); self.body_apply_button.setObjectName('primary'); button(al,'Restore original',self.restore);
         for b in actions.findChildren(QPushButton): b.setMinimumHeight(32); b.setStyleSheet('font-size: 12px; padding: 4px 6px;')
         measures=QDialog(self); measures.setWindowTitle('Measurements'); measures.resize(480,360); ml=QFormLayout(measures); self.measurements=measures; self.lm={}; button(wardrobe_header,'Measurements',measures.exec).setToolTip('View or edit the existing anatomical landmark measurements.')
         for k,t in LANDMARKS: self.lm[k]=Var(QLineEdit()); self.lm[k].w.setPlaceholderText('Automatic'); ml.addRow(t,self.lm[k].w)
@@ -391,7 +391,7 @@ class App(QMainWindow):
             self._live_dirty=False; self.live_status.setText('Use Preview for multibuffer geometry'); return
         try:
             from live_preview import signature
-            cfg=self.write_cfg(self.analyzed_mod,dry=True)
+            cfg=self._morphology_consumer_config(self.analyzed_mod)
             sig=signature(self.analyzed_mod,self.analysis['ini'],cfg.get('morphology_engine','Legacy'))
             work=tempfile.mkdtemp(prefix='thicc-live-'); request=Path(work,'request.json')
             request.write_text(json.dumps(cfg,ensure_ascii=False),encoding='utf-8')
@@ -908,7 +908,7 @@ class App(QMainWindow):
             if not self.analysis or self.analyzed_mod!=os.path.abspath(m):return messagebox.showwarning('Thicc Tool','Analyze the mod before continuing.')
             if not self.analysis.get('ready'):return messagebox.showwarning('Thicc Tool','Analysis incomplete or Anatomy changed. Review and save/analyze.\n\n'+'\n'.join(self.analysis.get('warnings',[])))
             try:
-                config=self.write_cfg(m,dry=True,base={})
+                config=self._morphology_consumer_config(m,base={})
             except ValueError as e:return messagebox.showerror('Thicc Tool',str(e))
         self.launch(m,mode,done,operation_started=started,config=config)
     def select_historical_generation(self,m,mode,cfg,expected):
@@ -1050,10 +1050,11 @@ class App(QMainWindow):
             cfg=self.read_cfg(m)
             if config is not None:
                 candidate={**cfg,**config}
-                landmark_names={k for k,_ in LANDMARKS}
-                candidate['landmarks']={
-                    **{k:v for k,v in cfg.get('landmarks',{}).items() if k not in landmark_names},
-                    **config['landmarks']}
+                if mode=='diagnose':
+                    landmark_names={k for k,_ in LANDMARKS}
+                    candidate['landmarks']={
+                        **{k:v for k,v in cfg.get('landmarks',{}).items() if k not in landmark_names},
+                        **config['landmarks']}
                 if not (mode=='diagnose' and self._body_is_complex()):
                     candidate.pop('waist_morphology',None)
                 if candidate!=cfg:
@@ -1551,6 +1552,7 @@ class App(QMainWindow):
     def _clear_body_view(self):
         self._morphology_binding=None; self._morphology_loaded=None
         self.morphology_group_notice.hide(); self.morph_body_row.hide(); self.workspace_tabs.widget(1).setEnabled(True)
+        self.body_preview_button.setEnabled(True); self.body_apply_button.setEnabled(True)
         self.analysis=None; self.analyzed_mod=None; self.pending_mod=None
         self.preview_positions=None; self._viewer_has_geometry=False
         self._wardrobe_dirty=False; self.anatomy=set(); self.auto_lm={}
@@ -1575,7 +1577,8 @@ class App(QMainWindow):
                 if key==self._body_key and self.analysis and not self.analysis.get('ready'):
                     ready=False; reason='Review in Wardrobe'
                 label=self.body_selector.itemText(self.body_selector.findData(key)) or body['ini']
-                combo.addItem(label+(' — Ready' if ready else ' — Review'),key)
+                locked=not ready and 'until Restore original' in reason
+                combo.addItem(label+(' — Ready' if ready else ' — Locked until Restore' if locked else ' — Review'),key)
                 item=combo.model().item(combo.count()-1)
                 item.setForeground(QColor('#28a745' if ready else '#e69532'))
                 item.setEnabled(ready); item.setSelectable(ready); item.setToolTip(reason)
@@ -1584,22 +1587,83 @@ class App(QMainWindow):
             combo.setPlaceholderText('Select a ready body')
             self.morph_body_row.setVisible(len(bodies)>1)
         finally: combo.blockSignals(False)
+        self._sync_output_restriction()
 
-    def _morph_body_changed(self,index):
+    def _sync_output_restriction(self):
+        from morphology_groups import fallback_owner
+        binding=self._morphology_binding
+        owner=None; blocked=False
+        if binding and binding['linked']:
+            try:
+                owner=fallback_owner(binding['identity'])
+            except (ValueError,OSError,RuntimeError) as exc:
+                blocked=True
+                self.morphology_group_notice.setText(str(exc)); self.morphology_group_notice.show()
+            else:
+                blocked=owner is not None and owner!=self._body_key
+                labels=[b['ini'] for b in self._body_catalog['inventory']['bodies'] if b['body_key'] in binding['identity']['body_keys']]
+                if owner is None:
+                    notice='Linked morphology settings: '+', '.join(labels)+'. Changes apply to the whole group; Wardrobe remains independent.'
+                else:
+                    name=next(b['ini'] for b in self._body_catalog['inventory']['bodies'] if b['body_key']==owner)
+                    notice='Single-state fallback: '+name+'. Other linked states are locked until Restore original. Shared elements may be modified in those states.'
+                self.morphology_group_notice.setText(notice); self.morphology_group_notice.show()
+        self.body_preview_button.setEnabled(not blocked)
+        self.body_apply_button.setEnabled(not blocked)
+
+    def _morph_body_changed(self,index,*,on_selected=None):
         if self.busy or index<0 or not self._body_is_complex(): return
         item=self.morph_body_selector.model().item(index)
         if item is None or not item.isEnabled(): return
         key=self.morph_body_selector.itemData(index)
         if key==self._body_key: return
-        ward=self.body_selector.findData(key)
-        if ward>=0: self.body_selector.setCurrentIndex(ward)
-        if not self.busy: self._refresh_morph_body_selector()
+        # Morphology selects an already accepted body by its stable identity.
+        # Never dispatch the Wardrobe selector or the Analyze lifecycle.
+        def restore_selector():
+            previous=self.morph_body_selector.blockSignals(True)
+            try: self.morph_body_selector.setCurrentIndex(self.morph_body_selector.findData(self._body_key))
+            finally: self.morph_body_selector.blockSignals(previous)
+        if self._wardrobe_dirty:
+            restore_selector()
+            return messagebox.showwarning('Morphology','Save and analyze pending Wardrobe assignments before changing body.')
+        self._stop_live()
+        if not self._save_body_morphology_safe():
+            restore_selector(); return
+        source=self._body_source; inventory=self._body_catalog['inventory']
+        started=time.monotonic()
+        def work():
+            from morphology_body_selection import load_cached_body
+            return load_cached_body(source,inventory,key)
+        def complete(data):
+            model,res,binding,console=data
+            # One active body is still shared by Preview/Apply and the viewer.
+            # The Wardrobe control reflects it silently, not as an input event.
+            self._body_key=key; self._body_model=model; self.pending_mod=None
+            blocked=self.body_selector.blockSignals(True)
+            try: self.body_selector.setCurrentIndex(self.body_selector.findData(key))
+            finally: self.body_selector.blockSignals(blocked)
+            self.log.clear()
+            self.say('[02D-D] Morphology body: '+self._analysis_display_name(model)+' | accepted cache only\n')
+            self.say('===== BEGIN CACHED ANALYSIS OUTPUT (historical) =====\n'+console.rstrip('\n')+'\n===== END CACHED ANALYSIS OUTPUT =====\n')
+            if on_selected is None:
+                self._present_body_analysis(model,res,body_switch=True,body_binding=binding)
+            else:
+                self._present_body_analysis(model,res,body_switch=True,body_binding=binding,render_view=False)
+            self.cache_note.setText('FULL CACHE — accepted body context.'); self.cache_note.setStyleSheet('color:#2e9d70'); self.cache_note.show()
+            self.status.setText('Body ready | FULL CACHE')
+            self.say('[Patch 02D-D] Morphology Body Pointer completed | cache + presentation %.3f s | no Analyze\n'%(time.monotonic()-started))
+            if on_selected is not None: on_selected()
+        def failed(error):
+            restore_selector()
+            self.status.setText('Body selection unavailable; previous body retained.')
+            messagebox.showwarning('Morphology',error)
+        self._operation_preflight('Loading accepted body context…',work,complete,failed)
 
-    def _run_body_output(self,mode,started):
+    def _run_body_output(self,mode,started,*,fallback_key=None):
         from copy import deepcopy
         from queue import SimpleQueue
         from detection_cache import anatomy_settings
-        from morphology_groups import save, edited_parameters
+        from morphology_groups import save, edited_parameters, require_output_owner
         if mode in ('write','restore') and self.experiments.blocks_write(self._body_source):
             return messagebox.showwarning('Experiments','Close Live Belly Lab before writing the same mod.')
         try:
@@ -1608,6 +1672,7 @@ class App(QMainWindow):
             if mode!='restore':
                 if not self.analysis or not self.analysis.get('ready') or self._wardrobe_dirty or binding is None:
                     raise ValueError('Review Wardrobe and use Save and analyze first.')
+                require_output_owner(binding['identity'],self._body_key)
                 model=self._active_model()
                 # Read widget state on the Qt thread, but no storage/locks here.
                 candidate=self.write_cfg(model,dry=True,base={})
@@ -1615,6 +1680,7 @@ class App(QMainWindow):
         except (ValueError,OSError,RuntimeError) as exc:
             return messagebox.showwarning('Morphology',str(exc))
         source,key=self._body_source,self._body_key
+        known_catalog=self._body_catalog
         loaded=deepcopy(self._morphology_loaded)
         progress=SimpleQueue()
         saved_binding=[]
@@ -1640,7 +1706,7 @@ class App(QMainWindow):
             with tempfile.TemporaryDirectory(prefix='thicc-body-output-') as folder:
                 request=Path(folder)/'request.pkl'; result=Path(folder)/'result.pkl'; log=Path(folder)/'worker.log'
                 with request.open('wb') as stream:
-                    pickle.dump({'key':key,'mode':mode,'parameters':params,'session':_SESSION_RESULTS},stream)
+                    pickle.dump({'key':key,'mode':mode,'parameters':params,'session':{} if mode=='restore' else _SESSION_RESULTS,'known_catalog':known_catalog,'fallback_key':fallback_key},stream)
                 decoder=codecs.getincrementaldecoder('utf-8')(errors='replace')
                 with log.open('wb') as stream:
                     proc=subprocess.Popen([exe,'-u',os.path.join(HERE,'analysis_worker.py'),source,str(result),'body-output',str(request)],
@@ -1658,7 +1724,9 @@ class App(QMainWindow):
                 if proc.returncode or not result.is_file():
                     raise RuntimeError(tail.strip().splitlines()[-1] if tail.strip() else 'Body output worker failed.')
                 with result.open('rb') as stream: response=pickle.load(stream)
-                _SESSION_RESULTS.clear(); _SESSION_RESULTS.update(response['session'])
+                # Restore neither consumes nor changes generated session results.
+                if mode!='restore':
+                    _SESSION_RESULTS.clear(); _SESSION_RESULTS.update(response['session'])
                 return response['body_result']
         def sync_saved():
             # Settings may already have committed even when geometry fails.
@@ -1670,25 +1738,60 @@ class App(QMainWindow):
             self._body_output_done(result,started)
         def failed(error):
             sync_saved()
+            if fallback_key is not None: self._refresh_morph_body_selector()
             self.status.setText('Body output failed. Check the log.')
             messagebox.showerror('Morphology',error)
         self._operation_preflight({'dry':'Generating body preview…','write':'Generating linked bodies…','restore':'Restoring group…'}[mode],work,complete,failed,progress=progress)
 
+    def _choose_body_fallback(self,result):
+        choices=result['choices']
+        labels=[self.body_selector.itemText(self.body_selector.findData(k)) or ini for k,ini in choices]
+        # Include the INI when labels coincide, so each choice is unambiguous.
+        labels=[label if labels.count(label)==1 else label+' — '+ini for label,(_,ini) in zip(labels,choices)]
+        default=next((i for i,(k,_) in enumerate(choices) if k==self._body_key),0)
+        text=('The linked states could not be deformed together. No game buffers were installed.\n\n'
+              +result['error']+'\n\nSelect one state to retry. The other linked states will be disabled for morphology until Restore original. '
+              'Shared elements may still change in those states. Cancel to leave the group unchanged.')
+        label,ok=QInputDialog.getItem(self,'Linked morphology — single-state fallback',text,labels,default,False)
+        if not ok:
+            self.status.setText('Unified generation failed; no fallback selected.')
+            return
+        key=choices[labels.index(label)][0]
+        def retry(): self._run_body_output(result['mode'],time.monotonic(),fallback_key=key)
+        if key==self._body_key:
+            retry(); return
+        combo=self.morph_body_selector; index=combo.findData(key)
+        if index<0 or not combo.model().item(index).isEnabled():
+            return messagebox.showwarning('Morphology','The chosen state is unavailable. Review its accepted cache.')
+        blocked=combo.blockSignals(True)
+        try: combo.setCurrentIndex(index)
+        finally: combo.blockSignals(blocked)
+        self._morph_body_changed(index,on_selected=retry)
+
     def _body_output_done(self,result,started):
         mode=result['mode']
+        if result.get('fallback_required'):
+            self._choose_body_fallback(result)
+            return
+        if result.get('fallback_owner') or result.get('fallback_unlocked'):
+            self._refresh_morph_body_selector()
         for warning in result.get('warnings',[]): self.say('[02J] Output committed; refresh warning: '+warning+'\n')
         self.say('[Patch 02J-B] %s completed | %d bodies | %d physical buffers | %d changed.\n'%
                  (mode,result['bodies'],result['physical'],result['changed']))
         if mode=='dry':
             self.preview_positions=result['positions']; self.viewer_mode.set('Comparison')
-            self.status.setText('Selected-body preview only; linked bodies need analysis.' if result.get('provisional') else 'Body Preview ready; game buffers unchanged.')
+            self.status.setText('Single-state Preview ready; other linked states locked.' if result.get('fallback_owner') else 'Selected-body preview only; linked bodies need analysis.' if result.get('provisional') else 'Body Preview ready; game buffers unchanged.')
+            self.show_full_body(operation_started=started)
+        elif mode=='restore':
+            self.preview_positions=None
+            self.viewer_mode.set('Current')
+            self.status.setText('Group original buffers restored.')
             self.show_full_body(operation_started=started)
         else:
             self.preview_positions=None; self.viewer_mode.set('Current')
-            self.status.setText('Group applied. Press F10 in game.' if mode=='write' else 'Group original buffers restored.')
-            # Reprepare from verified physical originals after the transaction.
-            # Normal Analyze reuses the accepted context if its contract still matches.
-            self._discover_for_analysis(self._body_source,self._body_key,None,False)
+            self.status.setText('Group applied. Press F10 in game.')
+            self.say('[Patch 02J-H] Morphology output completed | existing context retained; no Analyze\n')
+            self.show_full_body(operation_started=started)
 
     def _body_changed(self, index):
         if self.busy or index<0 or not self._body_is_complex():return
@@ -1916,6 +2019,18 @@ class App(QMainWindow):
                 return True
             return False
 
+    def _morphology_consumer_config(self,m,*,base=None):
+        # Read the accepted settings; only overlay controls owned by Morphology.
+        # Wardrobe assignments and Measurements are inputs from Analyze, not
+        # settings to reconstruct from the presentation table during output.
+        cfg=self.read_cfg(m) if base is None else dict(base)
+        active=self._morphology_values()
+        self.engine_profiles[self.morph_engine.get()]=active
+        cfg.update(active)
+        cfg['engine_profiles']=dict(self.engine_profiles)
+        cfg.pop('waist_morphology',None)
+        return cfg
+
     def write_cfg(self, m, dry=False, *, base=None):
         cfg = self.read_cfg(m) if base is None else dict(base)
         active=self._morphology_values()
@@ -2007,94 +2122,101 @@ class App(QMainWindow):
                     if proposal_output.getvalue(): self.say(proposal_output.getvalue())
                 self.say('[Patch 071E] Proposal Publication Optimization completed.\n')
                 self.say('\n[Force analyze] Accepted configuration saved; analysis reused.\n')
-            self.analysis = res
-            self._wardrobe_dirty=False
-            self._viewer_has_geometry=False
-            self.preview_positions=None
-            self.analyzed_mod = os.path.abspath(m)
-            self.anatomy = set(res["cfg"].get("anatomy", []))
-            self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(res.get('split_parents',[])); self._virtual_hidden=set(); self._virtual_base_roles={}; self._virtual_specs={}; self._virtual_roles={}; self._virtual_labels=dict(res['cfg'].get('labels',{}))
-            self.tree.delete(*self.tree.get_children())
-            self.tree.insert('', 'end', text=FULL_BODY, values=('Default INI assembly','Virtual','View only','—','—','—','—','—'),tags=('frozen',))
-            self.tree.item(0,0).setToolTip('Read-only assembled default configuration; not saved as a real part.')
-            for n, role, z0, z1, nv, reg in res["parts"]:
-                self.tree.insert("", "end", text=n,
-                                 values=(res["cfg"].get("labels", {}).get(n, ""), "Visible" if res["draw_meta"][n]["visible"] else "Hidden", ROLES[role], "Yes" if n in self.anatomy else "No", reg or "-", "%.1f" % z0, "%.1f" % z1, nv),
-                                 tags=(role,))
-                parent_row=self.tree.rowCount()-1
-                self.tree.item(parent_row,2).setToolTip("Visibility editing for prepared bodies is pending" if self._body_is_complex() else "Click to show/hide immediately in the INI")
-                self.refresh_role_tooltip(parent_row)
-                specs=res.get('subparts',{}).get(n,[])
-                if specs:
-                    self._virtual_base_roles[n]=role
-                    self._virtual_groups[n]=[c['id'] for c in specs]
-                    button = QToolButton()
-                    button.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-                    button.setStyleSheet('padding: 0px;')
-                    button.setText('⋯')
-                    button.setToolTip('Expand virtual subparts')
-                    button.clicked.connect(lambda checked=False, parent=n: self._virtual_expand(parent))
-                    self.tree.setCellWidget(parent_row, 9, button)
-                    self._virtual_specs[n]=specs
-                    for c in specs:
-                        key=c['id']; self._virtual_parent[key]=n
-                        self._virtual_roles[key]=c['role']
-                        if c['anatomy']:self.anatomy.add(key)
-                        else:self.anatomy.discard(key)
-                    self._virtual_summary(n)
-            self.say('[Patch 073] Lazy Wardrobe completed | rows=%d | islands deferred=%d\n'%(self.tree.rowCount(),len(self._virtual_parent)))
-            if self._body_is_complex():
-                self.say('[Patch 02D-B] Body Analyze & Wardrobe integration completed | %d physical elements\n'%len(res['parts']))
-            cfg = res["cfg"]
-            self._morphology_binding=None; self._morphology_loaded=None
-            self.morphology_group_notice.hide(); self.workspace_tabs.widget(1).setEnabled(True)
-            morph_cfg=cfg
-            if self._body_is_complex():
-                from morphology_groups import load, effective_config
-                try:
-                    self._morphology_binding=load(self._body_source,self._body_catalog['inventory'],self._body_key,m,cfg)
-                    morph_cfg=effective_config(cfg,self._morphology_binding)
-                    for message in self._morphology_binding['messages']:
-                        self.say('[02H] '+message+'\n')
-                    if self._morphology_binding['linked']:
-                        keys=self._morphology_binding['identity']['body_keys']
-                        labels=[b['ini'] for b in self._body_catalog['inventory']['bodies'] if b['body_key'] in keys]
-                        self.morphology_group_notice.setText('Linked morphology settings: '+', '.join(labels)+'. Changes apply to the whole group; Wardrobe remains independent.')
-                        self.morphology_group_notice.show()
-                        self.say('[02H] Shared morphology configuration loaded; Wardrobe and anatomy remain independent.\n')
-                except (ValueError,OSError,RuntimeError) as exc:
-                    # Keep Wardrobe usable even if a group index is damaged.
-                    # Never overwrite or silently repair that index.
-                    self.say('[02H] Morphology settings unavailable: '+str(exc)+'\n')
-                    self.body_notice.setText(self.body_notice.text()+' Morphology settings unavailable: '+str(exc))
-                    self.morphology_group_notice.setText('Morphology settings unavailable: '+str(exc))
-                    self.morphology_group_notice.show()
-                    self.workspace_tabs.widget(1).setEnabled(False)
-            self._engine_loading=True
-            try:
-                self.engine_profiles=dict(morph_cfg.get("engine_profiles",{}))
-                engine=morph_cfg.get("morphology_engine","Legacy")
-                if engine not in ("Legacy","Direct Section"): engine="Legacy"
-                self.morph_engine.set(engine); self.engine_tabs.setCurrentIndex(0 if engine=="Legacy" else 1)
-                self._load_morphology_values(active_profile(morph_cfg,engine))
-                self.engine_profiles[engine]=self._morphology_values()
-            finally: self._engine_loading=False
-            if self._morphology_binding is not None:
-                self._morphology_loaded=self._capture_body_morphology()
-                self.say('[Patch 02H] Morphology Group Linking completed.\n')
-            over = cfg.get("landmarks", {})
-            L = res["landmarks"]
-            self.auto_lm = res.get("natural", L)
-            for k, _ in LANDMARKS:
-                value = over.get(k, L.get(k))
-                self.lm[k].set(str(value) if value is not None else "")
-            self.status.config(text="Analysis ready." if res.get("ready") else "Analysis incomplete: review parts and analyze again.")
-            self._refresh_morph_body_selector()
-            self._stop_live()  # loading saved values is not a user edit
-            if self.batch is None:
-                self.viewer_mode.set("Current"); QTimer.singleShot(0,self.show_full_body)
-            return True
+            return self._present_body_analysis(m,res)
         self.start_analysis(m, done, force=force, config=config)
+
+    def _present_body_analysis(self,m,res,*,body_switch=False,body_binding=None,render_view=True):
+        """Adopt accepted data; rendering is shared, analysis/navigation is not."""
+        if body_switch and self.plot is not None:
+            self.plot.clear(); self.plot.render()
+        self.analysis = res
+        self._wardrobe_dirty=False
+        self._viewer_has_geometry=False
+        self.preview_positions=None
+        self.analyzed_mod = os.path.abspath(m)
+        self.anatomy = set(res["cfg"].get("anatomy", []))
+        self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(res.get('split_parents',[])); self._virtual_hidden=set(); self._virtual_base_roles={}; self._virtual_specs={}; self._virtual_roles={}; self._virtual_labels=dict(res['cfg'].get('labels',{}))
+        self.tree.delete(*self.tree.get_children())
+        self.tree.insert('', 'end', text=FULL_BODY, values=('Default INI assembly','Virtual','View only','—','—','—','—','—'),tags=('frozen',))
+        self.tree.item(0,0).setToolTip('Read-only assembled default configuration; not saved as a real part.')
+        for n, role, z0, z1, nv, reg in res["parts"]:
+            self.tree.insert("", "end", text=n,
+                             values=(res["cfg"].get("labels", {}).get(n, ""), "Visible" if res["draw_meta"][n]["visible"] else "Hidden", ROLES[role], "Yes" if n in self.anatomy else "No", reg or "-", "%.1f" % z0, "%.1f" % z1, nv),
+                             tags=(role,))
+            parent_row=self.tree.rowCount()-1
+            self.tree.item(parent_row,2).setToolTip("Visibility editing for prepared bodies is pending" if self._body_is_complex() else "Click to show/hide immediately in the INI")
+            self.refresh_role_tooltip(parent_row)
+            specs=res.get('subparts',{}).get(n,[])
+            if specs:
+                self._virtual_base_roles[n]=role
+                self._virtual_groups[n]=[c['id'] for c in specs]
+                button = QToolButton()
+                button.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+                button.setStyleSheet('padding: 0px;')
+                button.setText('⋯')
+                button.setToolTip('Expand virtual subparts')
+                button.clicked.connect(lambda checked=False, parent=n: self._virtual_expand(parent))
+                self.tree.setCellWidget(parent_row, 9, button)
+                self._virtual_specs[n]=specs
+                for c in specs:
+                    key=c['id']; self._virtual_parent[key]=n
+                    self._virtual_roles[key]=c['role']
+                    if c['anatomy']:self.anatomy.add(key)
+                    else:self.anatomy.discard(key)
+                self._virtual_summary(n)
+        self.say('[Patch 073] Lazy Wardrobe completed | rows=%d | islands deferred=%d\n'%(self.tree.rowCount(),len(self._virtual_parent)))
+        if self._body_is_complex() and not body_switch:
+            self.say('[Patch 02D-B] Body Analyze & Wardrobe integration completed | %d physical elements\n'%len(res['parts']))
+        cfg = res["cfg"]
+        self._morphology_binding=None; self._morphology_loaded=None
+        self.morphology_group_notice.hide(); self.workspace_tabs.widget(1).setEnabled(True)
+        morph_cfg=cfg
+        if self._body_is_complex():
+            from morphology_groups import load, effective_config
+            try:
+                self._morphology_binding=body_binding if body_switch else load(self._body_source,self._body_catalog['inventory'],self._body_key,m,cfg)
+                morph_cfg=effective_config(cfg,self._morphology_binding)
+                for message in self._morphology_binding['messages']:
+                    self.say('[02H] '+message+'\n')
+                if self._morphology_binding['linked']:
+                    keys=self._morphology_binding['identity']['body_keys']
+                    labels=[b['ini'] for b in self._body_catalog['inventory']['bodies'] if b['body_key'] in keys]
+                    self.morphology_group_notice.setText('Linked morphology settings: '+', '.join(labels)+'. Changes apply to the whole group; Wardrobe remains independent.')
+                    self.morphology_group_notice.show()
+                    self.say('[02H] Shared morphology configuration loaded; Wardrobe and anatomy remain independent.\n')
+            except (ValueError,OSError,RuntimeError) as exc:
+                # Keep Wardrobe usable even if a group index is damaged.
+                # Never overwrite or silently repair that index.
+                self.say('[02H] Morphology settings unavailable: '+str(exc)+'\n')
+                self.body_notice.setText(self.body_notice.text()+' Morphology settings unavailable: '+str(exc))
+                self.morphology_group_notice.setText('Morphology settings unavailable: '+str(exc))
+                self.morphology_group_notice.show()
+                self.workspace_tabs.widget(1).setEnabled(False)
+        self._engine_loading=True
+        try:
+            self.engine_profiles=dict(morph_cfg.get("engine_profiles",{}))
+            engine=morph_cfg.get("morphology_engine","Legacy")
+            if engine not in ("Legacy","Direct Section"): engine="Legacy"
+            self.morph_engine.set(engine); self.engine_tabs.setCurrentIndex(0 if engine=="Legacy" else 1)
+            self._load_morphology_values(active_profile(morph_cfg,engine))
+            self.engine_profiles[engine]=self._morphology_values()
+        finally: self._engine_loading=False
+        if self._morphology_binding is not None:
+            self._morphology_loaded=self._capture_body_morphology()
+            self.say('[Patch 02H] Morphology Group Linking completed.\n')
+        over = cfg.get("landmarks", {})
+        L = res["landmarks"]
+        self.auto_lm = res.get("natural", L)
+        for k, _ in LANDMARKS:
+            value = over.get(k, L.get(k))
+            self.lm[k].set(str(value) if value is not None else "")
+        self.status.config(text="Body ready." if body_switch else "Analysis ready." if res.get("ready") else "Analysis incomplete: review parts and analyze again.")
+        if not body_switch: self._refresh_morph_body_selector()
+        else: self._sync_output_restriction()
+        self._stop_live()  # loading saved values is not a user edit
+        if self.batch is None and render_view:
+            self.viewer_mode.set("Current"); QTimer.singleShot(0,self.show_full_body)
+        return True
 
     def confirm_detection_changes(self,changes,res):
         dlg=QDialog(self); dlg.setWindowTitle('Automatic detection changes'); layout=QVBoxLayout(dlg)
@@ -2325,14 +2447,14 @@ class App(QMainWindow):
         from generated_buffers import inventory, dependencies, reuse
         import morphology_history as history
         ini=te.find_ini(m)
-        options=inventory(m,ini,self.write_cfg(m,dry=True),te.DEFAULT_CFG,te.PRESETS,row['uid'])
+        options=inventory(m,ini,self._morphology_consumer_config(m),te.DEFAULT_CFG,te.PRESETS,row['uid'])
         item=next((x for x in options if x['generation']['uid']==uid and x['compatible']),None)
         if item is None: raise ValueError('Selected buffer is missing, corrupt or incompatible.')
         if operation=='apply' and not messagebox.askyesno('Apply selected generation',
                 'Install the exact selected Position.buf and Vector.buf?\n'+uid+'\n'+item['status']+' engine generation. Original backups are preserved.'):
             return False
         self.load_history_parameters(item['row']['parameters'])
-        cfg=self.write_cfg(m,dry=True)
+        cfg=self._morphology_consumer_config(m)
         if history.configuration_hash(history.parameters(cfg,te.DEFAULT_CFG,te.PRESETS))!=row['configuration_hash']:
             raise ValueError('Saved settings cannot be represented exactly by current controls; no buffers installed.')
         write_section(m,'thicc.json',cfg)

@@ -3,9 +3,10 @@ from pathlib import Path
 from time import perf_counter
 import numpy as np
 import cache_storage as storage
-from wwmi_body_analysis import (catalog, prepare_body, body_directory, scope_for_model,
+from wwmi_body_analysis import (catalog, body_directory, scope_for_model,
                                 assert_current, validate_result)
-from morphology_groups import group_for, load, effective_config, morphology_values, _read, _record_path
+from morphology_groups import (group_for, load, effective_config, morphology_values, _read, _record_path,
+                               _identity, fallback_owner, restrict_output, clear_output_restriction, require_output_owner)
 from wwmi_buffer_install import input_stamps, split_generation, install, PAIR_FILES
 
 
@@ -29,6 +30,7 @@ def readiness(data):
     for body in data['inventory']['bodies']:
         key = body['body_key']
         try:
+            require_output_owner(_identity(data['source'],group_for(data['inventory'],key)),key)
             if body.get('errors'):
                 raise ValueError('; '.join(body['errors']))
             model = body_directory(data['source'], key) / 'model'
@@ -342,7 +344,7 @@ def generate(model, cfg, valid, retain_models=None):
         _, gen, data = old
         print('[02J] Session generation reused.', flush=True)
     else:
-        output = te.run(model, 'dry', config_override=cfg)
+        output = te.run_morphology(model, 'dry', config_override=cfg)
         data = gb._output(output, expected)
         gb.save(model, ini, cfg, te.DEFAULT_CFG, te.PRESETS, expected, output,
                 '', 'preview', settings_valid=valid, session_only=True, retain_models=retain_models)
@@ -352,15 +354,116 @@ def generate(model, cfg, valid, retain_models=None):
     return data
 
 
-def run(source, key, mode, parameters):
+def _restore_plan(root, layouts, physical, stamps):
+    """02J-D: omit only unchanged, recorded baseline resources without .orig.
+
+    Read existing prepared snapshots; never prepare/re-analyze here, since
+    preparation can adopt a changed live buffer when its backup is missing.
+    The caller keeps ALL source stamps in the physical transaction, including
+    the skipped resources, and never creates a missing original backup.
+    """
+    from wwmi_body_analysis import _canonical_stamps
+    root = Path(root).resolve()
+    restorable, missing = set(), set()
+    for path in physical:
+        backup = Path(str(path)+'.orig')
+        if backup.is_symlink() or (backup.exists() and not backup.is_file()):
+            raise ValueError('Invalid original backup: '+str(backup))
+        (restorable if backup.is_file() else missing).add(path)
+    if not missing:
+        return restorable, set()
+    verified = set()
+    # A recorded original backup in ANY existing relevant snapshot vetoes
+    # omission, even when another sibling has been prepared more recently.
+    for key, layout in layouts.items():
+        relevant = {Path(p) for row in layout for p in row[:2]} & missing
+        if not relevant:
+            continue
+        model = body_directory(root,key)/'model'
+        if not model.is_dir():
+            continue
+        with storage.lock(model.parent/'.body.lock'):
+            meta = scope_for_model(model)
+            if meta is None or Path(meta['source']).resolve()!=root or meta['body_key']!=key:
+                raise ValueError('Invalid prepared original evidence: '+str(model))
+            source_stamps = meta.get('source_stamps', {})
+            for path in relevant:
+                backup = Path(str(path)+'.orig')
+                if source_stamps.get(str(backup)) is not None:
+                    raise ValueError('Original backup missing (previously recorded): '+str(backup))
+            # Exact physical slice identity and unchanged canonical files.
+            if layout_for(root,meta['body']) != layout:
+                raise ValueError('Original evidence layout changed: '+str(model))
+            before = _canonical_stamps(model)
+            if before != meta.get('canonical_stamps'):
+                raise ValueError('Prepared original evidence changed: '+str(model))
+            payload = {name:(model/'Meshes'/name).read_bytes() for name in PAIR_FILES}
+            baseline = split_generation(layout,payload,meta['body']['vertices'])
+            for path in relevant:
+                backup = Path(str(path)+'.orig')
+                # Unknown or subsequently changed live resources are not
+                # assumed pristine. Require the recorded absent backup AND
+                # the exact recorded original bytes; timestamps alone cannot
+                # establish that a resource is unchanged.
+                if (str(backup) not in source_stamps or str(path) not in source_stamps
+                        or source_stamps[str(path)] is None):
+                    continue
+                if path.read_bytes()!=baseline[path]:
+                    raise ValueError('Original backup missing (live buffer differs from cached baseline): '+str(backup))
+                if list(stamps[path] or ()) == source_stamps[str(path)]:
+                    verified.add(path)
+            if _canonical_stamps(model)!=before:
+                raise ValueError('Prepared original evidence changed during Restore: '+str(model))
+    unknown = missing - verified
+    if unknown:
+        path = sorted(unknown,key=str)[0]
+        raise ValueError('Original backup missing (no verified unchanged baseline): '+str(path)+'.orig')
+    return restorable, verified
+
+
+def run(source, key, mode, parameters, *, known_catalog=None, fallback_key=None):
+    # Serialize group choices and restore/output across worker processes. No
+    # new anatomy or generation cache, just durable output ownership.
+    lock=storage.CACHE_ROOT.resolve()/'morphology_groups'/storage.source_scope_key(source)/'.output.lock'
+    with storage.lock(lock):
+        return _run(source,key,mode,parameters,known_catalog=known_catalog,fallback_key=fallback_key)
+
+
+def _run(source, key, mode, parameters, *, known_catalog=None, fallback_key=None):
     """Preview and Apply coordinate the same ready group; Restore stays transactional."""
     if mode not in ('dry','write','restore'):
         raise ValueError('Unsupported body output operation')
     from source_versions import assert_unchanged
     started=perf_counter()
     assert_unchanged()
-    print('[02J-B] %s: discovering physical resources…'%mode,flush=True)
-    data = catalog(source); inv = data['inventory']; root = Path(data['source'])
+    from wwmi_body_analysis import _ini_stamps
+    # Output consumes the accepted inventory. Only explicit Analyze prepares
+    # canonical inputs; Restore may resolve an unprepared sibling's paths.
+    verified_models = {}
+    if known_catalog is not None:
+        root = Path(source).resolve()
+        data = known_catalog
+        if data['source'] != str(root) or _ini_stamps(root) != data['ini_stamps']:
+            raise ValueError('Mod inventory changed. Analyze explicitly before '+mode+'.')
+        inv = data['inventory']
+        for k in (group_for(inv,key)['body_keys'] if mode=='restore' else []):
+            model = body_directory(root,k)/'model'
+            if not model.is_dir():
+                # Unprepared sibling: the existing discovery path is needed
+                # to verify the complete physical inventory, not to analyze it.
+                data = None
+                break
+            verified_models[k] = model
+        if data is not None:
+            print(('[02J-E] Restore' if mode=='restore' else '[02J-H] '+mode)+': using existing physical inventory; validating originals.',flush=True)
+        else:
+            print('[02J-E] Restore: incomplete prepared inventory; resolving resources only.',flush=True)
+            data = catalog(source)
+            verified_models.clear()
+    else:
+        print('[02J-B] %s: discovering physical resources…'%mode,flush=True)
+        data = catalog(source)
+    inv = data['inventory']; root = Path(data['source'])
     if data['direct']:
         raise ValueError('Body inventory changed; Analyze again')
     group = group_for(inv,key)
@@ -368,6 +471,14 @@ def run(source, key, mode, parameters):
         raise ValueError('Unresolved resource inventory; physical output blocked')
     bodies = {b['body_key']: b for b in inv['bodies']}
     keys = [key] + sorted(k for k in group['body_keys'] if k != key)
+    identity=_identity(root,group)
+    owner=fallback_owner(identity) if mode!='restore' else None
+    if mode!='restore':
+        require_output_owner(identity,key)
+        if fallback_key is not None and (fallback_key!=key or not group['linked']):
+            raise ValueError('Invalid fallback body selection')
+        if owner is not None or fallback_key is not None:
+            keys=[key]
     provisional = False
     if mode == 'dry' and len(keys)>1:
         states=readiness(data)
@@ -387,21 +498,43 @@ def run(source, key, mode, parameters):
         paths.update(Path(p) for p in report.get('included_files', []))
     paths.update(Path(str(p)+'.orig') for p in list(paths) if p.suffix.casefold()=='.buf')
     stamps = input_stamps(paths)
-    from wwmi_body_analysis import _ini_stamps
     def same_inis():
         return _ini_stamps(root)==ini_stamps
     if mode == 'restore':
-        print('[02J-B] Restoring verified physical backups…',flush=True)
-        # Missing backup is deliberately not guessed to be pristine.
-        changed = install(dict.fromkeys(physical), stamps, input_stamps, boundary=root, restore=True,verify_settings=same_inis)
-        warnings=refresh_after_write(source,keys)
-        print('[02J-B] restore finished | %.3fs total'%(perf_counter()-started),flush=True)
-        return {'changed':changed,'physical':len(physical),'bodies':len(keys),'positions':None,'mode':mode,'warnings':warnings}
+        print('[02J-D] Checking physical backups and recorded original baselines…',flush=True)
+        t=perf_counter()
+        for k, model in verified_models.items():
+            scope = scope_for_model(model)
+            if layout_for(root,scope['body']) != layouts[k]:
+                raise ValueError('Prepared physical inventory changed; Analyze explicitly before Restore.')
+            assert_current(model)
+        restorable, skipped = _restore_plan(root,layouts,physical,stamps)
+        print('[02J-D] Restore plan | backups=%d | unchanged without backup=%d | %.3fs'%(len(restorable),len(skipped),perf_counter()-t),flush=True)
+        if input_stamps(paths)!=stamps or not same_inis():
+            raise ValueError('Source resources changed during Restore planning; retry.')
+        # Same transaction, same complete source watch set. Skipped paths
+        # cannot be written, and their stamps are still checked by install.
+        t=perf_counter()
+        changed = install(dict.fromkeys(restorable), stamps, input_stamps, boundary=root, restore=True,verify_settings=same_inis) if restorable else 0
+        print('[02J-E] Physical transaction %.3fs'%(perf_counter()-t),flush=True)
+        # Unlock only after a successful whole-group physical transaction.
+        unlocked=_record_path(identity).with_name('fallback.json').is_file()
+        if unlocked:
+            clear_output_restriction(identity)
+            print('[02J-G] Restore original completed; all group states re-enabled.',flush=True)
+        print('[Patch 02J-D] Smart Physical Restore completed | restored=%d | already original=%d | %.3fs total'%(changed,len(physical)-changed,perf_counter()-started),flush=True)
+        print('[Patch 02J-E] Direct Buffer Restore completed | no preparation / no Analyze | %.3fs total'%(perf_counter()-started),flush=True)
+        return {'changed':changed,'physical':len(physical),'bodies':len(keys),'positions':None,'mode':mode,'warnings':[],'skipped_without_backup':len(skipped),'fallback_unlocked':unlocked}
     jobs = []
     prepared_at=perf_counter()
     for k in keys:
         print('[02J-B] Validating '+bodies[k]['ini'],flush=True)
-        model, body = prepare_body(data,k)
+        model = str(body_directory(root,k)/'model')
+        scope = scope_for_model(model) if Path(model).is_dir() else None
+        if (scope is None or scope['body_key'] != k or
+                scope['source'] != str(root) or
+                layout_for(root,scope['body']) != layouts[k]):
+            raise ValueError('Accepted body input unavailable or changed; Analyze explicitly in Wardrobe.')
         cfg = accepted(model)
         binding = load(source,inv,k,model,cfg)
         if binding['parameters'] != parameters:
@@ -420,24 +553,57 @@ def run(source, key, mode, parameters):
                     if record is None or record['parameters']!=parameters: return False
             elif morphology_values(current)!=parameters: return False
         return True
+    if fallback_key is not None:
+        # User-confirmed choice, retained even if the single-state engine fails.
+        restrict_output(identity,key); owner=key
+        print('[02J-G] Single-state fallback selected: '+bodies[key]['ini']+' | linked states locked until Restore original',flush=True)
     print('[02J-B] Preparation %.3fs'%(perf_counter()-prepared_at),flush=True)
-    t=perf_counter()
-    plan=plan_geometry([(k,model,layouts[k],effective) for k,model,_,_,effective in jobs])
-    print('[02J-B] Shared geometry preflight %.3fs'%(perf_counter()-t),flush=True)
-    generated=[]
     retain_models=[body_directory(source,k)/'model' for k in group['body_keys'] if (body_directory(source,k)/'model').is_dir()]
-    for i,(k,model,cfg,binding,effective) in enumerate(jobs,1):
+    from wwmi_unified_body import try_generate, UnifiedFailure
+    try:
+        unified=try_generate(jobs,layouts,valid,retain_models)
+    except UnifiedFailure as exc:
+        if len(jobs)<2 or input_stamps(paths)!=stamps or not valid():
+            raise
+        print('[02J-G] Unified generation failed: '+str(exc)+' | no physical buffers installed',flush=True)
+        return {'mode':mode,'fallback_required':True,'error':str(exc),
+                'choices':[(k,bodies[k]['ini']) for k in keys]}
+    if unified is None and len(jobs)>1:
+        raise RuntimeError('Linked group must generate as a single physical union')
+    if unified is not None:
+        outputs,positions,originals=unified
+    else:
         t=perf_counter()
-        print('[02J-B] Generation %d/%d: %s'%(i,len(jobs),bodies[k]['ini']),flush=True)
-        with storage.lock(Path(model).parent/'.body.lock'):
-            payload = generate(model,effective,valid,retain_models)
-        generated.append((k,model,layouts[k],payload))
-        print('[02J-B] Generation %d/%d finished in %.3fs'%(i,len(jobs),perf_counter()-t),flush=True)
-    t=perf_counter()
-    print('[02J-B] Coordinating physical vertices…',flush=True)
-    outputs,positions,originals=coordinate(generated,plan)
+        plan=plan_geometry([(k,model,layouts[k],effective) for k,model,_,_,effective in jobs])
+        print('[02J-B] Shared geometry preflight %.3fs'%(perf_counter()-t),flush=True)
+        generated=[]
+        for i,(k,model,cfg,binding,effective) in enumerate(jobs,1):
+            t=perf_counter()
+            print('[02J-B] Generation %d/%d: %s'%(i,len(jobs),bodies[k]['ini']),flush=True)
+            with storage.lock(Path(model).parent/'.body.lock'):
+                payload = generate(model,effective,valid,retain_models)
+            generated.append((k,model,layouts[k],payload))
+            print('[02J-B] Generation %d/%d finished in %.3fs'%(i,len(jobs),perf_counter()-t),flush=True)
+        t=perf_counter()
+        print('[02J-B] Coordinating physical vertices…',flush=True)
+        outputs,positions,originals=coordinate(generated,plan)
+    if owner is not None:
+        # Do not modify vertices unreferenced by the selected state's draws,
+        # even if the engine returned a full shared buffer. Preserve their
+        # current bytes (not necessarily original after a prior Apply).
+        used=plan[0][key][4]
+        for p,v,start,count in layouts[key]:
+            mask=used[start:start+count]
+            for name,stride in ((p,12),(v,8)):
+                path=Path(name)
+                live=np.frombuffer(path.read_bytes(),dtype='u1').reshape(count,stride)
+                proposed=np.frombuffer(outputs[path],dtype='u1').reshape(count,stride).copy()
+                proposed[~mask]=live[~mask]
+                outputs[path]=proposed.tobytes()
+        positions[key]=np.concatenate([np.frombuffer(outputs[Path(row[0])],dtype='<f4').reshape(-1,3) for row in layouts[key]])
     selected=positions[key]
-    print('[02J-B] Coordination %.3fs | %d physical buffers'%(perf_counter()-t,len(outputs)),flush=True)
+    if unified is None:
+        print('[02J-B] Coordination %.3fs | %d physical buffers'%(perf_counter()-t,len(outputs)),flush=True)
     if input_stamps(paths) != stamps or not valid():
         raise ValueError('Source or settings changed; no physical buffers installed')
     changed = 0
@@ -451,21 +617,12 @@ def run(source, key, mode, parameters):
         print('[02J-B] Installing verified physical transaction…',flush=True)
         changed = install(outputs,stamps,input_stamps,boundary=root,verify_settings=valid)
         print('[02J-B] Installation %.3fs'%(perf_counter()-t),flush=True)
-    warnings=refresh_after_write(source,keys) if mode=='write' else []
+    # Installation changes only current physical buffers, not the accepted
+    # original geometry. 02J-E validates that invariant without rebuilding.
+    if mode=='write':
+        print('[Patch 02J-H] Direct Apply completed | no preparation / no Analyze',flush=True)
+    if owner is not None:
+        print('[Patch 02J-G] Single-state fallback completed | shared elements may affect locked states',flush=True)
     print('[02J-B] %s finished | %.3fs total'%(mode,perf_counter()-started),flush=True)
-    return {'changed':changed,'physical':len(outputs),'bodies':len(keys),'positions':selected,'mode':mode,'warnings':warnings,'provisional':provisional}
+    return {'changed':changed,'physical':len(outputs),'bodies':len(keys),'positions':selected,'mode':mode,'warnings':[],'provisional':provisional,'fallback_owner':owner}
 
-
-def refresh_after_write(source,keys):
-    # The transaction has already committed. A refresh failure is not a failed
-    # Apply; report it separately and let normal Analyze recover the view.
-    warnings=[]
-    try:
-        data=catalog(source)
-        for key in keys:
-            try: prepare_body(data,key)
-            except (ValueError,OSError,RuntimeError,KeyError,SystemExit) as exc:
-                warnings.append(str(exc))
-    except (ValueError,OSError,RuntimeError,KeyError,SystemExit) as exc:
-        warnings.append(str(exc))
-    return warnings

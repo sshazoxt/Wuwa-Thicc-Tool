@@ -102,11 +102,20 @@ def _dependencies(cfg, defaults, presets, source, version, engine_hashes):
             'versions':{k:v for k,v in version.items() if k.endswith('_hash')}}
 
 
-def dependencies(mod, ini, cfg, defaults, presets):
+def dependencies(mod, ini, cfg, defaults, presets, *, group_signature=None):
     """Stable across Apply and initial creation of identical .orig files."""
     from source_versions import assert_unchanged
     version = assert_unchanged()
-    return _dependencies(cfg, defaults, presets, _source_records(mod,ini), version, {})
+    result = _dependencies(cfg, defaults, presets, _source_records(mod,ini), version, {})
+    return group_dependencies(result, group_signature) if group_signature is not None else result
+
+
+def group_dependencies(expected, group_signature):
+    """Group slices must never match a generation made from an isolated state."""
+    result = deepcopy(expected)
+    result['identity']['unified_group'] = group_signature
+    result['key'] = digest(result['identity'])
+    return result
 
 
 def _valid_uid(uid):
@@ -183,11 +192,11 @@ def _output(result, expected):
     return {FILES[0]:p.tobytes(order='C'),FILES[1]:v.tobytes(order='C')}
 
 
-def save(mod, ini, cfg, defaults, presets, expected, result, console, operation, *, settings_valid=None, session_only=False, retain_models=None):
+def save(mod, ini, cfg, defaults, presets, expected, result, console, operation, *, settings_valid=None, session_only=False, retain_models=None, group_signature=None):
     """064D: retain worker output in memory, never auto-save a library entry."""
     if operation not in ('preview','apply') or storage.is_private(mod):
         raise ValueError('Invalid generation operation')
-    if dependencies(mod,ini,cfg,defaults,presets)!=expected:
+    if (dependencies(mod,ini,cfg,defaults,presets,group_signature=group_signature) if group_signature is not None else dependencies(mod,ini,cfg,defaults,presets))!=expected:
         raise ValueError('Source or code changed during morphology; result not recorded')
     data=_output(result,expected)
     records={n:{'size':len(b),'sha256':hashlib.sha256(b).hexdigest()} for n,b in data.items()}

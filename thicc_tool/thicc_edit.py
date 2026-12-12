@@ -880,13 +880,25 @@ def normalize_legacy_part_names(cfg, draws):
 
 
 # ================================================================ main
-def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=None, observer=None, prepared_geometry=None, disable_hip=False, outline_factory=None, zero_calibration=False, field_observer=None, positions_only=False, persistent_context_source=None):
+def run_morphology(mod, mode, **kwargs):
+    """Production output entry: consume accepted anatomy, never construct it.
+
+    The research/analysis entry (run) retains explicit standalone preparation
+    for experiments. Physical adapters recurse through this same consumer.
+    """
+    if mode not in ('dry', 'write', 'restore'):
+        raise ValueError('Invalid morphology operation: '+str(mode))
+    return run(mod, mode, accepted_context_only=True, **kwargs)
+
+
+def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=None, observer=None, prepared_geometry=None, disable_hip=False, outline_factory=None, zero_calibration=False, field_observer=None, positions_only=False, persistent_context_source=None, accepted_context_only=False):
     if (positions_only or config_override is not None or observer is not None or prepared_geometry is not None or disable_hip or outline_factory is not None or zero_calibration or field_observer is not None or persistent_context_source is not None) and mode != "dry":
         raise ValueError("Experimental inputs are supported only in dry mode")
     from wwmi_multibuffer import find_multibuffer_ini
     authored_ini = find_multibuffer_ini(mod)
     if authored_ini is not None:
         from wwmi_multibuffer import preview as preview_multibuffer
+        consumer = run_morphology if accepted_context_only else run
         if mode == "diagnose":
             from detection_cache import diagnose
             return diagnose(mod, run, find_ini, automatic_proposal=automatic_proposal)
@@ -894,13 +906,13 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
             if prepared_geometry is not None or persistent_context_source is not None:
                 raise ValueError("Prepared snapshots are unavailable for multibuffer mods.")
             return preview_multibuffer(
-                mod, authored_ini, run, bounce=bounce, config_override=config_override,
+                mod, authored_ini, consumer, bounce=bounce, config_override=config_override,
                 observer=observer, disable_hip=disable_hip, outline_factory=outline_factory,
                 zero_calibration=zero_calibration, field_observer=field_observer,
                 positions_only=positions_only)
         if mode == "write":
             from wwmi_multibuffer import apply as apply_multibuffer
-            return apply_multibuffer(mod, authored_ini, run, bounce=bounce)
+            return apply_multibuffer(mod, authored_ini, consumer, bounce=bounce)
         if mode == "restore":
             from wwmi_multibuffer import restore as restore_multibuffer
             return restore_multibuffer(authored_ini)
@@ -1063,8 +1075,8 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     cached_context = (load_morphology_context(context_owner, persistent_key, N)
                       if persistent_key is not None and mode != 'diagnose' else None)
     from central_bone_axis import analyze as analyze_central_axis, attach as attach_central_axis, to_local, to_world, center_x
-    if prepared_body and mode == 'dry' and cached_context is None:
-        raise ValueError('Accepted body context is unavailable. Save and analyze first.')
+    if cached_context is None and (accepted_context_only or (prepared_body and mode == 'dry')):
+        raise ValueError('Accepted morphology context is unavailable or stale. Run Analyze explicitly before generating geometry.')
     if cached_context is not None:
         physical_faces = dict(faces)
         DRAWS = {n:tuple(cached_context['draws'][n]) for n in cached_context['names']}

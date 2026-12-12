@@ -91,7 +91,7 @@ def run(mod,work,cache=None):
     baseline={}
     def observe(event,d):
         if event=='before_belly': baseline.update(capture_baseline(d))
-    result=te.run(str(root),'dry',config_override=cfg,positions_only=True,observer=observe,persistent_context_source=mod)
+    result=te.run_morphology(str(root),'dry',config_override=cfg,positions_only=True,observer=observe,persistent_context_source=mod)
     if not isinstance(result,dict) or result.get('preview_positions') is None: raise RuntimeError('Preview unavailable')
     np.save(work/'positions.npy',result['preview_positions'],allow_pickle=False)
     if baseline: store_baseline(work/'belly_baseline.pkl',baseline,mod,ini)

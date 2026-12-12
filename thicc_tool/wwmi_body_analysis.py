@@ -84,13 +84,63 @@ def _canonical_stamps(model):
     return {Path(p).relative_to(model).as_posix(): s for p, s in _stamps(paths).items()}
 
 
+def _original_sources_match(model, meta, current):
+    """02J-E: current Position/Vector writes do not change original anatomy.
+
+    Keep the existing stamp contract for every other dependency. For a changed
+    mutable pair, prove its effective original against the immutable canonical
+    slice, without publishing new stamps or rebuilding any prepared input.
+    """
+    recorded = meta['source_stamps']
+    if recorded == current:
+        return True
+    if recorded.keys() != current.keys():
+        return False
+    from wwmi_body_output import layout_for
+    from wwmi_buffer_install import PAIR_FILES
+    layout = layout_for(meta['source'], meta['body'])
+    mutable = {p for row in layout for p in row[:2]}
+    changed = {p for p in recorded if recorded[p] != current[p]}
+    if not changed <= (mutable | {p+'.orig' for p in mutable}):
+        return False
+    affected = {p for p in mutable if p in changed or p+'.orig' in changed}
+    model = Path(model)
+    for name, column, stride in zip(PAIR_FILES, (0, 1), (12, 8)):
+        relevant = [row for row in layout if row[column] in affected]
+        if not relevant:
+            continue
+        with (model/'Meshes'/name).open('rb') as canonical:
+            for row in relevant:
+                path, offset, count = row[column], row[2], row[3]
+                backup = path+'.orig'
+                live_stamp, backup_stamp = current[path], current[backup]
+                # Losing a recorded backup is not a benign current-buffer edit.
+                if recorded[backup] is not None and backup_stamp is None:
+                    return False
+                if (live_stamp is None or live_stamp[0] != count*stride or
+                        (backup_stamp is not None and backup_stamp[0] != count*stride)):
+                    return False
+                original = Path(backup if backup_stamp is not None else path)
+                if original.is_symlink() or not original.is_file():
+                    return False
+                # If the previously recorded backup has not changed, its
+                # identity already proves the effective original. Otherwise
+                # compare exact bytes, including a newly created backup.
+                if backup_stamp is not None and backup_stamp == recorded[backup]:
+                    continue
+                canonical.seek(offset*stride)
+                if original.read_bytes() != canonical.read(count*stride):
+                    return False
+    return _stamps(Path(p) for p in current) == current
+
+
 def assert_current(model):
     meta = scope_for_model(model)
     if meta is None:
         return
     if (_ini_stamps(Path(meta['source'])) != meta['ini_stamps']
-            or _stamps(Path(p) for p in meta['source_stamps']) != meta['source_stamps']
-            or _canonical_stamps(model) != meta['canonical_stamps']):
+            or _canonical_stamps(model) != meta['canonical_stamps']
+            or not _original_sources_match(model, meta, _stamps(Path(p) for p in meta['source_stamps']))):
         raise ValueError('Body source or prepared input changed. Analyze the source mod again.')
 
 
@@ -183,9 +233,14 @@ def prepare_body(data, key):
         old = storage.read_json(model / MARKER, {})
         if (old.get('schema') == SCHEMA and old.get('body_key') == key
                 and old.get('preparation_revision') == PREPARATION_REVISION
-                and old.get('source') == str(root) and old.get('source_stamps') == stamps
+                and old.get('source') == str(root)
                 and old.get('ini_stamps') == data['ini_stamps']
-                and old.get('canonical_stamps') == _canonical_stamps(model)):
+                and old.get('canonical_stamps') == _canonical_stamps(model)
+                # Preserve recording of newly created/lost backups on explicit
+                # preparation (including the existing Apply refresh path).
+                and all((old['source_stamps'].get(p) is None) == (stamp is None)
+                        for p, stamp in stamps.items() if p.endswith('.orig'))
+                and _original_sources_match(model, old, stamps)):
             # Reuse the prepared geometry, not a second analysis cache.
             assert_current(model)
             b = old['body']

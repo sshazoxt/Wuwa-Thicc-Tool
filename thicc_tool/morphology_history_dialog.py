@@ -44,7 +44,7 @@ def choose_buffer(parent, items):
     i=table.currentRow(); return items[i] if 0<=i<len(items) else None
 
 def buffer_inventory(app,mod,engine,configuration_uid=None):
-    return buffers.inventory(mod,engine.find_ini(mod),app.write_cfg(mod,dry=True),engine.DEFAULT_CFG,engine.PRESETS,configuration_uid)
+    return buffers.inventory(mod,engine.find_ini(mod),app._morphology_consumer_config(mod),engine.DEFAULT_CFG,engine.PRESETS,configuration_uid)
 
 def _unify_buttons(app):
     # Both old entry points invoke this module. Collapse their buttons once the

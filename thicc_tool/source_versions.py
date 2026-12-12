@@ -48,7 +48,7 @@ FIELD_SHARED = {'continuous_field.py', 'hip_thigh_profile.py', 'silhouette_targe
 POST = {'anatomical_transition.py', 'arm_protection.py', 'clothing_adaptation.py',
         'displacement_smoothing.py', 'final_regularization.py', 'inner_thigh.py',
         'seam_guard.py', 'waist_morphology.py', 'morphology/belly.py'}
-EXPORT = {'wwmi_body_output.py', 'adaptive_normals.py', 'morphology/experimental_apply.py'}
+EXPORT = {'wwmi_body_output.py', 'wwmi_unified_body.py', 'adaptive_normals.py', 'morphology/experimental_apply.py'}
 RUNTIME_FILES = {'requirements.txt', 'Launch_direct.bat', 'Setup_environment.bat',
                  'bootstrap.ps1', 'launcher.ps1'}
 

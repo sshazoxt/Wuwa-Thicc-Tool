@@ -31,6 +31,21 @@ PRODUCTION_REGIONS = ('torso', 'leg_l', 'leg_r')
 # A trusted canonical adapter may borrow the production owner's existing
 # context contract. Arbitrary private snapshots and experiments may not.
 _CANONICAL_INPUT = ContextVar('thicc_canonical_context_input', default=None)
+_VIRTUAL_INPUT = ContextVar('thicc_virtual_morphology_input', default=None)
+
+
+@contextmanager
+def virtual_input(model, context):
+    """Trusted in-memory accepted context for one disposable engine call."""
+    model = Path(model).resolve()
+    if not storage.is_private(model):
+        raise ValueError('Virtual morphology requires a private input')
+    token = _VIRTUAL_INPUT.set((model, context))
+    try:
+        yield
+    finally:
+        _VIRTUAL_INPUT.reset(token)
+
 
 
 def _canonical_binding(mod):
@@ -332,6 +347,12 @@ def _context_directory(owner, expected):
 
 
 def load(owner, expected, N):
+    virtual = _VIRTUAL_INPUT.get()
+    if virtual is not None and Path(owner).resolve() == virtual[0]:
+        if virtual[1]['vertices'] != N:
+            raise ValueError('Virtual context vertex count differs')
+        print('[02J-C] Accepted unified context (no Detection).', flush=True)
+        return virtual[1]
     started=time.perf_counter()
     directory=_context_directory(owner,expected)
     if directory is None: return None

@@ -26,7 +26,7 @@ if __name__=='__main__':
             from wwmi_body_output import run
             with open(sys.argv[4],'rb') as f: request=pickle.load(f)
             _SESSION_RESULTS.update(request['session'])
-            body_result=run(sys.argv[1],request['key'],request['mode'],request['parameters'])
+            body_result=run(sys.argv[1],request['key'],request['mode'],request['parameters'],known_catalog=request.get('known_catalog'),fallback_key=request.get('fallback_key'))
             result={'body_result':body_result,'session':_SESSION_RESULTS}
         elif mode=='dry':
             # Optional reusable baseline for the GUI's Belly-only live requests.
@@ -36,18 +36,18 @@ if __name__=='__main__':
             from wwmi_multibuffer import find_multibuffer_ini, preview
             authored_ini=find_multibuffer_ini(sys.argv[1])
             if authored_ini is not None:
-                result=preview(sys.argv[1],authored_ini,te.run)
+                result=preview(sys.argv[1],authored_ini,te.run_morphology)
             else:
                 baseline={}
                 def observe(event,d):
                     if event=='before_belly':
                         try: baseline.update(capture_baseline(d))
                         except Exception: print('[Live] Baseline capture unavailable; manual preview continues.')
-                result=te.run(sys.argv[1],mode,observer=observe)
+                result=te.run_morphology(sys.argv[1],mode,observer=observe)
                 if baseline and isinstance(result,dict) and result.get('preview_positions') is not None:
                     try: store_baseline(Path(sys.argv[2]).parent/'belly_baseline.pkl',baseline,sys.argv[1],te.find_ini(sys.argv[1]))
                     except Exception: print('[Live] Baseline cache unavailable; manual preview continues.')
-        else: result=te.run(sys.argv[1],mode)
+        else: result=te.run_morphology(sys.argv[1],mode)
         with open(sys.argv[2],'wb') as f: pickle.dump(result,f)
     except BaseException:
         traceback.print_exc(); sys.exit(1)
