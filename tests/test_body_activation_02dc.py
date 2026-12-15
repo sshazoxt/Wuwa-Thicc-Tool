@@ -76,7 +76,7 @@ class VirtualActivationTests(unittest.TestCase):
                     ini=model/'mod.ini'; meta={}; parse_draws(str(ini),{},meta)
                     self.assertEqual(len(reconstruct(ini,meta)['active']),1)
                     old=dict(marker); old['body']=dict(marker['body'],virtual_activation={})
-                    with patch('wwmi_body_analysis.scope_for_model',return_value=old):
+                    with patch('wwmi_body_resources.scope_for_model',return_value=old):
                         baseline=dc.hashes(model,ini)['mesh_hash']
                     self.assertNotEqual(baseline,dc.hashes(model,ini)['mesh_hash'])
                     # Simulate pre-02D-C preparation metadata, retaining settings.

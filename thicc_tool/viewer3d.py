@@ -9,7 +9,7 @@ def load_positions(path):
     return a.reshape(-1,3)
 
 def geometry(mod,ini,names,original=False,mode=None,preview_positions=None,include_ids=False,*,layout=None):
-    import thicc_edit as te
+    from wwmi_ini import parse_draws
     from wwmi_multibuffer import find_multibuffer_ini, view
     mode=mode or ('Original' if original else 'Current')
     if layout is not None:
@@ -17,13 +17,13 @@ def geometry(mod,ini,names,original=False,mode=None,preview_positions=None,inclu
     authored_ini = find_multibuffer_ini(mod, preferred=ini)
     if authored_ini is not None:
         return view(authored_ini, names, mode, preview_positions, include_ids)
-    meta={}; draws=te.parse_draws(ini,metadata=meta)
+    meta={}; draws=parse_draws(ini,metadata=meta)
     folder=os.path.join(mod,'Meshes'); path=os.path.join(folder,'Position.buf')
-    from wwmi_body_analysis import scope_for_model
+    from wwmi_body_resources import scope_for_model
     prepared = scope_for_model(mod) is not None
     p=load_positions(path); o=None
     if prepared and preview_positions is None and mode != 'Original':
-        from wwmi_body_output import current_positions
+        from wwmi_body_resources import current_positions
         p=current_positions(mod)
     # Membership is always evaluated on the original, not the deformed mesh.
     original_path=path+'.orig'
@@ -251,7 +251,7 @@ def _default_texture_bindings(sections):
     Unknown branches are joined, not arbitrarily selected. No game execution,
     persisted runtime state, shader dispatch or writes are involved.
     """
-    from anatomical_reconstruction import ASSIGN, UNKNOWN, expression, tri
+    from wwmi_ini import ASSIGN, UNKNOWN, expression, tri
     from viewer_full_body import primary_layout, _FORMAT
     records={}; warnings=[]
 
@@ -362,8 +362,8 @@ def resolve_textures(mod,ini,names=None,*,metadata=None):
     if metadata is None:
         ini, geometry = _texture_geometry(mod, ini)
         if geometry is None:
-            import thicc_edit as te
-            metadata={}; te.parse_draws(ini,metadata=metadata)
+            from wwmi_ini import parse_draws
+            metadata={}; parse_draws(ini,metadata=metadata)
         else:
             metadata = geometry.metadata
     sections=_texture_sections(ini); records,warnings=_default_texture_bindings(sections)

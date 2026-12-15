@@ -120,13 +120,13 @@ class GuiFallbackTests(unittest.TestCase):
         exec(compile(ast.Module(body=[fn],type_ignores=[]),'callback','exec'),ns);return ns[name]
     def test_cancel_no_operation_and_choice_other_uses_cache_pointer(self):
         import time
-        dialog=Mock();app=Mock();app._body_key='A';app.body_selector.itemText.side_effect=['Normal','Ultimate','Normal','Ultimate'];app.morph_body_selector.findData.return_value=1;app.morph_body_selector.model().item().isEnabled.return_value=True
+        dialog=Mock();app=Mock();app._body_key='A';app._body_label.side_effect=['Normal','Ultimate','Normal','Ultimate'];app.morph_body_selector.findData.return_value=1;app.morph_body_selector.model().item().isEnabled.return_value=True
         callback=self.function('_choose_body_fallback',{'QInputDialog':dialog,'messagebox':Mock(),'time':time})
         result={'choices':[('A','mod.ini'),('B','UL/mod.ini')],'error':'failed','mode':'write'}
         dialog.getItem.return_value=('Normal',False);callback(app,result);app._run_body_output.assert_not_called();app._morph_body_changed.assert_not_called()
         dialog.getItem.return_value=('Ultimate',True);callback(app,result)
         app._morph_body_changed.assert_called_once();args,kwargs=app._morph_body_changed.call_args;self.assertEqual(args,(1,));kwargs['on_selected']()
-        self.assertEqual(app._run_body_output.call_args.kwargs,{'fallback_key':'B'});self.assertEqual(app._run_body_output.call_args.args[0],'write')
+        self.assertEqual(app._run_body_output.call_args.kwargs,{'fallback_key':'B'});self.assertEqual(app._run_body_output.call_args.args[0],'write');self.assertEqual(app.body_selector.method_calls,[])
     def test_worker_failure_result_routes_only_to_choice(self):
         app=Mock();fn=self.function('_body_output_done',{});result={'mode':'dry','fallback_required':True,'choices':[('A','a'),('B','b')],'error':'failed'}
         fn(app,result,1);app._choose_body_fallback.assert_called_once_with(result);app.show_full_body.assert_not_called();app._discover_for_analysis.assert_not_called()

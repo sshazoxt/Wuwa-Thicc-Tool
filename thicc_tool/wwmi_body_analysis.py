@@ -17,136 +17,16 @@ from wwmi_body_discovery import discover_bodies, iter_ini_files
 from wwmi_body_input import direct_input, export_body, select_body
 from wwmi_buffer_install import input_stamps
 
-MARKER = '.thicc-body-input.json'
-SCHEMA = 1
+from wwmi_body_resources import (MARKER, SCHEMA, HEX, source_key, source_directory, body_directory,
+                                 scope_for_model, _stamps, _ini_stamps, _source_stamps, _canonical_stamps,
+                                 _original_sources_match, assert_current)
+
 PREPARATION_REVISION = 2
-HEX = re.compile(r'[0-9a-f]{64}\Z')
-
-
-def source_key(root):
-    return storage.source_scope_key(root)
-
-
-def source_directory(root):
-    return storage.CACHE_ROOT.resolve() / 'body_sources' / source_key(root)
-
-
-def body_directory(root, key):
-    if not isinstance(key, str) or not HEX.fullmatch(key):
-        raise ValueError('Invalid body key')
-    return source_directory(root) / 'bodies' / key
-
-
-def scope_for_model(model):
-    """Recognize only our controlled cache input, never a marker in a game mod."""
-    model = Path(model).resolve()
-    base = storage.CACHE_ROOT.resolve() / 'body_sources'
-    if not model.is_relative_to(base):
-        return None
-    rel = model.relative_to(base).parts
-    if len(rel) != 4 or rel[1] != 'bodies' or rel[3] != 'model':
-        raise ValueError('Unexpected path inside body input storage')
-    meta = storage.read_json(model / MARKER, {})
-    if (meta.get('schema') != SCHEMA or meta.get('body_key') != rel[2]
-            or not HEX.fullmatch(rel[2]) or not isinstance(meta.get('source'), str)
-            or source_key(meta['source']) != rel[0]
-            or not isinstance(meta.get('body'), dict)
-            or meta['body'].get('body_key') != rel[2]
-            or not isinstance(meta['body'].get('ini'), str)):
-        raise ValueError('Missing or invalid prepared body identity')
-    return meta
-
-
-def _stamps(paths):
-    return {str(p): list(s) if s is not None else None
-            for p, s in sorted(input_stamps(set(paths)).items(), key=lambda item: str(item[0]))}
-
-
-def _ini_stamps(root):
-    return _stamps(iter_ini_files(root))
-
-
-def _source_stamps(root, inventory, report):
-    # Auxiliary INIs may supply default namespace variables. Include them in
-    # preparation checks, not in the anatomy cache's semantic geometry key.
-    from wwmi_multibuffer import analysis_inputs
-    inis, buffers, _, _ = analysis_inputs(Path(report['ini']), report=report)
-    paths = set(inis) | set(buffers)
-    paths.update(Path(str(p)+'.orig') for p in buffers)
-    paths.update(Path(p) for p in report.get('included_files', []))
-    paths.update(root / row['ini'] for row in inventory['inis'])
-    return _stamps(paths)
-
-
-def _canonical_stamps(model):
-    model = Path(model)
-    paths = [model / 'mod.ini', *sorted((model / 'Meshes').glob('*.buf'))]
-    return {Path(p).relative_to(model).as_posix(): s for p, s in _stamps(paths).items()}
-
-
-def _original_sources_match(model, meta, current):
-    """02J-E: current Position/Vector writes do not change original anatomy.
-
-    Keep the existing stamp contract for every other dependency. For a changed
-    mutable pair, prove its effective original against the immutable canonical
-    slice, without publishing new stamps or rebuilding any prepared input.
-    """
-    recorded = meta['source_stamps']
-    if recorded == current:
-        return True
-    if recorded.keys() != current.keys():
-        return False
-    from wwmi_body_output import layout_for
-    from wwmi_buffer_install import PAIR_FILES
-    layout = layout_for(meta['source'], meta['body'])
-    mutable = {p for row in layout for p in row[:2]}
-    changed = {p for p in recorded if recorded[p] != current[p]}
-    if not changed <= (mutable | {p+'.orig' for p in mutable}):
-        return False
-    affected = {p for p in mutable if p in changed or p+'.orig' in changed}
-    model = Path(model)
-    for name, column, stride in zip(PAIR_FILES, (0, 1), (12, 8)):
-        relevant = [row for row in layout if row[column] in affected]
-        if not relevant:
-            continue
-        with (model/'Meshes'/name).open('rb') as canonical:
-            for row in relevant:
-                path, offset, count = row[column], row[2], row[3]
-                backup = path+'.orig'
-                live_stamp, backup_stamp = current[path], current[backup]
-                # Losing a recorded backup is not a benign current-buffer edit.
-                if recorded[backup] is not None and backup_stamp is None:
-                    return False
-                if (live_stamp is None or live_stamp[0] != count*stride or
-                        (backup_stamp is not None and backup_stamp[0] != count*stride)):
-                    return False
-                original = Path(backup if backup_stamp is not None else path)
-                if original.is_symlink() or not original.is_file():
-                    return False
-                # If the previously recorded backup has not changed, its
-                # identity already proves the effective original. Otherwise
-                # compare exact bytes, including a newly created backup.
-                if backup_stamp is not None and backup_stamp == recorded[backup]:
-                    continue
-                canonical.seek(offset*stride)
-                if original.read_bytes() != canonical.read(count*stride):
-                    return False
-    return _stamps(Path(p) for p in current) == current
-
-
-def assert_current(model):
-    meta = scope_for_model(model)
-    if meta is None:
-        return
-    if (_ini_stamps(Path(meta['source'])) != meta['ini_stamps']
-            or _canonical_stamps(model) != meta['canonical_stamps']
-            or not _original_sources_match(model, meta, _stamps(Path(p) for p in meta['source_stamps']))):
-        raise ValueError('Body source or prepared input changed. Analyze the source mod again.')
 
 
 def catalog(root):
     """Discover before any cache/engine path is chosen. Standard route stays direct."""
-    from thicc_edit import find_ini, parse_draws
+    from wwmi_ini import find_ini, parse_draws
     from wwmi_multibuffer import find_multibuffer_ini
     root = Path(root).resolve()
     before = _ini_stamps(root)
@@ -184,7 +64,7 @@ def _migrate_root_settings(root, inventory, body, report, model):
     Never copy settings from one state to another. Existing root cache remains
     untouched; numerical context is not assumed compatible with a new layout.
     """
-    from thicc_edit import find_ini
+    from wwmi_ini import find_ini
     from wwmi_multibuffer import find_multibuffer_ini, _mapped_config
     if not (root / 'Meshes').is_dir() or Path(body['ini']).parent != Path('.'):
         return
@@ -272,18 +152,7 @@ def prepare_body(data, key):
     return str(model), b
 
 
-def validate_result(model, result):
-    """Inventory invariant: detector output must contain every canonical draw."""
-    from thicc_edit import parse_draws
-    meta = scope_for_model(model)
-    if meta is None:
-        return result
-    expected = {name: tuple(r) for name, r in meta['body']['draw_ranges'].items()}
-    draws = parse_draws(str(Path(model) / 'mod.ini'))
-    actual = [r[0] for r in result.get('parts', [])] if isinstance(result, dict) else []
-    if draws != expected or len(actual) != len(expected) or set(actual) != set(expected):
-        raise ValueError('Body detector result does not preserve the full DrawIndexed inventory')
-    return result
+from wwmi_body_resources import validate_result
 
 
 def inventory_result(model, reason):

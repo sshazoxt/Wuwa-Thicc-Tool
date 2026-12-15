@@ -22,22 +22,22 @@ _STAMPS = None
 
 # ADS uses residual Legacy glutes/calves and shared postprocessing.
 # The shared engine file is hashed in full only for generated morphology.
-UI_ONLY = {'thicc_tool_gui.pyw', 'viewer3d.py', 'morphology_help.py',
+UI_ONLY = {'thicc_tool_gui.pyw', 'viewer3d.py', 'viewer_request.py', 'morphology_help.py',
            'environment_check.py', 'experiment_parameters.py', 'experiment_runner.py',
            'experiment_worker.py', 'experiment_workspace.py', 'library_experiment_analysis.py',
            'test_runner.py', 'morphology_defaults.py', 'morphology/__init__.py', 'morphology/engine.py', 'morphology/regional.py', 'morphology/viewer.py',
            'live_preview.py', 'analysis_worker.py', 'morphology_history.py', 'morphology_history_dialog.py', 'generated_buffers.py', 'morphology_library.py', 'morphology_reuse_ui.py'}
 # Input preparation only; its outputs are validated before any detector or
 # engine sees them. Not an engine algorithm or common numeric dependency.
-INPUT_BOUNDARY = {'wwmi_body_input.py', 'wwmi_body_analysis.py'}
-DETECTION = {'analysis_context.py', 'wwmi_role_evidence.py', 'wwmi_structure.py',
+INPUT_BOUNDARY = {'wwmi_body_input.py', 'wwmi_body_analysis.py', 'wwmi_body_resources.py'}
+DETECTION = {'wwmi_ini.py', 'analysis_context.py', 'wwmi_role_evidence.py', 'wwmi_structure.py',
              'wwmi_draw_resources.py', 'wwmi_geometry.py', 'wwmi_canonical.py', 'wwmi_multibuffer.py',
              'wwmi_buffer_install.py',
              'skeleton.py', 'shape_recognition.py', 'surface_classifier.py',
              'surface_evidence.py', 'surface_profile.py', 'surface_relations.py',
              'torso_profile.py'}
-CACHE_INFRA = {'detection_cache.py', 'cache_storage.py', 'source_versions.py'}
-ANATOMY = {'anatomical_reconstruction.py', 'virtual_subparts.py', 'joint_profile.py', 'morphology_context.py', 'central_bone_axis.py'}
+CACHE_INFRA = {'detection_cache.py', 'cache_storage.py', 'source_versions.py', 'context_keys.py', 'accepted_context.py'}
+ANATOMY = {'context_config.py', 'wwmi_ini.py', 'anatomical_reconstruction.py', 'virtual_subparts.py', 'joint_profile.py', 'morphology_context.py', 'central_bone_axis.py'}
 MEASURE = {'morphology/calibration.py', 'morphology/geometry.py'}
 ADS = {'morphology/ads.py', 'morphology/ads_curves.py', 'morphology/ads_profiles.json',
        'morphology/direct_hips.py', 'morphology/direct_thighs.py'}
@@ -203,14 +203,14 @@ def inventory(root=ROOT):
     anatomy_files |= imported_unknown(raw, anatomy_files, unknown, [analysis_ast(raw['thicc_edit.py'], nodes=True)])
     # No release/application version or unrelated morphology code in detection keys.
     detection = digest({'code': code_group(raw, detector_files), 'fusion': det, 'loader': loader,
-                        'dispatch': selected_functions(raw['detection_cache.py'], {'detection', 'hashes'})})
+                        'dispatch': selected_functions(raw['detection_cache.py'], {'detection'}) + selected_functions(raw['context_keys.py'], {'hashes','ini_geometry_signature','digest','canonical','plain'})})
     classifier = digest(cls)
     anatomy = digest({'code': code_group(raw, anatomy_files - {'morphology/calibration.py', 'morphology_context.py'}),
                       'measurement_helpers': selected_functions(raw['morphology/calibration.py'], {'torso_half'}),
                       'context_constants': [ast.dump(n, include_attributes=False) for n in ast.parse(raw['morphology_context.py']).body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ('SCHEMA', 'FIELD', 'ANATOMICAL_SETTINGS', 'REGIONS') for t in n.targets)],
                       'context_protocol': selected_functions(raw['morphology_context.py'], {'key', '_canonical', '_seal', '_pack', '_indices', '_weights', '_unpack', '_manifest', 'load', 'save'}),
                       'diagnostic': analysis_ast(raw['thicc_edit.py']),
-                      'protocol': selected_functions(raw['detection_cache.py'], {'anatomy_settings', 'analysis_key', 'refresh_cached_config', 'diagnose', 'accept_proposal'}),
+                      'protocol': selected_functions(raw['detection_cache.py'], {'diagnose', 'accept_proposal'}) + selected_functions(raw['context_keys.py'], {'anatomy_settings', 'analysis_key', 'refresh_cached_config'}),
                       'detection': detection, 'classifier': classifier})
     measurements = digest({'code': code_group(raw, MEASURE - {'morphology/calibration.py'}), 'anatomy': anatomy})
     analysis = digest([anatomy, measurements])

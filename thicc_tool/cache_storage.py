@@ -593,6 +593,27 @@ def _body_legacy_candidate(model, canonical, body_scope):
     return [(body_scope['body_key'], canonical, legacy, '02D-B exact body scope')]
 
 
+def existing_cache_dir(mod):
+    """Locate the established 067 instance without initializing or migrating it."""
+    mod = Path(mod).resolve()
+    if is_private(mod):
+        raise ValueError('Production accepted context requires a production model')
+    from wwmi_body_resources import scope_for_model
+    prepared = scope_for_model(mod)
+    scope = body_scope_record(prepared['source'], prepared['body']) if prepared else None
+    owner = Path(prepared['source']).resolve() if prepared else mod
+    canonical = canonical_path(owner)
+    identity = _body_storage_identity(scope) if scope else mod_identity(mod)
+    uid = identity['uid']
+    directory = CACHE_ROOT.resolve() / 'mods' / uid / 'instances' / hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]
+    manifest = read_json(directory.parent.parent / 'identity.json', {})
+    meta = read_json(directory / 'cache.json', {})
+    if (manifest.get('manifest') != identity['manifest'] or meta.get('universal_mod_id') != uid
+            or meta.get('canonical_path') != canonical or (scope is not None and meta.get('body_scope') != scope)):
+        raise ValueError('Accepted body cache is missing or stale. Analyze explicitly in Wardrobe.')
+    return directory
+
+
 def mod_cache_dir(mod):
     """One persistent index/sidecar store for all production detector inputs.
 
@@ -603,7 +624,7 @@ def mod_cache_dir(mod):
     mod = Path(mod).resolve()
     if is_private(mod):
         return mod
-    from wwmi_body_analysis import scope_for_model
+    from wwmi_body_resources import scope_for_model
     prepared = scope_for_model(mod)
     scope = body_scope_record(prepared['source'], prepared['body']) if prepared else None
     if scope is not None and scope['body_key'] != prepared['body_key']:
@@ -953,7 +974,7 @@ def _shared_key(section, record):
     try:
         if section in ('analysis', 'detection'):
             payload = record.get('payload')
-            from detection_cache import SCHEMA as analysis_schema
+            from context_keys import ANALYSIS_SCHEMA as analysis_schema
             if record.get('schema') != analysis_schema or not isinstance(payload, dict):
                 return None
             if record.get('integrity') != _wrapper_integrity(payload):
@@ -1168,10 +1189,11 @@ def _expected_shared(mod, cfg):
     Reuse the expensive raw mesh digest inside this storage layer when the
     original content and semantic DrawIndexed inventory are unchanged.
     """
-    import detection_cache as dc
+    import context_keys as dc
     from analysis_context import AnalysisOptions
     from source_versions import detection_keys
-    from thicc_edit import find_ini, DEFAULT_CFG, normalize_legacy_part_names, parse_draws
+    from wwmi_ini import find_ini, parse_draws
+    from context_config import DEFAULT_CFG, normalize_legacy_part_names
     from morphology_context import SCHEMA as context_schema, ANATOMICAL_SETTINGS
     from copy import deepcopy
     mod = Path(mod).resolve()
@@ -1192,7 +1214,7 @@ def _expected_shared(mod, cfg):
     identity = mod_identity(mod)
     fingerprint = (identity['uid'], _digest(signature), _digest(code),
                    options.effective_detection_mode, bool(options.debug), options.analysis_profile)
-    from wwmi_body_analysis import scope_for_model
+    from wwmi_body_resources import scope_for_model
     scope = scope_for_model(mod)
     if scope is not None and scope['body'].get('virtual_activation'):
         fingerprint += (_digest(scope['body']['default_states']),)
@@ -1220,8 +1242,8 @@ def _rebind_analysis(record, expected, ini, *, legacy_mesh_hash=None):
     offsets/visibility flags. Historical console remains historical.
     """
     from copy import deepcopy
-    from thicc_edit import parse_draws
-    from anatomical_reconstruction import reconstruct
+    from wwmi_ini import parse_draws
+    from wwmi_ini import reconstruct
     keys = {k: v for k, v in expected.items() if k != 'mod_path'}
     if not _compatible_record('analysis', record, keys, legacy_mesh_hash=legacy_mesh_hash):
         return None
@@ -1482,9 +1504,9 @@ def _read_shared_section(mod, directory, section, local, cfg, invalidated=None):
                     # Incomplete Wardrobe snapshots may be retained across
                     # code-only changes if their exact input assembly matches.
                     # This is not acceptance of a numerical morphology context.
-                    from wwmi_body_analysis import validate_result
-                    from thicc_edit import parse_draws
-                    from anatomical_reconstruction import reconstruct
+                    from wwmi_body_resources import validate_result
+                    from wwmi_ini import parse_draws
+                    from wwmi_ini import reconstruct
                     from copy import deepcopy
                     if local.get('integrity') == _wrapper_integrity(payload):
                         rebound = deepcopy(local)
@@ -1715,7 +1737,7 @@ def backup_originals(mod, *, required=False):
     mod = Path(mod).resolve()
     if is_private(mod):
         return None
-    from wwmi_body_analysis import scope_for_model
+    from wwmi_body_resources import scope_for_model
     if scope_for_model(mod) is not None:
         if required:
             raise ValueError('Physical morphology export for prepared bodies is not enabled yet.')

@@ -8,7 +8,7 @@ from PySide6.QtCore import QEvent,Qt,QTimer,QUrl,QItemSelectionModel
 from PySide6.QtGui import QDesktopServices,QColor,QActionGroup
 from PySide6.QtWidgets import *
 HERE=os.path.dirname(os.path.abspath(__file__))
-from anatomical_reconstruction import FULL_BODY
+from wwmi_ini import FULL_BODY
 from morphology_defaults import with_advanced_defaults, active_profile, switch_profile
 sys.path.insert(0,HERE)
 from morphology_help import HELP, help_label, help_widget, add_help
@@ -171,6 +171,7 @@ class App(QMainWindow):
         super().__init__(); self.setWindowTitle('Thicc Tool — WWMI | 2.2.10 · Workspace'); self.resize(1500,900); self.setMinimumSize(1000,650)
         self.preview_positions=None; self.busy=False; self.job=None; self.analysis=None; self.analyzed_mod=None; self.anatomy=set(); self.auto_lm={}; self.pending_mod=None; self.plot=None; self._populate_viewer=None; self._viewer_has_geometry=False; self._closing=False; self.library=[]; self.batch=None; self.library_last_dir=""
         self._body_catalog=None; self._body_source=None; self._body_key=None; self._body_model=None; self._wardrobe_dirty=False
+        self._wardrobe_presented=None; self._measurement_draft=None
         self._morphology_binding=None; self._morphology_loaded=None
         try: self._distribution_version=(Path(HERE).parent/'VERSION').read_text(encoding='utf-8-sig').strip()
         except OSError: self._distribution_version='unknown'
@@ -316,6 +317,7 @@ class App(QMainWindow):
         self.experiment_status=QLabel('Experiments — Ready'); self.experiment_status.setObjectName('footer'); l.addWidget(self.experiment_status)
         from experiment_workspace import ExperimentWorkspace
         self.experiments=ExperimentWorkspace(self,HERE,te.find_ini); setup_workspace(self,vertical,split,right,center,self.experiments,logbox,actions); vertical.setSizes([650,180])
+        self._wardrobe_panel=left; left.installEventFilter(self)
         for title,items in [('File',[('Browse folder',self.pick),('Open folder',self.open_folder),('Exit',self.close)]),('Tools',[('Analyze',self.analyze),('Show / hide',self.toggle_visibility)]),('View',[]),('Help',[('Manual',self.manual),('Anatomical assignments',self.show_assignment_guide),('About',self.about)])]:
             menu=self.menuBar().addMenu(title)
             for text,fn in items: menu.addAction(text,fn)
@@ -349,7 +351,9 @@ class App(QMainWindow):
             if w.isCheckable(): w.toggled.connect(self._live_changed)
         self.belly_advanced.toggled.connect(self._live_changed)
         self.mod.w.textChanged.connect(lambda _:self._stop_live())
-        for v in self.lm.values(): v.w.textChanged.connect(self._live_changed)
+        for v in self.lm.values():
+            v.w.textChanged.connect(self._wardrobe_measurements_changed)
+            v.w.textChanged.connect(self._live_changed)
 
     def _live_toggle(self, enabled):
         self._stop_live()
@@ -502,7 +506,7 @@ class App(QMainWindow):
         for row in self.tree.get_children():
             role=ROLE_KEYS.get(self.tree.set(row,'role'))
             if role: self.tree.item(row,tags=(role,))
-            self.refresh_role_tooltip(row)
+            if self._wardrobe_presented is self.analysis: self.refresh_role_tooltip(row)
         self._refresh_workspace72()
         self.log.update_semantic_colors(dark)
 
@@ -589,16 +593,8 @@ class App(QMainWindow):
         else:self.anatomy.discard(parent)
 
     def _virtual_view_names(self,names):
-        out=[]
-        selected=set(names)
-        for n in names:
-            if n in self._virtual_hidden:continue
-            if self._virtual_parent.get(n) in selected:continue
-            children=self._virtual_groups.get(n,[])
-            if children and any(c in self._virtual_hidden for c in children):
-                out.extend(c for c in children if c not in self._virtual_hidden)
-            else:out.append(n)
-        return list(dict.fromkeys(out))
+        from viewer_request import visible_parts
+        return list(visible_parts(names,self._virtual_groups,self._virtual_parent,self._virtual_hidden))
 
     def part_double_clicked(self,row,col):
         if self.busy: return
@@ -607,7 +603,7 @@ class App(QMainWindow):
         elif col == 0 and 0 <= row < self.tree.rowCount():
             self.tree.clearSelection()
             self.tree.selectRow(row)
-            self.view3d()
+            self.view3d(names=(self.tree.item(row,'text'),))
 
     def say(self,s): say_plain(self,s)
     def show_assignment_guide(self):
@@ -684,6 +680,10 @@ class App(QMainWindow):
             raise
 
     def eventFilter(self, watched, event):
+        # A Wardrobe presentation belongs to its own visible panel, not to
+        # the operation that last published the active body context.
+        if watched is getattr(self,'_wardrobe_panel',None) and event.type()==QEvent.Type.Show:
+            self._ensure_wardrobe_presentation()
         if self.plot is not None and watched is self.plot.interactor:
             kind=event.type()
             if kind==QEvent.Type.MouseButtonPress and event.button()==Qt.MouseButton.LeftButton:
@@ -701,10 +701,12 @@ class App(QMainWindow):
                 origin=getattr(self,'_viewer_click_origin',None)
                 self._viewer_click_origin=None
                 if origin is not None and (event.position().toPoint()-origin).manhattanLength()<QApplication.startDragDistance():
-                    self._pick_wardrobe_part(watched,event.position())
+                    name=self._viewer_pick_part(watched,event.position())
+                    if name is not None and self._workspace72_current==1:
+                        self._select_wardrobe_part(name)
         return super().eventFilter(watched,event)
 
-    def _pick_wardrobe_part(self, widget, point):
+    def _viewer_pick_part(self, widget, point):
         picker=getattr(self,'_viewer_picker',None)
         if not picker or self.busy or not self._viewer_has_geometry or self.analyzed_mod!=self._active_model():
             return
@@ -720,7 +722,9 @@ class App(QMainWindow):
         hit=self._viewer_part_actors.get(actor.GetAddressAsString('')) if actor is not None else None
         if hit is None:
             return
-        name=hit[1]
+        return hit[1]
+
+    def _select_wardrobe_part(self,name):
         row=self._virtual_parent_row(self._virtual_parent.get(name,name))
         if row is not None:
             self.tree.setCurrentCell(row,0,QItemSelectionModel.SelectionFlag.ClearAndSelect |
@@ -745,37 +749,45 @@ class App(QMainWindow):
 
     def show_full_body(self,live=False,live_started=None,operation_started=None):
         viewer_started=time.monotonic()
-        if not self.analysis or not self.tree.rowCount() or self.tree.item(0,'text')!=FULL_BODY:
+        if not self.analysis:
             if operation_started is not None: self._morphology_elapsed(operation_started,False)
             return
-        self.tree.clearSelection(); self.tree.selectRow(0); self.view3d(live=live,live_started=live_started,operation_started=operation_started,_viewer_started=viewer_started)
+        self._render_view(live=live,live_started=live_started,operation_started=operation_started,
+                    _viewer_started=viewer_started,names=(FULL_BODY,))
 
-    def view3d(self,live=False,live_started=None,operation_started=None,_viewer_started=None):
+    def view3d(self,live=False,live_started=None,operation_started=None,_viewer_started=None,*,names=None):
+        """UI View action: translate an explicit Wardrobe selection, if any."""
+        if names is None:
+            names=tuple(self.tree.item(i,'text') for i in self.tree.selection()) if self._workspace72_current==1 else (FULL_BODY,)
+        return self._render_view(live=live,live_started=live_started,operation_started=operation_started,
+                                 _viewer_started=_viewer_started,names=names)
+
+    def _render_view(self,*,names,live=False,live_started=None,operation_started=None,_viewer_started=None):
+        """Render explicit geometry selection; no Wardrobe presentation reads."""
         total_started=time.monotonic() if _viewer_started is None else _viewer_started
         if not live: self._stop_live()
         if self.busy:return
         if not self.analysis or self.analyzed_mod!=self._active_model(): return messagebox.showinfo('Viewer','Analyze the mod first.')
-        names=[self.tree.item(i,'text') for i in self.tree.selection()]
         full_body=FULL_BODY in names
-        if full_body and self.analysis.get('multibuffer'):
-            names=self.analysis['default_draws']
-        elif full_body:
-            try:
-                from viewer_full_body import resolve
-                reference,self._full_body_resolution_cache,profile=resolve(
-                    self.analysis['ini'],te.parse_draws,getattr(self,'_full_body_resolution_cache',None))
-                names=reference['active']
-                self.say('[Full Body] %d resolved default draws; %d unknown; %d duplicate ranges skipped.\n'%(len(names),len(reference['uncertain']),len(reference['duplicates'])))
+        from viewer_request import resolve_selection, ViewerRequest, virtual_part_maps
+        groups,parents=virtual_part_maps(self.analysis.get('subparts',{}))
+        try:
+            names,self._full_body_resolution_cache,reference,profile=resolve_selection(
+                self.analysis['ini'],names,
+                default_draws=self.analysis['default_draws'] if self.analysis.get('multibuffer') else None,
+                cache=getattr(self,'_full_body_resolution_cache',None),
+                groups=groups,parents=parents,hidden=self._virtual_hidden)
+            if reference is not None:
+                self.say('[Full Body] %d resolved default draws; %d unknown; %d duplicate ranges skipped.\n'%(len(reference['active']),len(reference['uncertain']),len(reference['duplicates'])))
                 if not profile['hit']:
                     for name in reference['uncertain']:
                         self.say('[Full Body 071] Unresolved draw: '+name+'\n')
                     for note in reference['notes']:
                         self.say('[Full Body 071] '+note+'\n')
-            except Exception as e:
-                self.say('[Full Body] '+str(e)+'\n')
-                self.say('[Viewer 071] TOTAL (resolution failed): %.3f s\n'%(time.monotonic()-total_started))
-                return
-        names=self._virtual_view_names(names)
+        except Exception as e:
+            self.say('[Full Body] '+str(e)+'\n')
+            self.say('[Viewer 071] TOTAL (resolution failed): %.3f s\n'%(time.monotonic()-total_started))
+            return
         if not names:
             if full_body:self.say('[Viewer 071] TOTAL (no visible geometry): %.3f s\n'%(time.monotonic()-total_started))
             return messagebox.showinfo('Viewer','No visible selected parts.')
@@ -783,7 +795,7 @@ class App(QMainWindow):
         generation=self._live_generation
         mod=self.analyzed_mod
         if self._body_is_complex():
-            from wwmi_body_analysis import assert_current
+            from wwmi_body_resources import assert_current
             try: assert_current(mod)
             except (ValueError,OSError) as exc:
                 self.busy=False; messagebox.showwarning('Viewer',str(exc)); return
@@ -860,15 +872,12 @@ class App(QMainWindow):
 
         from queue import Empty, SimpleQueue
         from threading import Thread
-        from viewer3d import geometry
-
         responses=SimpleQueue()
-        layout=self.analysis.get('viewer_layout')
+        request=ViewerRequest(mod,ini,tuple(names),mode,wire,preview,self.analysis.get('viewer_layout'),full_body)
 
         def prepare():
             try:
-                data=geometry(mod,ini,names,mode=mode,preview_positions=preview,
-                              include_ids=True,layout=layout)
+                data=request.geometry()
                 responses.put((data,None))
             except Exception as exc:
                 responses.put((None,exc))
@@ -1034,7 +1043,8 @@ class App(QMainWindow):
         from source_versions import assert_unchanged
         assert_unchanged()
         if mode != 'diagnose':
-            from wwmi_body_analysis import scope_for_model, catalog, _ini_stamps
+            from wwmi_body_resources import scope_for_model, _ini_stamps
+            from wwmi_body_analysis import catalog
             if scope_for_model(m) is not None:
                 raise ValueError('Prepared body export is not enabled yet.')
             # Restore can be invoked without an earlier analysis. Also guard
@@ -1543,9 +1553,20 @@ class App(QMainWindow):
             messagebox.showinfo('Thicc Tool','Select and analyze a body in Wardrobe first.')
         return model
 
+    def _body_label(self,key):
+        # All selectors use the neutral inventory, not one another's widgets.
+        bodies=self._body_catalog['inventory']['bodies']
+        for i,body in enumerate(bodies,1):
+            if body['body_key']==key:
+                label=body['ini']
+                if sum(other['ini']==label for other in bodies)>1: label+=' · Body '+str(i)
+                if body.get('errors'): label+=' (unresolved resources)'
+                return label
+        return ''
+
     def _analysis_display_name(self, model):
         if self._body_is_complex() and model==self._body_model:
-            label=self.body_selector.currentText()
+            label=self._body_label(self._body_key)
             return Path(self._body_source).name+' — '+label
         return Path(model).name
 
@@ -1556,6 +1577,7 @@ class App(QMainWindow):
         self.analysis=None; self.analyzed_mod=None; self.pending_mod=None
         self.preview_positions=None; self._viewer_has_geometry=False
         self._wardrobe_dirty=False; self.anatomy=set(); self.auto_lm={}
+        self._wardrobe_presented=None; self._measurement_draft=None; self._virtual_hidden=set()
         self.tree.setRowCount(0); self.cache_note.hide()
         for field in self.lm.values(): field.set('')
         if self.plot is not None:
@@ -1576,7 +1598,7 @@ class App(QMainWindow):
                 key=body['body_key']; ready,reason=states.get(key,(False,'Not analyzed'))
                 if key==self._body_key and self.analysis and not self.analysis.get('ready'):
                     ready=False; reason='Review in Wardrobe'
-                label=self.body_selector.itemText(self.body_selector.findData(key)) or body['ini']
+                label=self._body_label(key)
                 locked=not ready and 'until Restore original' in reason
                 combo.addItem(label+(' — Ready' if ready else ' — Locked until Restore' if locked else ' — Review'),key)
                 item=combo.model().item(combo.count()-1)
@@ -1636,21 +1658,18 @@ class App(QMainWindow):
             return load_cached_body(source,inventory,key)
         def complete(data):
             model,res,binding,console=data
-            # One active body is still shared by Preview/Apply and the viewer.
-            # The Wardrobe control reflects it silently, not as an input event.
+            # Adopt the neutral active-body pointer. Wardrobe presents that
+            # context only when its panel is explicitly opened.
             self._body_key=key; self._body_model=model; self.pending_mod=None
-            blocked=self.body_selector.blockSignals(True)
-            try: self.body_selector.setCurrentIndex(self.body_selector.findData(key))
-            finally: self.body_selector.blockSignals(blocked)
             self.log.clear()
             self.say('[02D-D] Morphology body: '+self._analysis_display_name(model)+' | accepted cache only\n')
             self.say('===== BEGIN CACHED ANALYSIS OUTPUT (historical) =====\n'+console.rstrip('\n')+'\n===== END CACHED ANALYSIS OUTPUT =====\n')
-            if on_selected is None:
-                self._present_body_analysis(model,res,body_switch=True,body_binding=binding)
-            else:
-                self._present_body_analysis(model,res,body_switch=True,body_binding=binding,render_view=False)
-            self.cache_note.setText('FULL CACHE — accepted body context.'); self.cache_note.setStyleSheet('color:#2e9d70'); self.cache_note.show()
+            self._adopt_body_context(model,res,body_switch=True)
+            self._load_morphology_context(model,res,binding=binding)
+            self._sync_output_restriction()
             self.status.setText('Body ready | FULL CACHE')
+            if on_selected is None: self._show_current_body()
+            self.say('[Patch 02J-I-C] Morphology presentation completed | accepted context + viewer; Wardrobe untouched.\n')
             self.say('[Patch 02D-D] Morphology Body Pointer completed | cache + presentation %.3f s | no Analyze\n'%(time.monotonic()-started))
             if on_selected is not None: on_selected()
         def failed(error):
@@ -1662,20 +1681,19 @@ class App(QMainWindow):
     def _run_body_output(self,mode,started,*,fallback_key=None):
         from copy import deepcopy
         from queue import SimpleQueue
-        from detection_cache import anatomy_settings
         from morphology_groups import save, edited_parameters, require_output_owner
         if mode in ('write','restore') and self.experiments.blocks_write(self._body_source):
             return messagebox.showwarning('Experiments','Close Live Belly Lab before writing the same mod.')
         try:
             binding=deepcopy(self._morphology_binding)
-            candidate=None; current=None
+            current=None; measurement_draft=None
             if mode!='restore':
-                if not self.analysis or not self.analysis.get('ready') or self._wardrobe_dirty or binding is None:
+                if not self.analysis or not self.analysis.get('ready') or binding is None:
                     raise ValueError('Review Wardrobe and use Save and analyze first.')
                 require_output_owner(binding['identity'],self._body_key)
                 model=self._active_model()
-                # Read widget state on the Qt thread, but no storage/locks here.
-                candidate=self.write_cfg(model,dry=True,base={})
+                measurement_draft=deepcopy(self._measurement_draft)
+                if isinstance(measurement_draft,str): raise ValueError(measurement_draft)
                 current=self._capture_body_morphology()
         except (ValueError,OSError,RuntimeError) as exc:
             return messagebox.showwarning('Morphology',str(exc))
@@ -1686,14 +1704,12 @@ class App(QMainWindow):
         saved_binding=[]
         def work():
             from morphology_library import _SESSION_RESULTS
-            if candidate is not None:
-                saved=read_section(model,'thicc.json',{}) or {}
-                # Preserve hidden measurement overrides that write_cfg normally
-                # carries over from its storage base.
-                candidate['landmarks']={**{k:v for k,v in saved.get('landmarks',{}).items()
-                                            if k not in dict(LANDMARKS)},**candidate['landmarks']}
-                if anatomy_settings(candidate)['landmarks']!=anatomy_settings(saved)['landmarks']:
-                    raise ValueError('Anatomical assignments or measurements changed. Save and analyze first.')
+            if mode!='restore':
+                if measurement_draft is not None:
+                    saved=read_section(model,'thicc.json',{}) or {}
+                    expected={k:v for k,v in saved.get('landmarks',{}).items() if k in dict(LANDMARKS)}
+                    if measurement_draft!=expected:
+                        raise ValueError('Anatomical assignments or measurements changed. Save and analyze first.')
                 if current!=loaded and save(binding,edited_parameters(binding['parameters'],current)):
                     progress.put('[02H] '+('Linked group' if binding['linked'] else 'Independent body')+' morphology settings saved.\n')
                 saved_binding.append(binding)
@@ -1745,7 +1761,7 @@ class App(QMainWindow):
 
     def _choose_body_fallback(self,result):
         choices=result['choices']
-        labels=[self.body_selector.itemText(self.body_selector.findData(k)) or ini for k,ini in choices]
+        labels=[self._body_label(k) or ini for k,ini in choices]
         # Include the INI when labels coincide, so each choice is unambiguous.
         labels=[label if labels.count(label)==1 else label+' — '+ini for label,(_,ini) in zip(labels,choices)]
         default=next((i for i,(k,_) in enumerate(choices) if k==self._body_key),0)
@@ -1842,11 +1858,8 @@ class App(QMainWindow):
             self.body_selector.blockSignals(False)
             self._analyze_model(self._body_model,force=force,config=config)
             return
-        for i,b in enumerate(bodies,1):
-            label=b['ini']
-            if sum(other['ini']==b['ini'] for other in bodies)>1: label+=' · Body '+str(i)
-            if b['errors']: label+=' (unresolved resources)'
-            self.body_selector.addItem(label,b['body_key'])
+        for b in bodies:
+            self.body_selector.addItem(self._body_label(b['body_key']),b['body_key'])
         self.body_selector_row.setVisible(len(bodies)>1)
         self.body_selector.blockSignals(False)
         self.say('[02D-B] Discovered %d bodies | %d morphology groups | %d shared physical buffers\n'%
@@ -2031,6 +2044,26 @@ class App(QMainWindow):
         cfg.pop('waist_morphology',None)
         return cfg
 
+    def _wardrobe_landmark_overrides(self):
+        lm = {}
+        for k, _ in LANDMARKS:
+            s = self.lm[k].get().strip().replace(",", ".")
+            if not s:
+                continue
+            try:
+                v = float(s)
+            except ValueError:
+                raise ValueError("Invalid measurement in '%s': %s" % (k, s))
+            if k not in self.auto_lm or abs(v - self.auto_lm[k]) > 0.05:
+                lm[k] = v
+        return lm
+
+    def _wardrobe_measurements_changed(self,*args):
+        if self._wardrobe_presented is not self.analysis or not self.analysis:
+            return
+        try: self._measurement_draft=self._wardrobe_landmark_overrides()
+        except ValueError as exc: self._measurement_draft=str(exc)
+
     def write_cfg(self, m, dry=False, *, base=None):
         cfg = self.read_cfg(m) if base is None else dict(base)
         active=self._morphology_values()
@@ -2047,7 +2080,12 @@ class App(QMainWindow):
             # singleton settings, without copying a linked group into it.
             self._save_body_morphology()
             if base is None: cfg=self.read_cfg(m)
-        if self.analysis and self.analyzed_mod == os.path.abspath(m):
+        if self.analysis and self.analyzed_mod == os.path.abspath(m) and self._wardrobe_presented is not self.analysis:
+            from context_config import ANATOMICAL_SETTINGS
+            from copy import deepcopy
+            for key in ANATOMICAL_SETTINGS:
+                if key in self.analysis['cfg']: cfg[key]=deepcopy(self.analysis['cfg'][key])
+        if self.analysis and self.analyzed_mod == os.path.abspath(m) and self._wardrobe_presented is self.analysis:
             roles = {self.tree.item(i, "text"): ROLE_KEYS.get(self.tree.set(i, "role"),self._virtual_base_roles.get(self.tree.item(i,"text"),'garment'))
                      for i in self.tree.get_children() if self.tree.item(i,"text")!=FULL_BODY and self.tree.item(i,"text") not in self._virtual_parent}
             cfg['virtual_subparts']={n:{key:dict(role=self._virtual_roles[key],anatomy=key in self.anatomy)
@@ -2056,18 +2094,13 @@ class App(QMainWindow):
             cfg["skin"] = [n for n, r in roles.items() if r == "skin"]
             cfg["freeze"] = [n for n, r in roles.items() if r == "frozen"]
             cfg["move"] = [n for n, r in roles.items() if r == "garment"]
-        lm = {}
-        for k, _ in LANDMARKS:
-            s = self.lm[k].get().strip().replace(",", ".")
-            if not s:
-                continue
-            try:
-                v = float(s)
-            except ValueError:
-                raise ValueError("Invalid measurement in '%s': %s" % (k, s))
-            if k not in self.auto_lm or abs(v - self.auto_lm[k]) > 0.05:
-                lm[k] = v
-        cfg["landmarks"] = {**{k: v for k, v in cfg.get("landmarks", {}).items() if k not in self.lm}, **lm}
+        if self._wardrobe_presented is self.analysis and self.analysis and self.analyzed_mod==os.path.abspath(m):
+            lm=self._wardrobe_landmark_overrides()
+            cfg["landmarks"] = {**{k: v for k, v in cfg.get("landmarks", {}).items() if k not in self.lm}, **lm}
+        elif self.analysis and self.analyzed_mod==os.path.abspath(m):
+            # No table exists for this accepted body yet. Keep the published
+            # assignments rather than reading the previous body's widgets.
+            cfg['landmarks']=dict(self.analysis['cfg'].get('landmarks',{}))
         if dry: return cfg
         write_section(m, "thicc.json", cfg)
 
@@ -2090,7 +2123,8 @@ class App(QMainWindow):
             if not res:
                 return False
             if self._body_is_complex():
-                from wwmi_body_analysis import assert_current, validate_result
+                from wwmi_body_resources import assert_current
+                from wwmi_body_analysis import validate_result
                 assert_current(m); validate_result(m,res)
             if force and res.get('_proposal'):
                 from detection_cache import accept_proposal
@@ -2125,20 +2159,39 @@ class App(QMainWindow):
             return self._present_body_analysis(m,res)
         self.start_analysis(m, done, force=force, config=config)
 
-    def _present_body_analysis(self,m,res,*,body_switch=False,body_binding=None,render_view=True):
-        """Adopt accepted data; rendering is shared, analysis/navigation is not."""
+    def _adopt_body_context(self,m,res,*,body_switch=False):
+        """Neutral active model and geometry state; no Wardrobe widgets."""
         if body_switch and self.plot is not None:
             self.plot.clear(); self.plot.render()
-        self.analysis = res
+        self.analysis=res
+        self.analyzed_mod=os.path.abspath(m)
         self._wardrobe_dirty=False
+        self._measurement_draft=None
+        self._virtual_hidden=set()
         self._viewer_has_geometry=False
         self.preview_positions=None
-        self.analyzed_mod = os.path.abspath(m)
+
+    def _ensure_wardrobe_presentation(self):
+        """Materialize only on a Wardrobe request, never from Morphology."""
+        if (self.analysis and self.analyzed_mod==self._active_model()
+                and self._wardrobe_presented is not self.analysis):
+            self._present_wardrobe_context(self.analysis)
+            if self.analysis.get('_cache',{}).get('source')=='full_cache':
+                self.cache_note.setText('FULL CACHE — accepted body context.')
+                self.cache_note.setStyleSheet('color:#2e9d70'); self.cache_note.show()
+
+    def _present_wardrobe_context(self,res):
+        """Project an existing analysis onto Wardrobe, including measurements."""
+        if self._body_is_complex():
+            blocked=self.body_selector.blockSignals(True)
+            try: self.body_selector.setCurrentIndex(self.body_selector.findData(self._body_key))
+            finally: self.body_selector.blockSignals(blocked)
         self.anatomy = set(res["cfg"].get("anatomy", []))
-        self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(res.get('split_parents',[])); self._virtual_hidden=set(); self._virtual_base_roles={}; self._virtual_specs={}; self._virtual_roles={}; self._virtual_labels=dict(res['cfg'].get('labels',{}))
+        self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(res.get('split_parents',[])); self._virtual_base_roles={}; self._virtual_specs={}; self._virtual_roles={}; self._virtual_labels=dict(res['cfg'].get('labels',{}))
         self.tree.delete(*self.tree.get_children())
         self.tree.insert('', 'end', text=FULL_BODY, values=('Default INI assembly','Virtual','View only','—','—','—','—','—'),tags=('frozen',))
         self.tree.item(0,0).setToolTip('Read-only assembled default configuration; not saved as a real part.')
+        self.tree.selectRow(0)
         for n, role, z0, z1, nv, reg in res["parts"]:
             self.tree.insert("", "end", text=n,
                              values=(res["cfg"].get("labels", {}).get(n, ""), "Visible" if res["draw_meta"][n]["visible"] else "Hidden", ROLES[role], "Yes" if n in self.anatomy else "No", reg or "-", "%.1f" % z0, "%.1f" % z1, nv),
@@ -2165,8 +2218,21 @@ class App(QMainWindow):
                     else:self.anatomy.discard(key)
                 self._virtual_summary(n)
         self.say('[Patch 073] Lazy Wardrobe completed | rows=%d | islands deferred=%d\n'%(self.tree.rowCount(),len(self._virtual_parent)))
-        if self._body_is_complex() and not body_switch:
-            self.say('[Patch 02D-B] Body Analyze & Wardrobe integration completed | %d physical elements\n'%len(res['parts']))
+        cfg=res["cfg"]
+        over = cfg.get("landmarks", {})
+        L = res["landmarks"]
+        self.auto_lm = res.get("natural", L)
+        for k, _ in LANDMARKS:
+            value = over.get(k, L.get(k))
+            field=self.lm[k]
+            blocked=field.w.blockSignals(True)
+            try: field.set(str(value) if value is not None else "")
+            finally: field.w.blockSignals(blocked)
+        self._wardrobe_presented=res
+        self._wardrobe_measurements_changed()
+
+    def _load_morphology_context(self,m,res,*,binding=None):
+        """Load controls owned by Morphology from accepted data and settings."""
         cfg = res["cfg"]
         self._morphology_binding=None; self._morphology_loaded=None
         self.morphology_group_notice.hide(); self.workspace_tabs.widget(1).setEnabled(True)
@@ -2174,7 +2240,7 @@ class App(QMainWindow):
         if self._body_is_complex():
             from morphology_groups import load, effective_config
             try:
-                self._morphology_binding=body_binding if body_switch else load(self._body_source,self._body_catalog['inventory'],self._body_key,m,cfg)
+                self._morphology_binding=binding if binding is not None else load(self._body_source,self._body_catalog['inventory'],self._body_key,m,cfg)
                 morph_cfg=effective_config(cfg,self._morphology_binding)
                 for message in self._morphology_binding['messages']:
                     self.say('[02H] '+message+'\n')
@@ -2188,7 +2254,6 @@ class App(QMainWindow):
                 # Keep Wardrobe usable even if a group index is damaged.
                 # Never overwrite or silently repair that index.
                 self.say('[02H] Morphology settings unavailable: '+str(exc)+'\n')
-                self.body_notice.setText(self.body_notice.text()+' Morphology settings unavailable: '+str(exc))
                 self.morphology_group_notice.setText('Morphology settings unavailable: '+str(exc))
                 self.morphology_group_notice.show()
                 self.workspace_tabs.widget(1).setEnabled(False)
@@ -2204,18 +2269,22 @@ class App(QMainWindow):
         if self._morphology_binding is not None:
             self._morphology_loaded=self._capture_body_morphology()
             self.say('[Patch 02H] Morphology Group Linking completed.\n')
-        over = cfg.get("landmarks", {})
-        L = res["landmarks"]
-        self.auto_lm = res.get("natural", L)
-        for k, _ in LANDMARKS:
-            value = over.get(k, L.get(k))
-            self.lm[k].set(str(value) if value is not None else "")
-        self.status.config(text="Body ready." if body_switch else "Analysis ready." if res.get("ready") else "Analysis incomplete: review parts and analyze again.")
-        if not body_switch: self._refresh_morph_body_selector()
-        else: self._sync_output_restriction()
         self._stop_live()  # loading saved values is not a user edit
-        if self.batch is None and render_view:
-            self.viewer_mode.set("Current"); QTimer.singleShot(0,self.show_full_body)
+
+    def _show_current_body(self):
+        self.viewer_mode.set('Current')
+        QTimer.singleShot(0,self.show_full_body)
+
+    def _present_body_analysis(self,m,res):
+        """Explicit Analyze completion: publish data and present Wardrobe."""
+        self._adopt_body_context(m,res)
+        self._present_wardrobe_context(res)
+        if self._body_is_complex():
+            self.say('[Patch 02D-B] Body Analyze & Wardrobe integration completed | %d physical elements\n'%len(res['parts']))
+        self._load_morphology_context(m,res)
+        self.status.config(text="Analysis ready." if res.get("ready") else "Analysis incomplete: review parts and analyze again.")
+        self._refresh_morph_body_selector()
+        if self.batch is None: self._show_current_body()
         return True
 
     def confirm_detection_changes(self,changes,res):
@@ -2249,6 +2318,7 @@ class App(QMainWindow):
     def toggle_visibility(self, rows=None):
         if self.busy or not self.analysis or not self.analyzed_mod:
             return
+        if rows is None: self._ensure_wardrobe_presentation()
         if self._active_model() != self.analyzed_mod:
             messagebox.showwarning("Wardrobe", "Analyze this folder first.")
             return

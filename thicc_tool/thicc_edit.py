@@ -50,20 +50,7 @@ PRESETS = {
 VERSION = "0.2.4-002"
 BOUNCE_LEVELS = ("normal", "soft", "medium", "extra")
 
-DEFAULT_CFG = {
-    "bounce": "normal",
-    "morphology_engine": "Legacy",
-    "legacy_hip_repair": True,
-    "preset": "pear",
-    "amounts": {},            # per-key overrides of the preset multipliers
-    "belly_morphology": {"amount": 0.0, "advanced": False},
-    "inner_fill": False,      # close the thighs (Rover "Closed Thighs" variant)
-    "skin": [],               # part names; empty = automatic
-    "freeze": [],             # extra part names never moved
-    "move": [],               # part names forced to move (overrides auto freeze)
-    "landmarks": {},          # overrides, e.g. {"crotch": 80.0}
-    "anatomy": [],            # draw parts used to reconstruct the skeleton
-}
+from context_config import DEFAULT_CFG
 
 SKIN_RE = re.compile(r"身体|身體|body|skin|裸|nude|naked|素体", re.I)
 NOT_SKIN_RE = re.compile(r"strap|stocking|sock|glove|shoe|boot|bikini|leotard|cloth|dress|skirt|"
@@ -612,140 +599,7 @@ def penetration(name, A0, A1, B0, B1, tri, sc, allow_s, zlim, cell=3.0):
 
 
 # ================================================================ mod loading
-def find_ini(mod):
-    best, n = None, -1
-    for f in os.listdir(mod):
-        if not f.lower().endswith(".ini") or "disabled" in f.lower():
-            continue
-        t = open(os.path.join(mod, f), encoding="utf-8", errors="replace").read()
-        c = t.count("drawindexed")
-        if c > n and "Meshes/Position.buf" in t.replace("\\", "/"):
-            best, n = f, c
-    if not best:
-        sys.exit("no WWMI ini with drawindexed + Meshes/Position.buf in " + mod)
-    return os.path.join(mod, best)
-
-
-DRAW_RE = re.compile(r"^(\s*)(;[ \t]*)?(drawindexed\s*=\s*(\d+),\s*(\d+)(?:,\s*(-?\d+))?)(?=\s|;|$)", re.I)
-
-def parse_draws(ini, comps=None, metadata=None):
-    """Map stable part names to index ranges in the conventional mesh buffers."""
-    lines = open(ini, encoding="utf-8", errors="replace").read().splitlines()
-    out = {}
-    comp = None
-    indirect_lines = set()
-    for i, l in enumerate(lines):
-        h = re.match(r"\s*\[TextureOverrideComponent(\d+)\]", l, re.I)
-        if h:
-            comp = h.group(1)
-            continue
-        if re.match(r"\s*\[", l):
-            comp = None
-            continue
-        d = DRAW_RE.match(l)
-        if not d or int(d.group(4)) == 0:
-            continue
-        if comp is None:
-            indirect_lines.add(i + 1)
-            continue
-        name = None
-        back = []
-        for b in lines[max(i - 4, 0):i][::-1]:
-            if DRAW_RE.match(b) or re.match(r"\s*(endif|\[)", b, re.I):
-                break
-            back.append(b)
-        for b in back:
-            m = re.match(r"\s*;\s*Draw (.+)$", b)
-            if m:
-                name = m.group(1).strip()
-                break
-        if name is None:
-            name = "Component %s - Line %d" % (comp, i + 1)
-        base, n = name, 2
-        while name in out:
-            name = "%s (%d)" % (base, n)
-            n += 1
-        out[name] = (int(d.group(5)), int(d.group(4)))
-        if metadata is not None:
-            metadata[name] = dict(line=i+1, visible=d.group(2) is None, draw=d.group(3), component=int(comp))
-        if comps is not None:
-            comps[name] = int(comp)
-
-    if indirect_lines:
-        from collections import Counter
-        from pathlib import Path
-        from wwmi_draw_resources import analyze
-
-        source = Path(ini).resolve()
-        try:
-            inventory = analyze(source)
-        except (OSError, ValueError):
-            return out
-        if inventory['structure_type'] != 'indirect_single_buffer':
-            return out
-
-        root_draws = [draw for draw in inventory['draws']
-                      if Path(draw['source_file']) == source]
-        calls = Counter(draw['source_line'] for draw in root_draws)
-        for draw in root_draws:
-            line = draw['source_line']
-            # Wardrobe toggles an INI line. A shared call site or included file
-            # cannot be exposed as an independently editable part.
-            if line not in indirect_lines or calls[line] != 1 or draw['validation'] != 'valid':
-                continue
-            component = draw['component']
-            label = draw['label'] or draw['source_section']
-            base = f'Component {component}.{label} [{source.name}:{line}]'
-            name, suffix = base, 2
-            while name in out:
-                name = f'{base} ({suffix})'
-                suffix += 1
-            out[name] = (draw['start'], draw['count'])
-            if metadata is not None:
-                metadata[name] = dict(line=line, visible=draw['visible'],
-                                      draw=DRAW_RE.match(lines[line - 1]).group(3),
-                                      component=component)
-            if comps is not None:
-                comps[name] = component
-    return out
-
-
-def set_visibility(ini, expected, visible):
-    """Only change comment markers, preserving bytes, BOM and line endings."""
-    import tempfile
-    raw = open(ini, 'rb').read()
-    lines = raw.splitlines(keepends=True)
-    current = {}
-    parse_draws(ini, metadata=current)
-    for name, old in expected.items():
-        now = current.get(name)
-        if now != old:
-            raise ValueError('The INI has changed: analyze again before changing visibility.')
-        i = now['line'] - 1
-        line = lines[i]
-        match = re.match(rb'^([ \t]*)(;[ \t]*)?(drawindexed[ \t]*=)', line, re.I)
-        if not match:
-            raise ValueError('The expected DrawIndexed entry was not found.')
-        if visible and match.group(2):
-            lines[i] = line[:match.start(2)] + line[match.end(2):]
-        elif not visible and not match.group(2):
-            lines[i] = line[:match.end(1)] + b'; ' + line[match.end(1):]
-    updated = b''.join(lines)
-    if updated != raw:
-        backup = ini + '.wardrobe.bak'
-        if not os.path.exists(backup):
-            with open(backup, 'xb') as f: f.write(raw)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(ini)))
-        try:
-            with os.fdopen(fd, 'wb') as f: f.write(updated)
-            if open(ini, 'rb').read() != raw:
-                raise ValueError('The INI changed during the operation.')
-            os.replace(tmp, ini)
-        finally:
-            if os.path.exists(tmp): os.unlink(tmp)
-    result = {}
-    parse_draws(ini, metadata=result)
-    return result
+from wwmi_ini import find_ini, DRAW_RE, parse_draws, set_visibility
 
 
 def load_bones(M, N):
@@ -856,27 +710,7 @@ def measure(P, skin, H, skin_tri):
     return L
 
 
-def normalize_legacy_part_names(cfg, draws):
-    """Migrate only generated legacy part IDs; preserve real mod names and labels."""
-    def resolve(name):
-        if not isinstance(name, str) or name in draws:
-            return name
-        # Historical non-English spelling, encoded to keep source text English.
-        match = re.fullmatch(r"Component (\d+) - L\u00ednea (\d+)( \(\d+\))?", name)
-        if match:
-            candidate = "Component %s - Line %s%s" % (match[1], match[2], match[3] or "")
-            if candidate in draws:
-                return candidate
-        return name
-    for key in ("skin", "freeze", "move", "anatomy", "_auto_skin"):
-        if isinstance(cfg.get(key), list):
-            cfg[key] = [resolve(name) for name in cfg[key]]
-    if isinstance(cfg.get("labels"), dict):
-        labels = cfg["labels"]
-        cfg["labels"] = {resolve(name): value for name, value in labels.items()}
-        # If both names are present, the current ID takes precedence.
-        cfg["labels"].update({name: value for name, value in labels.items() if name in draws})
-    return cfg
+from context_config import normalize_legacy_part_names
 
 
 # ================================================================ main
@@ -922,7 +756,7 @@ def run(mod, mode, bounce=None, automatic_proposal=False, *, config_override=Non
     session(publish=not is_private(mod))
     M = os.path.join(mod, "Meshes")
     POS, VEC = os.path.join(M, "Position.buf"), os.path.join(M, "Vector.buf")
-    from wwmi_body_analysis import scope_for_model
+    from wwmi_body_resources import scope_for_model
     prepared_body = scope_for_model(mod) is not None
     if prepared_body:
         if mode not in ("dry", "diagnose"):

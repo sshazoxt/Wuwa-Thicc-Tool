@@ -7,7 +7,7 @@ import hashlib
 import os
 import re
 import time
-from anatomical_reconstruction import (ASSIGN, UNKNOWN, both, expression,
+from wwmi_ini import (ASSIGN, UNKNOWN, both, expression,
                                       sections, standalone_guards, tri)
 
 _FORMAT = re.compile(r'\bps-t(\d+)\s*->\s*format\b', re.I)

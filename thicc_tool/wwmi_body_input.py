@@ -58,7 +58,8 @@ def export_body(root, b, report, dest, *, evidence=False):
             authored=re.sub(rb'(?ms)^\[ResourceBlendRemapVertexVGBuffer\]\n.*?(?=^\[|\Z)',b'',authored)
         for name,data in arrays.items(): data.tofile(mesh/name)
         (dest/'mod.ini').write_bytes(authored)
-        from thicc_edit import parse_draws, load_bones
+        from wwmi_ini import parse_draws
+        from thicc_edit import load_bones
         if parse_draws(str(dest/'mod.ini'))!=g.draws: raise ValueError('Canonical DrawIndexed round-trip mismatch')
         ids,weights=load_bones(str(mesh),len(g.positions))
         if not np.array_equal(ids,g.bone_ids if verified else g.local_ids) or not np.allclose(weights,g.bone_weights): raise ValueError('Bone loader round-trip mismatch')
@@ -72,7 +73,7 @@ def export_body(root, b, report, dest, *, evidence=False):
 def copy_canonical_input(canonical, destination, body):
     """Give a detector a private copy of a previously validated 101 input."""
     from cache_storage import mark_private
-    from thicc_edit import parse_draws
+    from wwmi_ini import parse_draws
     canonical, destination = Path(canonical).resolve(), Path(destination).resolve()
     if destination.exists() or destination.is_relative_to(canonical):
         raise ValueError('Private body copy must be a new, separate directory')
@@ -106,7 +107,7 @@ def select_body(inventory, key):
 
 def direct_input(root, inventory, body):
     """Use the existing reader unchanged for an unambiguous root-level body."""
-    from thicc_edit import find_ini
+    from wwmi_ini import find_ini
     from wwmi_multibuffer import find_multibuffer_ini
     root = Path(root).resolve()
     if not inventory.get('inventory_complete') or len(inventory['bodies']) != 1:

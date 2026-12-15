@@ -29,7 +29,7 @@ def require(condition, reason):
 def _context(model, cfg, n):
     from analysis_context import AnalysisOptions
     from morphology_context import normalized_key, load
-    from thicc_edit import find_ini
+    from wwmi_ini import find_ini
     return load(model, normalized_key(model, find_ini(model), cfg, AnalysisOptions()), n)
 
 
@@ -225,7 +225,7 @@ def try_generate(jobs,layouts,valid,retain_models):
     if len(jobs)<2: return None
     from contextlib import ExitStack
     import cache_storage as storage
-    from wwmi_body_analysis import assert_current
+    from wwmi_body_resources import assert_current
     with ExitStack() as locks:
         for _,model,*_ in sorted(jobs,key=lambda j:j[1]):
             locks.enter_context(storage.lock(Path(model).parent/'.body.lock'))

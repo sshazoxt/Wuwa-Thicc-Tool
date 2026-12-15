@@ -7,6 +7,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'thicc_tool'))
 import cache_storage as storage
 import morphology_context as mc
 import detection_cache as dc
+import context_keys as keys
 from analysis_context import AnalysisOptions
 
 class PublicationTests(unittest.TestCase):
@@ -21,8 +22,10 @@ class PublicationTests(unittest.TestCase):
         engine=types.SimpleNamespace(DEFAULT_CFG={},parse_draws=lambda *a:{'body':(0,6)},normalize_legacy_part_names=lambda *a:None)
         version=types.SimpleNamespace(assert_unchanged=lambda:{'application_hash':'test'})
         self.enter(patch.dict(sys.modules,{'thicc_edit':engine,'source_versions':version}))
+        self.enter(patch('wwmi_ini.parse_draws', return_value={'body':(0,6)}))
         self.enter(patch.object(storage,'mod_cache_dir',return_value=self.directory))
-        self.enter(patch.object(dc,'hashes',return_value={'mesh_hash':'mesh','analysis_hash':'analysis','detectors_hash':'det','classifier_hash':'class'}))
+        self.enter(patch.object(storage,'existing_cache_dir',return_value=self.directory))
+        self.enter(patch.object(keys,'hashes',return_value={'mesh_hash':'mesh','analysis_hash':'analysis','detectors_hash':'det','classifier_hash':'class'}))
         self.enter(contextlib.redirect_stdout(io.StringIO()))
     def enter(self,cm):
         value=cm.__enter__();self.addCleanup(cm.__exit__,None,None,None);return value

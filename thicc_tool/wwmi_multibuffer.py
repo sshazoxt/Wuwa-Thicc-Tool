@@ -153,7 +153,7 @@ def find_multibuffer_ini(mod, preferred=None):
 
 
 def _mapped_config(cfg, geometry, ini):
-    from thicc_edit import parse_draws
+    from wwmi_ini import parse_draws
     from virtual_subparts import PREFIX, identity, partition
 
     cfg = copy.deepcopy(cfg)
@@ -232,7 +232,7 @@ def _geometry_snapshot(ini, *, original=True):
 @contextmanager
 def canonical_model(ini, cfg, *, owner=None):
     from cache_storage import mark_private, write_section
-    from thicc_edit import parse_draws
+    from wwmi_ini import parse_draws
     from wwmi_canonical import canonical_ini
 
     inventory = resource_report(ini)
@@ -292,7 +292,7 @@ def analysis_inputs(ini, *, report=None):
 def legacy_geometry_signature(inputs):
     """Exact 02A key, only for proof-based migration of old 067 records."""
     from cache_storage import _identity_record
-    from detection_cache import digest
+    from context_keys import digest
     _, _, mutable, report = inputs
     buffers = {Path(p) for p in report['resource_paths'].values() if Path(p).suffix.casefold() == '.buf'}
     ini = Path(report['ini'])
@@ -317,9 +317,9 @@ def geometry_signature(inputs):
     remain in the I/O manifest, not in this anatomical content identity.
     """
     from cache_storage import _identity_record
-    from detection_cache import digest
+    from context_keys import digest
     from wwmi_geometry import named_draws
-    from anatomical_reconstruction import VAR
+    from wwmi_ini import VAR
     _, buffers, mutable, report = inputs
     root = Path(report['ini']).parent
     def relative(path):

@@ -112,7 +112,7 @@ def _saved_body_values(source, body):
                 raise ValueError('Sibling cache ownership mismatch; settings retained')
             return morphology_values(data.get('settings', {}))
     # Before 02E the same body's private index may still be awaiting migration.
-    from wwmi_body_analysis import body_directory, scope_for_model
+    from wwmi_body_resources import body_directory, scope_for_model
     folder = body_directory(source, body['body_key'])
     old = folder / 'cache' / 'cache.json'
     if old.is_file():
@@ -131,7 +131,7 @@ def load(source, inventory, body_key, model, cfg):
     selected body's saved parameters, otherwise a nonempty sibling's saved
     parameters. Conflicts are reported; no body-local record is rewritten.
     """
-    from wwmi_body_analysis import scope_for_model
+    from wwmi_body_resources import scope_for_model
     if storage.is_private(model):
         raise ValueError('Private snapshots do not own persistent morphology groups')
     group = group_for(inventory, body_key)

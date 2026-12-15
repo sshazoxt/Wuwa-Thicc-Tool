@@ -26,7 +26,7 @@ def default_environment(report, family, *, conflicts=None):
 
 
 def _default_states(report, metadata, family, *, environment=None):
-    from anatomical_reconstruction import expression, tri, UNKNOWN
+    from wwmi_ini import expression, tri, UNKNOWN
     env = environment if environment is not None else report.get('default_environment')
     if env is None:
         env = default_environment(report, family)

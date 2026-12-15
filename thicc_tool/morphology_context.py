@@ -24,7 +24,7 @@ FIELD = 'morphology_context'
 # These are the exact configuration inputs consumed before field calibration
 # in 049C run() and virtual_subparts.plan(). Unknown future dependencies must
 # be added here when the anatomical preparation pipeline changes.
-ANATOMICAL_SETTINGS = ('skin', 'freeze', 'move', 'anatomy', 'virtual_subparts', 'landmarks')
+from context_config import ANATOMICAL_SETTINGS
 REGIONS = ('head', 'torso', 'arm_l', 'arm_r', 'leg_l', 'leg_r')
 PRODUCTION_REGIONS = ('torso', 'leg_l', 'leg_r')
 
@@ -77,7 +77,7 @@ def canonical_input(snapshot, owner, ini, cfg):
 
 
 def key(mod, ini, cfg, options=None, *, geometry_hash=None):
-    from detection_cache import hashes
+    from context_keys import hashes
     from analysis_context import AnalysisOptions
     options = options or AnalysisOptions()
     binding = _canonical_binding(mod)
@@ -125,7 +125,7 @@ def _pack(d):
               vertices=int(d['N']))
     if profile=='research': meta['central_bone_graph']=graph
     # Convert NumPy scalar metadata consistently with the existing JSON cache.
-    from detection_cache import plain
+    from context_keys import plain
     return plain(meta), arrays
 
 
@@ -209,7 +209,8 @@ def _valid_context_file(name):
 
 
 def normalized_key(mod, ini, cfg, options, *, geometry_hash=None):
-    from thicc_edit import DEFAULT_CFG, normalize_legacy_part_names, parse_draws
+    from context_config import DEFAULT_CFG, normalize_legacy_part_names
+    from wwmi_ini import parse_draws
     normalized=copy.deepcopy(DEFAULT_CFG)
     normalized.update(copy.deepcopy(cfg or {}))
     from wwmi_multibuffer import find_multibuffer_ini, analysis_inputs, geometry_signature, legacy_geometry_signature
@@ -346,6 +347,17 @@ def _context_directory(owner, expected):
     return storage.mod_cache_dir(owner)
 
 
+def _read_context_directory(owner, expected):
+    """Production reads do not initialize, migrate or publish an instance."""
+    from experiment_cache import active, context_directory
+    if active(owner): return context_directory(owner, expected)
+    if storage.is_private(owner): return None
+    try:
+        return storage.existing_cache_dir(owner)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
 def load(owner, expected, N):
     virtual = _VIRTUAL_INPUT.get()
     if virtual is not None and Path(owner).resolve() == virtual[0]:
@@ -354,14 +366,28 @@ def load(owner, expected, N):
         print('[02J-C] Accepted unified context (no Detection).', flush=True)
         return virtual[1]
     started=time.perf_counter()
-    directory=_context_directory(owner,expected)
+    directory=_read_context_directory(owner,expected)
     if directory is None: return None
     try:
         with storage.lock(directory/'.mod.lock'):
             meta=_manifest(directory)
-            if meta is None or meta.get('key')!=expected:
-                print('[Context 049D] MISS: missing or changed anatomy/geometry/version',flush=True); return None
+            if meta is None:
+                print('[Context 049D] MISS: missing anatomy',flush=True); return None
             path=directory/meta['file']
+            index=storage.read_json(directory/'cache.json',{})
+            cutoff=index.get('shared_cache_invalidated',{}).get('morphology_context',0)
+            if cutoff and storage._record_stamp('morphology_context',meta)<=cutoff:
+                return None
+            if meta.get('key')!=expected:
+                # The 067 contract already permits production reuse across code
+                # provenance changes. Consume the sealed data without rebinding
+                # or publishing any anatomical metadata. Research remains exact.
+                from analysis_context import AnalysisOptions
+                if (AnalysisOptions().analysis_profile != 'production' or storage.is_private(owner)
+                        or not storage._compatible_record('morphology_context',meta,expected)):
+                    print('[Context 049D] MISS: changed anatomy/geometry',flush=True); return None
+                storage._validate_context_067(meta,path,N)
+                print('[Context 067] Read-only contract HIT; original provenance retained.',flush=True)
             if not path.is_file() or path.stat().st_size!=meta['size'] or storage.sha256(path)!=meta['sha256']:
                 raise ValueError('Context sidecar checksum mismatch')
             with np.load(path,allow_pickle=False) as z:
@@ -425,9 +451,10 @@ def viewer_faces(mod, ini, names, N):
     A missing leaf is intentionally left for the viewer's exact welded fallback.
     """
     if storage.is_private(mod) or not names: return {}
-    from detection_cache import hashes
+    from context_keys import hashes
     expected=hashes(mod,ini)
-    directory=storage.mod_cache_dir(mod)
+    directory=_read_context_directory(mod,expected)
+    if directory is None: return {}
     try:
         with storage.lock(directory/'.mod.lock'):
             meta=_manifest(directory)
@@ -475,19 +502,28 @@ def _read_frame(groups, z):
 
 def _frame_parent(directory, expected):
     parent=_manifest(directory)
-    return parent if parent is not None and parent.get('key')==expected else None
+    if parent is None: return None
+    cutoff=storage.read_json(directory/'cache.json',{}).get('shared_cache_invalidated',{}).get(FIELD,0)
+    if cutoff and storage._record_stamp(FIELD,parent)<=cutoff: return None
+    if parent.get('key')==expected or storage._compatible_record(FIELD,parent,expected):
+        return parent
+    return None
 
 
 def load_frame(owner, expected):
-    directory=_context_directory(owner,expected)
+    directory=_read_context_directory(owner,expected)
     if directory is None: return None
     started=time.perf_counter()
     try:
         with storage.lock(directory/'.mod.lock'):
             parent=_frame_parent(directory,expected)
             if parent is None: return None
-            m=storage.read_json(directory/'cache.json',{}).get('morphology_frame')
-            if not isinstance(m,dict) or m.get('integrity')!=_seal(m) or m.get('key')!=expected or m.get('parent_sha256')!=parent['sha256'] or m.get('file')!='context/frame.npz': return None
+            index=storage.read_json(directory/'cache.json',{})
+            m=index.get('morphology_frame')
+            if not isinstance(m,dict) or m.get('integrity')!=_seal(m) or m.get('parent_sha256')!=parent['sha256'] or m.get('file')!='context/frame.npz': return None
+            cutoff=index.get('shared_cache_invalidated',{}).get('morphology_frame',0)
+            if cutoff and storage._record_stamp('morphology_frame',m)<=cutoff: return None
+            if m.get('key')!=expected and not storage._compatible_record('morphology_frame',m,expected): return None
             path=directory/m['file']
             if path.stat().st_size!=m['size'] or storage.sha256(path)!=m['sha256']: raise ValueError('Frame checksum mismatch')
             with np.load(path,allow_pickle=False) as z: result=_read_frame(m['groups'],z)
@@ -498,7 +534,7 @@ def load_frame(owner, expected):
 
 
 def save_frame(mod, expected, axis, roots, virtual):
-    directory=_context_directory(mod,expected); tmp=None
+    directory=_read_context_directory(mod,expected); tmp=None
     if directory is None: return False
     try:
         groups,arrays=_frame_arrays(axis,roots,virtual)

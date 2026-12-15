@@ -3,8 +3,9 @@ from pathlib import Path
 from time import perf_counter
 import numpy as np
 import cache_storage as storage
-from wwmi_body_analysis import (catalog, body_directory, scope_for_model,
-                                assert_current, validate_result)
+from wwmi_body_analysis import catalog
+from wwmi_body_resources import validate_result
+from wwmi_body_resources import body_directory, scope_for_model, assert_current, layout_for, current_positions
 from morphology_groups import (group_for, load, effective_config, morphology_values, _read, _record_path,
                                _identity, fallback_owner, restrict_output, clear_output_restriction, require_output_owner)
 from wwmi_buffer_install import input_stamps, split_generation, install, PAIR_FILES
@@ -12,14 +13,12 @@ from wwmi_buffer_install import input_stamps, split_generation, install, PAIR_FI
 
 def accepted(model):
     """Read the existing consumer contract, never run a detector here."""
-    import detection_cache as dc
-    import thicc_edit as te
+    from accepted_context import read_accepted, read_settings
     assert_current(model)
-    cfg = storage.read_section(model, 'thicc.json', {}) or {}
-    keys = dc.analysis_key(model, te.find_ini, cfg)
-    cached = dc.read(model, 'thicc_analysis_cache.json', keys)
+    cfg = read_settings(model)
+    cached = read_accepted(model, cfg)
     result = cached.get('result', {})
-    if cached.get('keys') != keys or not result.get('ready'):
+    if not cached.get('keys') or not result.get('ready'):
         raise ValueError('Anatomy is incomplete or stale; use Save and analyze in Wardrobe.')
     validate_result(model, result)
     return cfg
@@ -41,19 +40,6 @@ def readiness(data):
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, SystemExit) as exc:
             result[key] = (False, str(exc))
     return result
-
-
-def layout_for(root, body):
-    root = Path(root).resolve()
-    layout = []
-    for row in body['layout']:
-        paths = [root / row[k] for k in ('position', 'vector')]
-        if any(not p.resolve().is_relative_to(root) or p.is_symlink() or p != p.resolve() for p in paths):
-            raise ValueError('Unsafe physical resource path')
-        layout.append([str(p) for p in paths] + [row['offset'], row['count']])
-    if not layout or sum(r[3] for r in layout) != body['vertices']:
-        raise ValueError('Incomplete physical layout')
-    return layout
 
 
 def merge_outputs(target, outputs):
@@ -301,23 +287,6 @@ def coordinate(jobs, plan):
     return outputs,positions,originals
 
 
-def current_positions(model):
-    meta = scope_for_model(model)
-    assert_current(model)
-    layout = layout_for(meta['source'], meta['body'])
-    paths = {Path(row[0]) for row in layout}
-    before = input_stamps(paths)
-    chunks = []
-    for p, _, _, count in layout:
-        a = np.fromfile(p, dtype='<f4')
-        if a.size != count*3 or not np.isfinite(a).all():
-            raise ValueError('Invalid current physical Position buffer: '+p)
-        chunks.append(a.reshape(-1,3))
-    if input_stamps(paths) != before:
-        raise ValueError('Physical positions changed while reading')
-    return np.concatenate(chunks)
-
-
 def canonical_originals(model):
     """Only derived immutable originals, never game .orig files."""
     if scope_for_model(model) is None:
@@ -362,7 +331,7 @@ def _restore_plan(root, layouts, physical, stamps):
     The caller keeps ALL source stamps in the physical transaction, including
     the skipped resources, and never creates a missing original backup.
     """
-    from wwmi_body_analysis import _canonical_stamps
+    from wwmi_body_resources import _canonical_stamps
     root = Path(root).resolve()
     restorable, missing = set(), set()
     for path in physical:
@@ -436,7 +405,7 @@ def _run(source, key, mode, parameters, *, known_catalog=None, fallback_key=None
     from source_versions import assert_unchanged
     started=perf_counter()
     assert_unchanged()
-    from wwmi_body_analysis import _ini_stamps
+    from wwmi_body_resources import _ini_stamps
     # Output consumes the accepted inventory. Only explicit Analyze prepares
     # canonical inputs; Restore may resolve an unprepared sibling's paths.
     verified_models = {}
