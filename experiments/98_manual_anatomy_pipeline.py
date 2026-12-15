@@ -54,7 +54,8 @@ def inventory(mod):
     return out,P
 
 def traced_run(events, *args, **kwargs):
-    code=te.run.__code__; lines,start=inspect.getsourcelines(te.run); prior=sys.gettrace()
+    from detection_pipeline import build_anatomy
+    code=build_anatomy.__code__; lines,start=inspect.getsourcelines(build_anatomy); prior=sys.gettrace()
     anchors={'parent_anatomy = set(anatomy_names)':'parent','morphology_refs = subparts':'leaf','anatomy_mask = np.zeros':'mask','region_weights(bi, bw, region)':'bones','skin_core = skin_v':'skin','if len(skin_core) <':'core'}
     seen=set()
     def trace(frame,event,arg):

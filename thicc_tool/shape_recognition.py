@@ -57,7 +57,7 @@ def describe(p,t,h):
     return dict(vertices=len(ids),islands=int(k),surface=float(total),dominant=float(areas.max()/total),label=label,profiles=islands)
 
 def analyze(mod,refresh=False):
-    import thicc_edit as engine
+    import wwmi_ini as engine
     from source_versions import session, assert_unchanged
     from cache_storage import is_private
     source=session(publish=not is_private(mod))

@@ -81,22 +81,31 @@ def analyze_context(d):
 
 def production_variant(te):
     """Clone the actual production run in memory; no monkeypatch on disk."""
-    source=inspect.getsource(te.run)
-    def replace(old,new):
-        nonlocal source
-        if source.count(old)!=1: raise RuntimeError('Production source anchor changed: '+old)
-        source=source.replace(old,new,1)
-    replace('        if mode == \'diagnose\':\n            roles = {n:',
-            '        blend_centroid_analysis = _exp83_analyze(locals())\n        if mode == \'diagnose\':\n            roles = {n:')
-    replace('return dict(parts=parent_rows, subparts=virtual,',
-            'return dict(blend_centroid_analysis=getattr(context, "blend_centroid_analysis", None), parts=parent_rows, subparts=virtual,')
-    replace('    # ---- frame + calibrations ----------------------------------------------',
-            '    # ---- frame + calibrations ----------------------------------------------\n    if cached_context is not None: blend_centroid_analysis = _exp83_analyze(locals())\n    _exp83_center = context.blend_midline_x\n    if not positions_only or mode != "dry": raise RuntimeError("Experiment 83 requires dry positions_only")\n    P0 = P0.copy()\n    P0[:, 0] -= _exp83_center\n    print("[83] Production frame X center:", _exp83_center, flush=True)')
-    replace('return {"preview_positions": new.astype(np.float32)}',
-            'new[:, 0] += _exp83_center\n        return {"preview_positions": new.astype(np.float32), "blend_centroid_analysis": blend_centroid_analysis}')
-    ns=dict(vars(te)); ns['_exp83_analyze']=analyze_context
-    exec(compile(source,inspect.getsourcefile(te.run) or '<experiment83>','exec'),ns)
-    return ns['run']
+    import detection_pipeline as producer
+    from unittest.mock import patch
+    def clone(fn, replacements):
+        source=inspect.getsource(fn)
+        for old,new in replacements:
+            if source.count(old)!=1: raise RuntimeError('Production source anchor changed: '+old)
+            source=source.replace(old,new,1)
+        ns=dict(fn.__globals__); ns['_exp83_analyze']=analyze_context
+        exec(compile(source,inspect.getsourcefile(fn) or '<experiment83>','exec'),ns)
+        return ns[fn.__name__]
+    analyze=clone(producer.build_anatomy,[
+        ("    if mode == 'diagnose':\n        roles = {n:",
+         "    blend_centroid_analysis = _exp83_analyze(locals())\n    if mode == 'diagnose':\n        roles = {n:"),
+        ('return dict(parts=parent_rows, subparts=virtual,',
+         'return dict(blend_centroid_analysis=getattr(context, "blend_centroid_analysis", None), parts=parent_rows, subparts=virtual,')])
+    import morphology_pipeline as mp
+    deform=clone(mp.deform,[
+        ('    # ---- frame + calibrations ----------------------------------------------',
+         '    # ---- frame + calibrations ----------------------------------------------\n    if cached_context is not None: blend_centroid_analysis = _exp83_analyze(locals())\n    else: blend_centroid_analysis = context.blend_centroid_analysis\n    _exp83_center = context.blend_midline_x\n    if not positions_only or mode != "dry": raise RuntimeError("Experiment 83 requires dry positions_only")\n    P0 = P0.copy()\n    P0[:, 0] -= _exp83_center\n    print("[83] Production frame X center:", _exp83_center, flush=True)'),
+        ('return {"preview_positions": to_world(new, central_axis, world_original, P0).astype(np.float32)}',
+         'new[:, 0] += _exp83_center\n        return {"preview_positions": to_world(new, central_axis, world_original, P0).astype(np.float32), "blend_centroid_analysis": blend_centroid_analysis}')])
+    def run(*args, **kwargs):
+        with patch.object(producer,'build_anatomy',analyze), patch.object(mp,'deform',deform):
+            return te.run(*args, **kwargs)
+    return run
 
 
 def metrics(P,Q,T,center,L):

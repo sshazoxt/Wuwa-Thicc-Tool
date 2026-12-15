@@ -24,38 +24,7 @@ from wwmi_body_resources import (MARKER, SCHEMA, HEX, source_key, source_directo
 PREPARATION_REVISION = 2
 
 
-def catalog(root):
-    """Discover before any cache/engine path is chosen. Standard route stays direct."""
-    from wwmi_ini import find_ini, parse_draws
-    from wwmi_multibuffer import find_multibuffer_ini
-    root = Path(root).resolve()
-    before = _ini_stamps(root)
-    inventory, reports = discover_bodies(root, validate=False)
-    if _ini_stamps(root) != before:
-        raise ValueError('INI inventory changed during discovery; retry Analyze')
-    bodies = inventory['bodies']
-    direct = len(bodies) == 1 and direct_input(root, inventory, bodies[0])
-    if direct and find_multibuffer_ini(root) is None:
-        # Do not let the conventional reader silently drop discovered draws.
-        direct = len(parse_draws(str(root / bodies[0]['ini']))) == len(bodies[0]['draws'])
-    if not direct and len(bodies) <= 1 and not inventory['inventory_complete']:
-        # Legacy conventional INIs sometimes cannot be resolved by the newer
-        # resource interpreter. Preserve the established path ONLY if there is
-        # exactly one authored indexed-draw source at the root, not multiple.
-        candidates = [row for row in inventory['inis'] if row['textual_indexed_draws']
-                      and row['classification'] != 'included_dependency']
-        if len(candidates) == 1 and Path(candidates[0]['ini']).parent == Path('.'):
-            try:
-                old_ini = find_multibuffer_ini(root) or find_ini(str(root))
-                direct = (root / candidates[0]['ini']).resolve() == Path(old_ini).resolve()
-            except (OSError, ValueError, SystemExit):
-                pass
-    if not direct and not bodies:
-        raise ValueError('No usable body discovered: ' + '; '.join(inventory['issues']))
-    if direct and len(bodies) == 1 and inventory['inventory_complete'] and not storage.is_private(root):
-        storage.bind_direct_body(root, bodies[0])
-    return {'source': str(root), 'inventory': inventory, 'reports': reports,
-            'ini_stamps': before, 'direct': direct}
+from wwmi_body_resources import catalog
 
 
 def _migrate_root_settings(root, inventory, body, report, model):
@@ -158,7 +127,8 @@ from wwmi_body_resources import validate_result
 def inventory_result(model, reason):
     """Geometry-only Wardrobe fallback, not an alternative anatomy detector."""
     import numpy as np
-    from thicc_edit import parse_draws, DEFAULT_CFG
+    from wwmi_ini import parse_draws
+    from context_config import DEFAULT_CFG
     from anatomical_reconstruction import reconstruct
     model = Path(model)
     cfg = deepcopy(DEFAULT_CFG)

@@ -8,7 +8,7 @@ def morphology_only(cfg):
     return copy.deepcopy({k:v for k,v in cfg.items() if k in MORPH_KEYS})
 
 def resolve_amounts(cfg):
-    from thicc_edit import PRESETS
+    from context_config import PRESETS
     values=dict(PRESETS[cfg.get('preset','pear')]); values.update(cfg.get('amounts',{}))
     return {k:float(v) for k,v in values.items()}
 

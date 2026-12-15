@@ -51,6 +51,8 @@ def compare_geometry(inv,r,entries,d):
 
 def main():
     import thicc_edit as te
+    import morphology_pipeline as mp
+    from detection_pipeline import build_anatomy
     import morphology_context as mc
     import cache_storage as storage
     from analysis_context import AnalysisOptions, analysis_options
@@ -87,14 +89,12 @@ def main():
         report['context']={'validated_by_production_unpack':True,'profile':meta['profile'],'vertices':int(d['N']),'physical_draws':len(physical),'anatomy_vertices':len(d['anatomy_v']),'skin_core':len(d['skin_core']),'skin':meta['skin'],'garments':meta['garments'],'frozen':meta['frozen'],'landmarks':meta['landmarks'],'central_axis_available':meta['central_axis_available'],'manual_anatomy':d.get('context_input_cfg',{}).get('anatomy',[]),'manual_skin':d.get('context_input_cfg',{}).get('skin',[])}
         captured=True; say('Numerical context validated | vertices',len(P),'| physical draws',len(physical),'| anatomy',len(d['anatomy_v']))
     def profile(frame,event,arg):
-        # Also catches in-memory clones of the production run (same function name
-        # and anatomical local variables). Reject every non-diagnose invocation.
+        # The producer owns the complete anatomical locals (not the CLI facade).
+        if frame.f_code is not build_anatomy.__code__: return
         d=frame.f_locals
-        if frame.f_code.co_name!='run' or 'mode' not in d or 'mod' not in d: return
-        if frame.f_code is not te.run.__code__ and not ('automatic_proposal' in d and 'prepared_geometry' in d): return
-        if event=='call' and d['mode']!='diagnose':
+        if event=='call' and d['inputs']['mode']!='diagnose':
             report['deformation_calls']+=1
-            raise ForbiddenDeformation('Blocked engine mode '+str(d['mode']))
+            raise ForbiddenDeformation('Blocked non-diagnostic anatomy request')
         if event!='return': return
         if not isinstance(arg,dict) or 'ready' not in arg:
             raise StopFailedAnatomy('First engine diagnosis did not return a result')
@@ -122,11 +122,12 @@ def main():
         # BaseException escapes the old experiment's except Exception.
         raise StopAfterAnatomy()
     def guard(frame,event,arg):
-        if event=='call' and frame.f_code.co_name=='run':
+        if event=='call':
             d=frame.f_locals
-            if 'mod' in d and 'mode' in d and (frame.f_code is te.run.__code__ or ('automatic_proposal' in d and 'prepared_geometry' in d)) and d['mode']!='diagnose':
+            if (frame.f_code is mp.deform.__code__ or frame.f_code is mp.run_morphology.__code__ or
+                (frame.f_code is te.run.__code__ and d.get('mode')!='diagnose')):
                 report['deformation_calls']+=1
-                raise ForbiddenDeformation('Blocked engine mode '+str(d['mode']))
+                raise ForbiddenDeformation('Blocked deformation request')
         return None
     try:
         if not storage.is_private(snapshot) or snapshot==source: raise ValueError('Director private snapshot required')

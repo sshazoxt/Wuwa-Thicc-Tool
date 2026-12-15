@@ -99,7 +99,7 @@ class BodyOutputTests(unittest.TestCase):
             np.testing.assert_array_equal(output.current_positions(self.models['A']),a['positions'])
 
     def test_preview_apply_reuses_real_session_generation_lookup(self):
-        import thicc_edit as te
+        import morphology_pipeline as te
         from morphology_library import _SESSION_RESULTS
         _SESSION_RESULTS.clear(); self.addCleanup(_SESSION_RESULTS.clear)
         def engine(model,mode,config_override):

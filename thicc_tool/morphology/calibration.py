@@ -1,16 +1,6 @@
 import numpy as np
 
-def torso_half(xabs, gap=2.5):
-    """Half-width of the body cross-section that is connected to the midline:
-    walk outwards over the sorted |x| values and stop at the first gap (arms
-    hanging beside the waist or thighs are separated by one)."""
-    v = np.sort(xabs)
-    if len(v) == 0:
-        return np.nan
-    d = np.diff(v)
-    br = np.nonzero(d > gap)[0]
-    return v[br[0]] if len(br) else v[-1]
-
+from anatomy_geometry import torso_half
 
 
 def fixed_core_outline(original, triangles, zs, contour=None):

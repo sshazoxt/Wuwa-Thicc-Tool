@@ -204,7 +204,7 @@ def _union_context(states, positions, anchor):
 
 def _execute(context, index, positions, vectors, cfg):
     import cache_storage as storage
-    import thicc_edit as te
+    import morphology_pipeline as te
     from morphology_context import virtual_input
     with TemporaryDirectory(prefix='thicc-unified-') as tmp:
         model=storage.mark_private(Path(tmp)/'model'); mesh=model/'Meshes'; mesh.mkdir()
@@ -238,7 +238,7 @@ def try_generate(jobs,layouts,valid,retain_models):
 
 def _try_generate(jobs,layouts,valid,retain_models):
     """One virtual generation for a linked group, never automatic separate runs."""
-    import thicc_edit as te
+    import morphology_pipeline as te
     import generated_buffers as gb
     from morphology_library import temporary_result
     from wwmi_buffer_install import split_generation

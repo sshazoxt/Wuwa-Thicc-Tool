@@ -252,13 +252,17 @@ def main():
         captured={}
         def capture(d):
             captured.update(P=d['P0'],context=d['context'],names=list(d['anatomy_names']),child_parent=dict(d['child_parent']),draw_meta=d['draw_meta'])
-        source=inspect.getsource(te.run)
-        anchor="        if mode == 'diagnose':\n            roles = {n:"
+        import detection_pipeline as producer
+        from unittest.mock import patch
+        original=producer.build_anatomy
+        source=inspect.getsource(original)
+        anchor="    if mode == 'diagnose':\n        roles = {n:"
         if source.count(anchor)!=1:raise RuntimeError('Production diagnostic anchor changed')
-        source=source.replace(anchor,"        if mode == 'diagnose':\n            _exp84_capture(locals())\n            roles = {n:",1)
-        ns=dict(vars(te));ns['_exp84_capture']=capture
-        exec(compile(source,inspect.getsourcefile(te.run) or '<experiment84>','exec'),ns)
-        diag=ns['run'](str(mod),'diagnose')
+        source=source.replace(anchor,"    if mode == 'diagnose':\n        _exp84_capture(locals())\n        roles = {n:",1)
+        ns=dict(original.__globals__);ns['_exp84_capture']=capture
+        exec(compile(source,inspect.getsourcefile(original) or '<experiment84>','exec'),ns)
+        with patch.object(producer,'build_anatomy',ns['build_anatomy']):
+            diag=producer.run_detection(str(mod),'diagnose')
         if not captured:raise RuntimeError('Production diagnosis did not reach effective Anatomy')
         P=captured['P'];context=captured['context'];names=captured['names'];groups={}
         for n in names:

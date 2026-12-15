@@ -3,7 +3,7 @@ from pathlib import Path
 from time import perf_counter
 import numpy as np
 import cache_storage as storage
-from wwmi_body_analysis import catalog
+from wwmi_body_resources import catalog
 from wwmi_body_resources import validate_result
 from wwmi_body_resources import body_directory, scope_for_model, assert_current, layout_for, current_positions
 from morphology_groups import (group_for, load, effective_config, morphology_values, _read, _record_path,
@@ -156,7 +156,7 @@ def _mobility(model, cfg, original):
 
     This is a read-only preflight, not a second detector or deformation.
     """
-    import thicc_edit as te
+    import morphology_pipeline as te
     from analysis_context import AnalysisOptions
     from morphology_context import normalized_key, load as load_context
     from central_bone_axis import to_local
@@ -302,7 +302,7 @@ def canonical_originals(model):
 
 
 def generate(model, cfg, valid, retain_models=None):
-    import thicc_edit as te
+    import morphology_pipeline as te
     import generated_buffers as gb
     from morphology_library import temporary_result
     canonical_originals(model)

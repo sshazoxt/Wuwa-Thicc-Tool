@@ -21,7 +21,7 @@ _SESSION = None
 _STAMPS = None
 
 # ADS uses residual Legacy glutes/calves and shared postprocessing.
-# The shared engine file is hashed in full only for generated morphology.
+# The independent morphology pipeline is hashed in full only for generated morphology.
 UI_ONLY = {'thicc_tool_gui.pyw', 'viewer3d.py', 'viewer_request.py', 'morphology_help.py',
            'environment_check.py', 'experiment_parameters.py', 'experiment_runner.py',
            'experiment_worker.py', 'experiment_workspace.py', 'library_experiment_analysis.py',
@@ -37,12 +37,12 @@ DETECTION = {'wwmi_ini.py', 'analysis_context.py', 'wwmi_role_evidence.py', 'wwm
              'surface_evidence.py', 'surface_profile.py', 'surface_relations.py',
              'torso_profile.py'}
 CACHE_INFRA = {'detection_cache.py', 'cache_storage.py', 'source_versions.py', 'context_keys.py', 'accepted_context.py'}
-ANATOMY = {'context_config.py', 'wwmi_ini.py', 'anatomical_reconstruction.py', 'virtual_subparts.py', 'joint_profile.py', 'morphology_context.py', 'central_bone_axis.py'}
-MEASURE = {'morphology/calibration.py', 'morphology/geometry.py'}
+ANATOMY = {'detection_pipeline.py', 'engine_input.py', 'anatomy_geometry.py', 'context_config.py', 'wwmi_ini.py', 'anatomical_reconstruction.py', 'virtual_subparts.py', 'joint_profile.py', 'morphology_context.py', 'central_bone_axis.py'}
+MEASURE = {'anatomy_geometry.py'}
 ADS = {'morphology/ads.py', 'morphology/ads_curves.py', 'morphology/ads_profiles.json',
        'morphology/direct_hips.py', 'morphology/direct_thighs.py'}
 LEGACY = {'morphology/legacy_hip_repair.py'}
-FIELD_SHARED = {'continuous_field.py', 'hip_thigh_profile.py', 'silhouette_target.py',
+FIELD_SHARED = {'morphology/geometry.py', 'morphology/calibration.py', 'continuous_field.py', 'hip_thigh_profile.py', 'silhouette_target.py',
                 'morphology/glutes.py', 'morphology/hips.py', 'morphology/legs.py',
                 'morphology/rounding.py', 'morphology/refinement.py'}
 POST = {'anatomical_transition.py', 'arm_protection.py', 'clothing_adaptation.py',
@@ -94,37 +94,16 @@ def ast_parts(raw):
 
 
 def loader_ast(raw):
-    tree = ast.parse(raw)
-    parts = [ast.dump(n, include_attributes=False) for n in ast.walk(tree)
-             if (isinstance(n, ast.FunctionDef) and n.name in ('find_ini','parse_draws','load_bones','verts','tris','normalize_legacy_part_names','draw_triangles') or
-                 isinstance(n, ast.Assign) and any(isinstance(t,ast.Name) and t.id=='DRAW_RE' for t in n.targets))]
-    # Include the actual production loading pipeline: original positions,
-    # index/base-vertex validation, options, and construction of AnalysisContext.
-    run = next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='run')
-    for n in run.body:
-        parts.append(ast.dump(n, include_attributes=False))
-        if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in ('automatic_evidence','cached_context') for t in n.targets):
-            break
-    # If the detection boundary disappears in a future refactor the entire
-    # run is hashed, rather than risking silently stale detector evidence.
-    return parts
+    # Hash the actual shared loader and bone-reading helper, not the
+    # morphology entry point. Keep parser dependencies in DETECTION.
+    return (selected_functions(raw['engine_input.py'], {'load_input'}) +
+            selected_functions(raw['anatomy_geometry.py'], {'load_bones'}))
 
 
 def analysis_ast(raw, nodes=False):
-    # Hash the diagnostic path, not the deformation code that follows it.
-    tree = ast.parse(raw)
-    helpers = {'find_ini', 'parse_draws', 'load_bones', 'band_stats', 'measure',
-               'normalize_legacy_part_names', 'smoothstep', 'gauss_smooth', 'pchip'}
-    parts = [n for n in tree.body
-             if isinstance(n, ast.FunctionDef) and n.name in helpers
-             or isinstance(n, ast.ImportFrom) and n.module in ('morphology.geometry', 'morphology.calibration')
-             or isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in
-                 ('REF', 'SKIN_RE', 'NOT_SKIN_RE', 'FREEZE_RE', 'DRAW_RE') for t in n.targets)]
-    run = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'run')
-    for n in run.body:
-        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'world_original' for t in n.targets):
-            break
-        parts.append(n)
+    # The producer is now a module, not a prefix of thicc_edit.run().
+    parts = [n for n in ast.parse(raw['detection_pipeline.py']).body
+             if isinstance(n, (ast.FunctionDef, ast.Import, ast.ImportFrom))]
     return ast.Module(body=parts, type_ignores=[]) if nodes else [ast.dump(n, include_attributes=False) for n in parts]
 
 
@@ -188,8 +167,8 @@ def inventory(root=ROOT):
     env = {'schema': VERSION_SCHEMA, 'storage_schema':storage.SCHEMA, 'python': sys.version,
            'numpy': np.__version__, 'scipy': scipy.__version__}
     cls, det = ast_parts(raw['detection002/fusion.py'])
-    loader = loader_ast(raw['thicc_edit.py'])
-    known = UI_ONLY | INPUT_BOUNDARY | DETECTION | CACHE_INFRA | ANATOMY | MEASURE | ADS | LEGACY | FIELD_SHARED | POST | EXPORT | RUNTIME_FILES | {'thicc_edit.py'}
+    loader = loader_ast(raw)
+    known = UI_ONLY | INPUT_BOUNDARY | DETECTION | CACHE_INFRA | ANATOMY | MEASURE | ADS | LEGACY | FIELD_SHARED | POST | EXPORT | RUNTIME_FILES | {'thicc_edit.py', 'morphology_pipeline.py'}
     # New modules not yet assigned are shared conservatively, never ignored.
     unknown = {n for n in hashes if n not in known and not n.startswith('detection002/')}
     common = unknown | {'requirements.txt'}
@@ -200,23 +179,23 @@ def inventory(root=ROOT):
     detector_files = DETECTION | {n for n in hashes if n.startswith('detection002/') and n!='detection002/fusion.py'}
     detector_files |= imported_unknown(raw, detector_files | {'detection002/fusion.py'}, unknown)
     anatomy_files = ANATOMY | MEASURE
-    anatomy_files |= imported_unknown(raw, anatomy_files, unknown, [analysis_ast(raw['thicc_edit.py'], nodes=True)])
+    anatomy_files |= imported_unknown(raw, anatomy_files, unknown, [analysis_ast(raw, nodes=True)])
     # No release/application version or unrelated morphology code in detection keys.
     detection = digest({'code': code_group(raw, detector_files), 'fusion': det, 'loader': loader,
                         'dispatch': selected_functions(raw['detection_cache.py'], {'detection'}) + selected_functions(raw['context_keys.py'], {'hashes','ini_geometry_signature','digest','canonical','plain'})})
     classifier = digest(cls)
     anatomy = digest({'code': code_group(raw, anatomy_files - {'morphology/calibration.py', 'morphology_context.py'}),
-                      'measurement_helpers': selected_functions(raw['morphology/calibration.py'], {'torso_half'}),
+                      'measurement_helpers': selected_functions(raw['anatomy_geometry.py'], {'torso_half', 'measure', 'band_stats', 'vnormals', 'contour'}),
                       'context_constants': [ast.dump(n, include_attributes=False) for n in ast.parse(raw['morphology_context.py']).body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ('SCHEMA', 'FIELD', 'ANATOMICAL_SETTINGS', 'REGIONS') for t in n.targets)],
                       'context_protocol': selected_functions(raw['morphology_context.py'], {'key', '_canonical', '_seal', '_pack', '_indices', '_weights', '_unpack', '_manifest', 'load', 'save'}),
-                      'diagnostic': analysis_ast(raw['thicc_edit.py']),
+                      'diagnostic': analysis_ast(raw),
                       'protocol': selected_functions(raw['detection_cache.py'], {'diagnose', 'accept_proposal'}) + selected_functions(raw['context_keys.py'], {'anatomy_settings', 'analysis_key', 'refresh_cached_config'}),
                       'detection': detection, 'classifier': classifier})
     measurements = digest({'code': code_group(raw, MEASURE - {'morphology/calibration.py'}), 'anatomy': anatomy})
     analysis = digest([anatomy, measurements])
     post = key(POST | common)
     export = key(EXPORT | common)
-    shared = key(FIELD_SHARED | common | {'thicc_edit.py', 'morphology/calibration.py', 'morphology_context.py'}, analysis=analysis, postprocessing=post)
+    shared = key(FIELD_SHARED | common | {'morphology_pipeline.py', 'engine_input.py', 'anatomy_geometry.py', 'morphology/geometry.py', 'morphology/calibration.py', 'morphology_context.py'}, analysis=analysis, postprocessing=post)
     # Legacy imports ENGINES from direct_hips, but not the DirectHipField.
     direct = ast.parse(raw['morphology/direct_hips.py']) if 'morphology/direct_hips.py' in raw else None
     engines = [ast.dump(n, include_attributes=False) for n in direct.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='ENGINES' for t in n.targets)] if direct else []

@@ -64,6 +64,7 @@ def clone_calibrate(fn,replacements,extra):
 @contextlib.contextmanager
 def trial(mode):
     import thicc_edit as te
+    import morphology_pipeline as mp
     from morphology import calibration as c
     old_frame=te.Sculpt.set_frame; old_cal=c.calibrate; old_smooth=c.smooth_correction
     try:
@@ -153,11 +154,11 @@ def execute(num):
             # isolated() forces virtual_inguinal=True in protocol mode, so switch
             # the virtual root selection at its construction, not in saved settings.
             import thicc_edit as te
-            old_roots=te.morphological_roots
+            old_roots=mp.morphological_roots
             try:
-                if mode=='root_skinning':te.morphological_roots=lambda *a,**k:None
+                if mode=='root_skinning':mp.morphological_roots=lambda *a,**k:None
                 with trial(mode):q,d=run(root,p,faces,saved,hips=h,thighs=t,zero=mode=='zero')
-            finally:te.morphological_roots=old_roots
+            finally:mp.morphological_roots=old_roots
             if base is None:base=q;first=d
             if t==0:compare(base,q,label)
             elif thigh_base is None:thigh_base=q

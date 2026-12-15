@@ -59,7 +59,7 @@ def export_body(root, b, report, dest, *, evidence=False):
         for name,data in arrays.items(): data.tofile(mesh/name)
         (dest/'mod.ini').write_bytes(authored)
         from wwmi_ini import parse_draws
-        from thicc_edit import load_bones
+        from anatomy_geometry import load_bones
         if parse_draws(str(dest/'mod.ini'))!=g.draws: raise ValueError('Canonical DrawIndexed round-trip mismatch')
         ids,weights=load_bones(str(mesh),len(g.positions))
         if not np.array_equal(ids,g.bone_ids if verified else g.local_ids) or not np.allclose(weights,g.bone_weights): raise ValueError('Bone loader round-trip mismatch')

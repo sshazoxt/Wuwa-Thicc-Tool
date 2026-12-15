@@ -32,7 +32,7 @@ class Region:
         print('Engine landmarks:',self.L)
 
     def sections(self,zs):
-        import thicc_edit as te
+        import anatomy_geometry as te
         key=tuple(float(z) for z in zs)
         if key in self._section_cache: return self._section_cache[key]
         tr=self.p[self.tri]; out=[]
@@ -114,7 +114,7 @@ class Region:
         return out
 
     def thighs(self,width=.25,depth=.20):
-        import thicc_edit as te
+        import anatomy_geometry as te
         p=self.p; z=p[:,2]; L=self.L; s=self.span; lo=L['knee']; hi=L['crotch']; center=lo+.65*s
         e=bump(z,lo,center,hi); tr=p[self.tri]; zs=np.linspace(lo+.01*s,hi-.01*s,41)
         out=np.zeros_like(p)
@@ -169,7 +169,7 @@ class Region:
     def report(self,base,cases):
         print('\n===== REGIONAL METRICS | original model coordinates =====')
         z=self.p[self.skin,2]; L=self.L; zs=np.linspace(L['knee'],L['waist']+.3*self.span,18)
-        import thicc_edit as te
+        import anatomy_geometry as te
         for h in zs:
             c0=te.contour(self.p[self.tri],h)
             if len(c0)<6: continue

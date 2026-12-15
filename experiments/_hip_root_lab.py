@@ -80,7 +80,8 @@ def measurement_reference(te, mode):
     """Experiment-only source clone at an exact anchor, preserving roles and all output IDs."""
     if mode is None:
         yield; return
-    original=te.run; src=inspect.getsource(original)
+    import detection_pipeline as producer
+    original=producer.build_anatomy; src=inspect.getsource(original)
     anchor='    skin_tri = skin_tri[(armw[skin_tri] < 0.01).all(1)]'
     if src.count(anchor)!=1: raise RuntimeError('Unsupported engine: measurement anchor not unique')
     extra = """
@@ -98,13 +99,14 @@ def measurement_reference(te, mode):
 """
     scope=dict(original.__globals__); scope.update(_LAB_MEASURE_MODE=mode,_LAB_UNIQUE=unique_faces)
     exec(compile(src.replace(anchor,anchor+'\n'+extra,1),'<experimental measurement reference>','exec'),scope)
-    te.run=scope['run']
+    producer.build_anatomy=scope['build_anatomy']
     try: yield
-    finally: te.run=original
+    finally: producer.build_anatomy=original
 
 
 def run(root,p,faces,saved,hips=0.,thighs=0.,reference='all',limit=None,adaptive=False,disable_hip=False,zero=False,measurement=None,scaled_step=False):
     import thicc_edit as te
+    import morphology_pipeline as mp
     from morphology.calibration import fixed_core_outline
     from morphology.engine import PreparedGeometry
     data={}; cfg=isolated(saved,hips,thighs)
@@ -142,7 +144,7 @@ def run(root,p,faces,saved,hips=0.,thighs=0.,reference='all',limit=None,adaptive
     def factory(ref,tri,zs):
         if reference=='all': return fixed_core_outline(ref,tri,zs)
         frame=sys._getframe(1)
-        while frame and frame.f_code is not te.run.__code__: frame=frame.f_back
+        while frame and frame.f_code is not mp.deform.__code__: frame=frame.f_back
         if frame is None: raise RuntimeError('Production frame unavailable')
         d=frame.f_locals
         sv=np.unique(d['skin_tri']); selected=tri
@@ -329,7 +331,8 @@ def execute(num):
         requested=experiment_amounts(saved,dict(hips=3.98,thighs=2.))
         h,t=requested['hips'],requested['thighs']
         import thicc_edit as te
-        print('Installed engine SHA256:',hashlib.sha256(Path(te.__file__).read_bytes()).hexdigest())
+        import morphology_pipeline as mp
+        print('Installed engine SHA256:',hashlib.sha256(Path(mp.__file__).read_bytes()).hexdigest())
         print('Original positions SHA256:',hashlib.sha256(p.tobytes()).hexdigest())
         print('Comparison Hips:',h,'field mode:',isolated(saved,h,t).get('deformation_field','Legacy'),'saved landmark overrides:',saved.get('landmarks',{}))
         if num==34:

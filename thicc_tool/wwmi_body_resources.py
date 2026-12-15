@@ -175,3 +175,39 @@ def validate_result(model, result):
     if draws != expected or len(actual) != len(expected) or set(actual) != set(expected):
         raise ValueError('Body detector result does not preserve the full DrawIndexed inventory')
     return result
+
+
+def catalog(root):
+    """Discover before any cache/engine path is chosen. Standard route stays direct."""
+    from wwmi_body_discovery import discover_bodies
+    from wwmi_body_input import direct_input
+    from wwmi_ini import find_ini, parse_draws
+    from wwmi_multibuffer import find_multibuffer_ini
+    root = Path(root).resolve()
+    before = _ini_stamps(root)
+    inventory, reports = discover_bodies(root, validate=False)
+    if _ini_stamps(root) != before:
+        raise ValueError('INI inventory changed during discovery; retry Analyze')
+    bodies = inventory['bodies']
+    direct = len(bodies) == 1 and direct_input(root, inventory, bodies[0])
+    if direct and find_multibuffer_ini(root) is None:
+        # Do not let the conventional reader silently drop discovered draws.
+        direct = len(parse_draws(str(root / bodies[0]['ini']))) == len(bodies[0]['draws'])
+    if not direct and len(bodies) <= 1 and not inventory['inventory_complete']:
+        # Legacy conventional INIs sometimes cannot be resolved by the newer
+        # resource interpreter. Preserve the established path ONLY if there is
+        # exactly one authored indexed-draw source at the root, not multiple.
+        candidates = [row for row in inventory['inis'] if row['textual_indexed_draws']
+                      and row['classification'] != 'included_dependency']
+        if len(candidates) == 1 and Path(candidates[0]['ini']).parent == Path('.'):
+            try:
+                old_ini = find_multibuffer_ini(root) or find_ini(str(root))
+                direct = (root / candidates[0]['ini']).resolve() == Path(old_ini).resolve()
+            except (OSError, ValueError, SystemExit):
+                pass
+    if not direct and not bodies:
+        raise ValueError('No usable body discovered: ' + '; '.join(inventory['issues']))
+    if direct and len(bodies) == 1 and inventory['inventory_complete'] and not storage.is_private(root):
+        storage.bind_direct_body(root, bodies[0])
+    return {'source': str(root), 'inventory': inventory, 'reports': reports,
+            'ini_stamps': before, 'direct': direct}

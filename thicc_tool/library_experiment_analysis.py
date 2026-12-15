@@ -6,11 +6,12 @@ from experiment_worker import prepare_snapshot
 
 
 def prepare(source, target, output):
-    import thicc_edit as te
+    from detection_pipeline import run_detection
+    from wwmi_ini import find_ini
     from detection_cache import diagnose
     source, target, output = map(Path, (source, target, output))
     prepare_snapshot(source, target)
-    result = diagnose(str(target), te.run, te.find_ini)
+    result = diagnose(str(target), run_detection, find_ini)
     if not isinstance(result, dict) or not result.get('ready'):
         raise ValueError('Anatomy not ready: ' + '; '.join((result or {}).get('warnings', [])))
     cfg = dict(result['cfg'])

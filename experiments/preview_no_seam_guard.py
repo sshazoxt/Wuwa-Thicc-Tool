@@ -66,12 +66,13 @@ def load_cfg(root):
 
 def run_preview(root, enabled, stages=False):
     import thicc_edit as te
+    import morphology_pipeline as mp
     cfg=load_cfg(root); cfg['seam_guard']=enabled
     (root/'thicc.json').write_text(json.dumps(cfg,ensure_ascii=False,indent=2),encoding='utf-8')
     print('\n===== DRY RUN / SEAM GUARD %s ====='%('ON' if enabled else 'OFF'),flush=True)
     captures={}; details={}
     # Trace only the production run frame, at unique source statements. No edits or replacement formulas.
-    src,start=inspect.getsourcelines(te.run)
+    src,start=inspect.getsourcelines(mp.deform)
     anchors={
         'guard input':'dx, dy = fdx * allow * guard, fdy * allow * guard',
         'after field':'sqd = np.ones(N)',
@@ -103,7 +104,7 @@ def run_preview(root, enabled, stages=False):
                 captures[name]=d['new'].copy()
         return local
     def global_trace(frame,event,arg):
-        return local if event=='call' and frame.f_code is te.run.__code__ else None
+        return local if event=='call' and frame.f_code is mp.deform.__code__ else None
     previous=sys.gettrace(); sys.settrace(global_trace)
     try:
         result=te.run(str(root),'dry')

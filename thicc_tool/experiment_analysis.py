@@ -83,9 +83,11 @@ def directed_analysis(mod, policy, *, run=None, find_ini=None):
     if not mod or not storage.is_private(mod):
         raise ValueError('Experiment analysis requires a private snapshot')
     mod = Path(mod).resolve()
-    if run is None or find_ini is None:
-        import thicc_edit as te
-        run, find_ini = te.run, te.find_ini
+    if run is None:
+        from detection_pipeline import run_detection
+        run = run_detection
+    if find_ini is None:
+        from wwmi_ini import find_ini
     import detection_cache as dc
     opts = policy.options
     saved_path = storage.cache_path(mod, 'thicc.json')

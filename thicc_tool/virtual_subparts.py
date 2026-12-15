@@ -100,7 +100,7 @@ def complementary_core(P, groups, roles, active, H, central):
 
 
 def section_coverage(P, triangles, L, H):
-    from morphology.geometry import contour
+    from anatomy_geometry import contour
     tri=P[triangles]
     for z in np.linspace(L['knee']+.001*H,L['waist']-.001*H,61):
         c=contour(tri,z)
@@ -110,7 +110,7 @@ def section_coverage(P, triangles, L, H):
 
 
 def detect(P, faces, roles, active, L, H, coverage_gate=None, groups=None, composite=None):
-    from morphology.geometry import contour
+    from anatomy_geometry import contour
     eps=max(H*1e-5,1e-7)
     groups=({n:islands(P,t,eps) for n,t in faces.items() if len(t) and n in active and roles.get(n)!='frozen' and not re.match(r'^Component\s+[012](?!\d)',n,re.I)} if groups is None else {n:g for n,g in groups.items() if n in active and roles.get(n)!='frozen'})
     # Strong central continuous skin anchor, not a whole mixed draw.

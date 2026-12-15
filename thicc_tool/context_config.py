@@ -39,3 +39,14 @@ def normalize_legacy_part_names(cfg, draws):
         # If both names are present, the current ID takes precedence.
         cfg["labels"].update({name: value for name, value in labels.items() if name in draws})
     return cfg
+
+
+PRESETS = {
+    # multipliers on the Rover amounts
+    "thicc": dict(butt=1.00, hips=1.00, thighs=1.00, calves=1.00),
+    "pear":  dict(butt=0.85, hips=1.25, thighs=1.20, calves=1.05),
+    "butt":  dict(butt=1.30, hips=0.90, thighs=0.80, calves=0.60),
+}
+
+BOUNCE_LEVELS = ("normal", "soft", "medium", "extra")
+

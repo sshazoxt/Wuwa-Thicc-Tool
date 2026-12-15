@@ -30,7 +30,7 @@ def snapshot(mod,work,ini):
 
 def baseline_key(cfg):
     # Only Belly may change. Preserve every other config value conservatively.
-    import thicc_edit as te
+    import morphology_pipeline as te
     cfg={**te.DEFAULT_CFG, **cfg}
     cfg.setdefault('virtual_subparts', {})
     cfg.pop('belly_morphology',None)
@@ -78,7 +78,7 @@ def cached_belly(path,mod,ini,cfg):
 
 def run(mod,work,cache=None):
     import numpy as np
-    import thicc_edit as te
+    import morphology_pipeline as te
     work=Path(work); cfg=json.loads((work/'request.json').read_text(encoding='utf-8'))
     ini=te.find_ini(mod)
     q=cached_belly(cache,mod,ini,cfg)

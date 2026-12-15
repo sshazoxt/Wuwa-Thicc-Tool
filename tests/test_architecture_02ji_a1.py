@@ -24,13 +24,15 @@ def gui_method(name):
 class DeferredImportsTests(unittest.TestCase):
     def test_all_imports_from_extracted_modules_exist(self):
         modules = {name: importlib.import_module(name) for name in
-                   ('wwmi_body_resources', 'wwmi_ini', 'viewer_request')}
+                   ('wwmi_body_resources', 'wwmi_ini', 'viewer_request', 'morphology_pipeline')}
         for path in (ROOT / 'thicc_tool').rglob('*'):
             if path.suffix not in ('.py', '.pyw'):
                 continue
             for node in ast.walk(ast.parse(path.read_text(encoding='utf-8-sig'))):
                 if isinstance(node, ast.ImportFrom) and node.module in modules:
                     for alias in node.names:
+                        if alias.name == "*":  # wildcard imports do not request an attribute named *
+                            continue
                         self.assertTrue(hasattr(modules[node.module], alias.name),
                                         f'{path.name}:{node.lineno}: {node.module}.{alias.name}')
 
@@ -41,7 +43,7 @@ class DeferredImportsTests(unittest.TestCase):
         gui_method('_analyze_model')(app, 'model')
         done = app.start_analysis.call_args.args[1]
         with patch('wwmi_body_resources.assert_current') as current, \
-             patch('wwmi_body_analysis.validate_result') as validate:
+             patch('wwmi_body_resources.validate_result') as validate:
             self.assertIs(done(result), app._present_body_analysis.return_value)
         current.assert_called_once_with('model')
         validate.assert_called_once_with('model', result)
@@ -53,7 +55,7 @@ class DeferredImportsTests(unittest.TestCase):
             catalog = {'direct': True}
             with patch('source_versions.assert_unchanged'), \
                  patch('wwmi_body_resources.scope_for_model', return_value=None), \
-                 patch('wwmi_body_analysis.catalog', return_value=catalog) as discover:
+                 patch('wwmi_body_resources.catalog', return_value=catalog) as discover:
                 self.assertEqual(gui_method('_prepare_operation')(app, directory, 'restore', None, None),
                                  (None, None, None, None))
             discover.assert_called_once_with(directory)

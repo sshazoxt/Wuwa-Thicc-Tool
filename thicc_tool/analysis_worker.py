@@ -1,11 +1,12 @@
 """Isolated analysis: no Tk calls; result published by parent only on success."""
 import sys,pickle,traceback
-import thicc_edit as te
 if __name__=='__main__':
     try:
         mode=sys.argv[3] if len(sys.argv)>3 else 'diagnose'
         if mode=='diagnose':
             import argparse
+            from detection_pipeline import run_detection
+            from wwmi_ini import find_ini
             from wwmi_body_analysis import diagnose_prepared
             from analysis_context import AnalysisOptions, default_detection_mode
             parser=argparse.ArgumentParser(description='Thicc Tool analysis worker')
@@ -17,7 +18,9 @@ if __name__=='__main__':
             args=parser.parse_args(sys.argv[4:])
             opts=AnalysisOptions(debug=args.debug,detection_mode=args.detection_mode,analysis_profile=args.analysis_profile)
             proposal=None if args.wardrobe is None else args.wardrobe=='automatic'
-            result=diagnose_prepared(sys.argv[1],te.run,te.find_ini,force=args.force,automatic_proposal=proposal,options=opts)
+            result=diagnose_prepared(sys.argv[1],run_detection,find_ini,force=args.force,automatic_proposal=proposal,options=opts)
+            print('[Patch 02J-I-D] Independent Detection Pipeline completed | source=%s | ready=%s' %
+                  (result.get('_cache', {}).get('source', 'unknown'), bool(result.get('ready'))), flush=True)
         elif mode=='body-output':
             # Trusted, private IPC file made by the current GUI process. The
             # existing session generation registry travels with the request;
@@ -29,6 +32,7 @@ if __name__=='__main__':
             body_result=run(sys.argv[1],request['key'],request['mode'],request['parameters'],known_catalog=request.get('known_catalog'),fallback_key=request.get('fallback_key'))
             result={'body_result':body_result,'session':_SESSION_RESULTS}
         elif mode=='dry':
+            import morphology_pipeline as te
             # Optional reusable baseline for the GUI's Belly-only live requests.
             # Failure to prepare it must never prevent an ordinary Preview.
             from pathlib import Path
@@ -47,7 +51,9 @@ if __name__=='__main__':
                 if baseline and isinstance(result,dict) and result.get('preview_positions') is not None:
                     try: store_baseline(Path(sys.argv[2]).parent/'belly_baseline.pkl',baseline,sys.argv[1],te.find_ini(sys.argv[1]))
                     except Exception: print('[Live] Baseline cache unavailable; manual preview continues.')
-        else: result=te.run_morphology(sys.argv[1],mode)
+        else:
+            import morphology_pipeline as te
+            result=te.run_morphology(sys.argv[1],mode)
         with open(sys.argv[2],'wb') as f: pickle.dump(result,f)
     except BaseException:
         traceback.print_exc(); sys.exit(1)

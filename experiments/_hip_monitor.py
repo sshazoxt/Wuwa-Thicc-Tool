@@ -17,6 +17,7 @@ def insert(src, anchor, addition, before=False):
 
 def clone(te, monitor, outline_factory=None):
     """Compatibility name: use production observers, not a source clone."""
+    import morphology_pipeline as mp
     def observe(event,d):
         if event=='hip_target_initial': monitor.target(d,'initial')
         elif event=='hip_target_final': monitor.target(d,'final')
@@ -28,7 +29,7 @@ def clone(te, monitor, outline_factory=None):
         elif event=='after_field': monitor.end_field()
     def run(mod,mode):
         return te.run(mod,mode,observer=observe,field_observer=monitor.field,outline_factory=outline_factory)
-    print('Engine source SHA256:',hashlib.sha256(inspect.getsource(te.run).encode()).hexdigest())
+    print('Engine source SHA256:',hashlib.sha256(inspect.getsource(mp.deform).encode()).hexdigest())
     from morphology.calibration import calibrate
     print('Calibration source SHA256:',hashlib.sha256(inspect.getsource(calibrate).encode()).hexdigest())
     return run

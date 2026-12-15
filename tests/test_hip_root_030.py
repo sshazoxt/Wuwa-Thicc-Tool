@@ -44,11 +44,14 @@ class HipRootTests(unittest.TestCase):
         response=lab.estimate_response(sc,p,np.array([1.]),lambda q:np.array([q[:,0].max()]),np.array([3.]),np.array([8.]))
         self.assertIsNone(sc.hip); np.testing.assert_allclose(response['required'],[16.]); np.testing.assert_allclose(response['cap'],[20.])
     def test_measurement_reference_clone_restores(self):
-        original=te.run
+        import detection_pipeline as producer
+        original=producer.build_anatomy
+        consumer=te.run
         with lab.measurement_reference(te,'active'):
-            self.assertIsNot(te.run,original)
-            self.assertEqual(te.run.__code__.co_filename,'<experimental measurement reference>')
-        self.assertIs(te.run,original)
+            self.assertIsNot(producer.build_anatomy,original)
+            self.assertEqual(producer.build_anatomy.__code__.co_filename,'<experimental measurement reference>')
+            self.assertIs(te.run,consumer)
+        self.assertIs(producer.build_anatomy,original)
     def test_021_archive_compiles(self):
         p=ROOT/'experiments'/'_engine_021.txt'; compile(p.read_bytes(),str(p),'exec')
     def test_active_face_membership(self):

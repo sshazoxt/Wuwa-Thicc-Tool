@@ -8,17 +8,26 @@ from preview_no_seam_guard import load_cfg, ids_for, bands
 @contextmanager
 def patched_run(replacements):
     import thicc_edit as te
-    original=te.run
+    import detection_pipeline as producer
+    import morphology_pipeline as mp
+    original=mp.deform
+    original_anatomy=producer.build_anatomy
     src=inspect.getsource(original)
+    anatomy_src=inspect.getsource(original_anatomy)
     for old,new in replacements:
-        if src.count(old)!=1:
+        if src.count(old)+anatomy_src.count(old)!=1:
             raise RuntimeError('Unsupported engine anchor: '+old)
-        src=src.replace(old,new,1)
+        if old in src: src=src.replace(old,new,1)
+        else: anatomy_src=anatomy_src.replace(old,new,1)
     scope=dict(original.__globals__)
+    anatomy_scope=dict(original_anatomy.__globals__)
     exec(compile(src,'<experiment-only engine>','exec'),scope)
-    te.run=scope['run']
+    exec(compile(anatomy_src,'<experiment-only anatomy>','exec'),anatomy_scope)
+    mp.deform=scope['deform']; producer.build_anatomy=anatomy_scope['build_anatomy']
     try: yield te
-    finally: te.run=original
+    finally:
+        mp.deform=original; producer.build_anatomy=original_anatomy
+
 
 def run_case(root, cfg, label, replacements=(), **options):
     print('\n===== CASE: '+label+' =====',flush=True)
@@ -27,9 +36,10 @@ def run_case(root, cfg, label, replacements=(), **options):
     # Capture final field and measured references from the real pipeline.
     capture={}
     import sys
+    import morphology_pipeline as mp
     with patched_run(replacements) as te:
         def trace(frame,event,arg):
-            if frame.f_code is te.run.__code__:
+            if frame.f_code is mp.deform.__code__:
                 if event=='return' and isinstance(arg,dict):
                     d=frame.f_locals
                     for k in ('SKIN','L','reference','skin_tri','anatomy_names','zs','tgt','original_outline','PRs','sc','outline'):

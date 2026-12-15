@@ -1044,7 +1044,7 @@ class App(QMainWindow):
         assert_unchanged()
         if mode != 'diagnose':
             from wwmi_body_resources import scope_for_model, _ini_stamps
-            from wwmi_body_analysis import catalog
+            from wwmi_body_resources import catalog
             if scope_for_model(m) is not None:
                 raise ValueError('Prepared body export is not enabled yet.')
             # Restore can be invoked without an earlier analysis. Also guard
@@ -1831,7 +1831,7 @@ class App(QMainWindow):
         self._discover_for_analysis(self._body_source,key,None,False)
 
     def _discover_for_analysis(self, source, key, config, force):
-        from wwmi_body_analysis import catalog
+        from wwmi_body_resources import catalog
         if not self._save_body_morphology_safe():
             return
         self._operation_preflight('Discovering body resources…',lambda:catalog(source),
@@ -2124,7 +2124,7 @@ class App(QMainWindow):
                 return False
             if self._body_is_complex():
                 from wwmi_body_resources import assert_current
-                from wwmi_body_analysis import validate_result
+                from wwmi_body_resources import validate_result
                 assert_current(m); validate_result(m,res)
             if force and res.get('_proposal'):
                 from detection_cache import accept_proposal
@@ -2599,7 +2599,7 @@ def notify_launcher(status, **details):
 if __name__=='__main__':
     app=QApplication(sys.argv)
     try:
-        import thicc_edit as te
+        import morphology_pipeline as te
         initialize_cache()
         from source_versions import session
         version=session(publish=True,pin=True)
