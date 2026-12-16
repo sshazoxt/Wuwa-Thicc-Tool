@@ -37,8 +37,23 @@ def source_geometry_hash(source):
     if 'resource_layout' in source:
         return digest({'resource_layout': source['resource_layout'],
                        'vertex_count': source['vertex_count']})
-    # Keep existing monobuffer generation/library records bit-compatible.
+    # Older manifests keep their original key, never silently upgraded.
+    ini=source.get('ini',{})
+    if 'geometry' in ini:
+        return digest({'original':source['original'],'structure':source['structure'],
+                       'ini_geometry':ini['geometry']})
     return digest(source)
+
+
+def same_source(a,b):
+    """Compare computational source, not provenance; physical mapping still checked."""
+    if not isinstance(a,dict) or not isinstance(b,dict): return False
+    try:
+        if source_geometry_hash(a)!=source_geometry_hash(b): return False
+        if 'resource_layout' in a or 'resource_layout' in b:
+            return a==b  # address/mapping checks are deliberately retained
+        return True
+    except (KeyError,TypeError,ValueError): return False
 
 
 def file_record(path):
@@ -76,14 +91,16 @@ def _source_records(mod, ini):
     if any(exists) and not all(exists):
         raise ValueError('Incomplete original buffer pair')
     sources = originals if all(exists) else [mesh/n for n in FILES]
-    original = {n:file_record(p) for n,p in zip(FILES,sources)}
-    structure = {n:file_record(mesh/n) if (mesh/n).is_file() else None for n in STRUCTURE}
+    original = {n:storage._identity_record(p) for n,p in zip(FILES,sources)}
+    structure = {n:storage._identity_record(mesh/n) if (mesh/n).is_file() else None for n in STRUCTURE}
     if original[FILES[0]]['size'] <= 0 or original[FILES[0]]['size']%12 or original[FILES[1]]['size'] != original[FILES[0]]['size']//12*8:
         raise ValueError('Invalid original buffer layout')
-    return {'original':original,'structure':structure,'ini':{'name':Path(ini).name,**file_record(ini)}}
+    from context_keys import ini_geometry_signature
+    return {'original':original,'structure':structure,'ini':{'name':Path(ini).name,**file_record(ini),
+            'geometry':digest(ini_geometry_signature(ini))}}
 
 
-def _dependencies(cfg, defaults, presets, source, version, engine_hashes):
+def _dependencies(cfg, defaults, presets, source, version, engine_hashes, context_hash):
     from source_versions import morphology_key
     params = history.parameters(cfg, defaults, presets)
     effective = deepcopy(defaults); effective.update(deepcopy(cfg))
@@ -95,6 +112,7 @@ def _dependencies(cfg, defaults, presets, source, version, engine_hashes):
     identity = {'schema':SCHEMA,'source_geometry_hash':source_geometry_hash(source),
                 'configuration_hash':history.configuration_hash(params),
                 'anatomy_settings_hash':digest(anatomical),
+                'anatomy_content_hash':context_hash,
                 'engine':engine,
                 'engine_hash':engine_hashes[engine]}
     return {'identity':identity,'key':digest(identity),'source':source,
@@ -106,7 +124,10 @@ def dependencies(mod, ini, cfg, defaults, presets, *, group_signature=None):
     """Stable across Apply and initial creation of identical .orig files."""
     from source_versions import assert_unchanged
     version = assert_unchanged()
-    result = _dependencies(cfg, defaults, presets, _source_records(mod,ini), version, {})
+    from context_fingerprint import accepted_fingerprint
+    source = _source_records(mod,ini)
+    result = _dependencies(cfg, defaults, presets, source, version, {},
+                           accepted_fingerprint(mod, cfg, _expected_vertex_count(source)))
     return group_dependencies(result, group_signature) if group_signature is not None else result
 
 
@@ -200,7 +221,7 @@ def save(mod, ini, cfg, defaults, presets, expected, result, console, operation,
         raise ValueError('Source or code changed during morphology; result not recorded')
     data=_output(result,expected)
     records={n:{'size':len(b),'sha256':hashlib.sha256(b).hexdigest()} for n,b in data.items()}
-    directory=storage.mod_cache_dir(mod)
+    directory=storage.existing_cache_dir(mod)
     params=history.parameters(cfg,defaults,presets)
     saved_library = supports_saved_generations(expected) and not session_only
     from morphology_library import capture_generated, capture_session, remember_applied, tool_version, revalidate_generated
@@ -250,7 +271,7 @@ def _historical_match(row, gen, expected):
             all(identity[k]==current[k] for k in current if k!='engine_hash') and
             row.get('configuration_hash')==current['configuration_hash'] and
             gen.get('configuration_uid')==row.get('uid') and
-            gen.get('engine')==current['engine'] and gen.get('source')==expected['source'])
+            gen.get('engine')==current['engine'] and same_source(gen.get('source'),expected['source']))
 
 
 def historical_candidates(mod, ini, cfg, defaults, presets, expected):
@@ -259,7 +280,7 @@ def historical_candidates(mod, ini, cfg, defaults, presets, expected):
     if storage.is_private(mod) or cfg.get('_direct_section_045') or cfg.get('bounce',defaults.get('bounce','normal'))!='normal':
         return []
     if not all((Path(mod)/'Meshes'/(n+'.orig')).is_file() for n in FILES): return []
-    directory=storage.mod_cache_dir(mod)
+    directory=storage.existing_cache_dir(mod)
     with storage.lock(directory/'.mod.lock'):
         meta=storage.read_json(directory/'cache.json',{})
         if meta.get('settings',{})!=cfg or dependencies(mod,ini,cfg,defaults,presets)!=expected:
@@ -276,7 +297,7 @@ def historical_candidates(mod, ini, cfg, defaults, presets, expected):
 def delete_historical(mod, ini, cfg, defaults, presets, expected, uid):
     """Explicit deletion affects only the selected cache generation, not installed buffers."""
     if not _valid_uid(uid) or storage.is_private(mod): raise ValueError('Invalid generation UID')
-    directory=storage.mod_cache_dir(mod)
+    directory=storage.existing_cache_dir(mod)
     with storage.lock(directory/'.mod.lock'):
         path=directory/'cache.json'; meta=storage.read_json(path,{})
         if meta.get('settings',{})!=cfg or dependencies(mod,ini,cfg,defaults,presets)!=expected:
@@ -313,7 +334,7 @@ def reuse(mod, ini, cfg, defaults, presets, expected, operation, *, historical_u
     mesh=Path(mod)/'Meshes'
     if saved_library and not all((mesh/(n+'.orig')).is_file() for n in FILES):
         return None
-    directory=storage.mod_cache_dir(mod)
+    directory=storage.existing_cache_dir(mod)
     if operation=='apply' and saved_library: storage.backup_originals(mod,required=True)
     # 064D: the same session lookup, dependency checks and canonical output
     # validation serve every resource layout. Only physical I/O is adapted.
@@ -359,7 +380,7 @@ def reuse(mod, ini, cfg, defaults, presets, expected, operation, *, historical_u
                         candidates.append((row,gen))
                 elif (gen.get('configuration_uid')==row.get('uid') and
                     gen.get('key')==expected['key'] and gen.get('identity')==expected['identity'] and
-                    gen.get('source')==expected['source'] and gen.get('engine')==expected['identity']['engine']):
+                    same_source(gen.get('source'),expected['source']) and gen.get('engine')==expected['identity']['engine']):
                     candidates.append((row,gen))
         candidates.sort(key=lambda item:item[1].get('last_used',''),reverse=True)
         for row,gen in candidates:
@@ -405,7 +426,7 @@ def _selected_match(row, gen, expected):
     current=expected['identity']
     return (_historical_match(row,gen,expected) or
             (gen.get('identity')==current and gen.get('key')==expected['key'] and
-             gen.get('source')==expected['source'] and
+             same_source(gen.get('source'),expected['source']) and
              gen.get('engine')==current['engine'] and
              row.get('configuration_hash')==current['configuration_hash'] and
              gen.get('configuration_uid')==row.get('uid')))
@@ -421,7 +442,7 @@ def inventory(mod, ini, cfg, defaults, presets, configuration_uid=None):
     """List all legacy generations, including invalid ones, without changing settings."""
     if storage.is_private(mod): return []
     from source_versions import assert_unchanged
-    directory=storage.mod_cache_dir(mod); mesh=Path(mod)/'Meshes'
+    directory=storage.existing_cache_dir(mod); mesh=Path(mod)/'Meshes'
     with storage.lock(directory/'.mod.lock'):
         meta=storage.read_json(directory/'cache.json',{})
         rows=[r for r in history._history(meta) if r.get('generations') and
@@ -436,7 +457,10 @@ def inventory(mod, ini, cfg, defaults, presets, configuration_uid=None):
         results=[]
         for row in rows:
             candidate=history_config(cfg,row)
-            try: expected=_dependencies(candidate,defaults,presets,source,version,engine_hashes) if source is not None else None
+            try:
+                from context_fingerprint import accepted_fingerprint
+                expected=_dependencies(candidate,defaults,presets,source,version,engine_hashes,
+                                       accepted_fingerprint(mod,candidate,_expected_vertex_count(source))) if source is not None else None
             except (OSError,ValueError,KeyError): expected=None
             allowed=(expected is not None and originals_present and
                      not candidate.get('_direct_section_045') and candidate.get('bounce',defaults.get('bounce','normal'))=='normal')
@@ -459,7 +483,7 @@ def inventory(mod, ini, cfg, defaults, presets, configuration_uid=None):
 def buffer_usage(mod):
     """Read-only accounting of legacy generation payloads; never auto-delete."""
     if storage.is_private(mod): raise ValueError('Private snapshot has no persistent buffer repository.')
-    directory=storage.mod_cache_dir(mod)
+    directory=storage.existing_cache_dir(mod)
     with storage.lock(directory/'.mod.lock'):
         meta=storage.read_json(directory/'cache.json',{})
         known={g['uid'] for row in history._history(meta) for g in row.get('generations',[])
@@ -488,7 +512,7 @@ def buffer_usage(mod):
 def delete_generation(mod, uid):
     """Delete cache only; allow removal of corrupt or incompatible entries."""
     if not _valid_uid(uid) or storage.is_private(mod): raise ValueError('Invalid generation UID')
-    directory=storage.mod_cache_dir(mod)
+    directory=storage.existing_cache_dir(mod)
     with storage.lock(directory/'.mod.lock'):
         path=directory/'cache.json'; meta=storage.read_json(path,{})
         for row in history._history(meta):

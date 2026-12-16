@@ -532,8 +532,30 @@ def apply_view_textures(mod,ini,parts,cache,log):
     clear_view_textures(parts)
     if not parts: return 0
     try:
-        ini, geometry = _texture_geometry(mod, ini)
-        metadata = geometry.metadata if geometry is not None else None
+        from wwmi_draw_uv import canonical_uv_files, read_canonical_uv, viewer_coords
+        from pathlib import Path
+        bank = None
+        if canonical_uv_files(mod):
+            from wwmi_body_resources import scope_for_model, assert_current
+            from wwmi_ini import parse_draws
+            from wwmi_body_discovery import discover_bodies
+            from wwmi_geometry import named_draws
+            scope = scope_for_model(mod)
+            if scope is None:
+                raise ValueError('Per-draw UV input has no verified source scope')
+            assert_current(mod)
+            bank = read_canonical_uv(mod,parse_draws(ini),scope['body']['vertices'])
+            source = Path(scope['source'])
+            inventory, reports = discover_bodies(source,validate=False)
+            selected = next(b for b in inventory['bodies'] if b['body_key']==scope['body_key'])
+            metadata = dict(named_draws(reports[selected['id']]))
+            if selected['errors'] or set(metadata)!=set(bank.draws):
+                raise ValueError('Source draw inventory changed')
+            mod, ini, geometry = source, source/selected['ini'], None
+        else:
+            ini, geometry = _texture_geometry(mod, ini)
+            metadata = geometry.metadata if geometry is not None else None
+            bank = geometry.uv_bank if geometry is not None else None
         report=resolve_textures(mod,ini,[x[0] for x in parts],metadata=metadata)
         for warning in report['warnings']: log('[Textures] '+warning)
     except Exception as exc:
@@ -549,7 +571,7 @@ def apply_view_textures(mod,ini,parts,cache,log):
                     'unknown_role':'Local texture found, but Albedo could not be identified.',
                     'ambiguous':'Ambiguous Albedo assignment; left solid.'}.get(status,'No resolved texture assignment.')
             log(f'[Textures] {name}: {reason}'); continue
-        if uv is None and uv_error is None:
+        if bank is None and uv is None and uv_error is None:
             try:
                 n=len(load_positions(Path(mod)/'Meshes'/'Position.buf'))
                 uv=load_texture_uv(mod,ini,n)
@@ -557,8 +579,13 @@ def apply_view_textures(mod,ini,parts,cache,log):
         if uv_error is not None:
             log(f'[Textures] {name}: UV unavailable: {uv_error}'); continue
         try:
+            if bank is not None:
+                raw = viewer_coords(bank,name,ids)
+                coordinates = display_uv(raw,np.arange(len(raw)))
+            else:
+                coordinates = display_uv(uv,ids)
             tex=cache.get(path)
-            mesh.active_texture_coordinates=display_uv(uv,ids)
+            mesh.active_texture_coordinates=coordinates
             actor.SetTexture(tex)
             actor.GetProperty().SetColor(1.,1.,1.)
             count+=1

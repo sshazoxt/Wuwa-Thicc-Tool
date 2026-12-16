@@ -39,7 +39,8 @@ def activate(mod, source=None):
     source = storage.canonical_path(source)
     if source == storage.canonical_path(snapshot):
         raise ValueError('Experiment source must not be the disposable snapshot')
-    state = {'snapshot': snapshot, 'source': source, 'uid': _digest(source)[:32]}
+    state = {'snapshot': snapshot, 'source': source,
+             'uid': storage.source_scope_key(source if Path(source).is_dir() else snapshot)}
     token = _ACTIVE.set(state)
     try:
         yield state['uid']
@@ -48,7 +49,7 @@ def activate(mod, source=None):
 
 
 def identity(mod):
-    return _ACTIVE.get()['source'] if active(mod) else str(mod)
+    return _ACTIVE.get()['uid'] if active(mod) else str(mod)
 
 
 def directory(mod, expected, kind):

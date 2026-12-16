@@ -85,7 +85,7 @@ class MinimalContext(unittest.TestCase):
             def read_json(path,default): return json.loads(Path(path).read_text()) if Path(path).exists() else default
             def atomic_json(path,data): Path(path).write_text(json.dumps(data,allow_nan=False))
             def sha256(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-            source=types.SimpleNamespace(assert_unchanged=lambda:{'application_hash':'test'})
+            source=types.SimpleNamespace(assert_unchanged=lambda:{'application_hash':'test','frame_hash':'test-frame'})
             with patch.dict(sys.modules,{'source_versions':source}), patch.multiple(mc.storage,
                 is_private=lambda owner:False,mod_cache_dir=lambda owner:directory,existing_cache_dir=lambda owner:directory,lock=lambda p:contextlib.nullcontext(),
                 read_json=read_json,atomic_json=atomic_json,sha256=sha256,now=lambda:'test'), patch.object(mc,'key',return_value=expected),contextlib.redirect_stdout(io.StringIO()):

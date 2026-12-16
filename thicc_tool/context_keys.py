@@ -111,7 +111,7 @@ def analysis_key(mod, find_ini, cfg, *, authored_ini=None, inputs=None, _hashes=
     else:
         from wwmi_multibuffer import analysis_inputs, geometry_signature, legacy_geometry_signature
         from experiment_cache import active
-        signature = legacy_geometry_signature if active(mod) else geometry_signature
+        signature = (lambda data: legacy_geometry_signature(data, experiment=True)) if active(mod) else geometry_signature
         geometry_hash = signature(analysis_inputs(authored_ini) if inputs is None else inputs)
         h = _hashes(mod, authored_ini, geometry_hash=geometry_hash)
     h['config_hash'] = digest([('anatomy', anatomy_settings(cfg))])

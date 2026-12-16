@@ -30,9 +30,10 @@ def export_body(root, b, report, dest, *, evidence=False):
     # Check the physical inputs while loading. The caller supplies a freshly
     # resolved inventory; this is not a persistent dependency signature.
     from wwmi_buffer_install import input_stamps
-    paths = {Path(p) for p in report['resource_paths'].values() if Path(p).suffix.casefold() == '.buf'}
+    from wwmi_draw_resources import report_buffer_paths
+    buffers = report_buffer_paths(report)
+    paths = buffers | {Path(str(p)+'.orig') for p in buffers}
     paths.update(Path(p) for p in report.get('included_files', [ini]))
-    paths.update(Path(str(p)+'.orig') for p in list(paths) if p.suffix.casefold() == '.buf')
     before = input_stamps(paths)
     g=load(ini,original=True,report=report)
     if input_stamps(paths) != before:
@@ -44,7 +45,7 @@ def export_body(root, b, report, dest, *, evidence=False):
     # Export the exact production canonical contract only where the
     # existing adapter would accept it. Keep local evidence separate.
     dest.mkdir(parents=True, exist_ok=False)
-    if evidence: np.savez_compressed(dest/'geometry_evidence.npz',positions=g.positions,indices=g.indices,vectors=g.vectors,texcoords=g.texcoords,local_ids=g.local_ids,bone_ids=g.bone_ids,bone_weights=g.bone_weights,bone_verified=g.bone_verified,local_verified=g.local_verified)
+    if evidence: np.savez_compressed(dest/'geometry_evidence.npz',positions=g.positions,indices=g.indices,vectors=g.vectors,**({'texcoords':g.texcoords} if g.texcoords is not None else {}),local_ids=g.local_ids,bone_ids=g.bone_ids,bone_weights=g.bone_weights,bone_verified=g.bone_verified,local_verified=g.local_verified)
     b['draw_ranges']={k:list(v) for k,v in g.draws.items()}
     if verified or (b['local_bones_verified'] and not b['local_conflict'] and len(g.origins)==1):
         activation = {}
@@ -52,11 +53,13 @@ def export_body(root, b, report, dest, *, evidence=False):
         b['virtual_activation'] = activation
         if activation:
             print('[02D-C] Virtual body activation: %s | %d active draws' % (activation, sum(v == 'active' for v in states.values())), flush=True)
-        arrays={'Position.buf':g.positions.astype('<f4'),'Vector.buf':g.vectors,'Index.buf':g.indices.astype('<u4'),'Blend.buf':np.concatenate((g.local_ids,np.rint(g.bone_weights*255).astype('u1')),axis=1),'BlendRemapVertexVG.buf':g.bone_ids.astype('<u2'),'TexCoord.buf':g.texcoords.astype('<f4')}
+        arrays={'Position.buf':g.positions.astype('<f4'),'Vector.buf':g.vectors,'Index.buf':g.indices.astype('<u4'),'Blend.buf':np.concatenate((g.local_ids,np.rint(g.bone_weights*255).astype('u1')),axis=1),'BlendRemapVertexVG.buf':g.bone_ids.astype('<u2')}
         if not verified:
             arrays.pop('BlendRemapVertexVG.buf')
             authored=re.sub(rb'(?ms)^\[ResourceBlendRemapVertexVGBuffer\]\n.*?(?=^\[|\Z)',b'',authored)
         for name,data in arrays.items(): data.tofile(mesh/name)
+        from wwmi_draw_uv import write_canonical_uv
+        write_canonical_uv(g,dest)
         (dest/'mod.ini').write_bytes(authored)
         from wwmi_ini import parse_draws
         from anatomy_geometry import load_bones
@@ -79,7 +82,13 @@ def copy_canonical_input(canonical, destination, body):
         raise ValueError('Private body copy must be a new, separate directory')
     if body.get('detector_input') not in ('verified_canonical', 'local_only_canonical'):
         raise ValueError('Body has no safe canonical input')
-    filenames = ['Position.buf','Vector.buf','Index.buf','Blend.buf','TexCoord.buf']
+    from wwmi_draw_uv import canonical_uv_files, read_canonical_uv
+    uv_files = canonical_uv_files(canonical)
+    filenames = ['Position.buf','Vector.buf','Index.buf','Blend.buf']
+    if uv_files:
+        read_canonical_uv(canonical,body['draw_ranges'],body['vertices'])
+    else:
+        filenames.append('TexCoord.buf')
     if body['detector_input'] == 'verified_canonical':
         filenames.append('BlendRemapVertexVG.buf')
     source_files = [canonical/'mod.ini'] + [canonical/'Meshes'/name for name in filenames]
@@ -90,6 +99,10 @@ def copy_canonical_input(canonical, destination, body):
     for name in filenames:
         shutil.copy2(canonical/'Meshes'/name, mesh/name)
     shutil.copy2(canonical/'mod.ini', model/'mod.ini')
+    for path in uv_files:
+        shutil.copy2(path,model/path.name)
+    if uv_files:
+        read_canonical_uv(model,body['draw_ranges'],body['vertices'])
     if parse_draws(str(model/'mod.ini')) != {k:tuple(v) for k,v in body['draw_ranges'].items()}:
         raise ValueError('Canonical draw ranges no longer match body inventory')
     if (mesh/'Position.buf').stat().st_size != body['vertices']*12:
@@ -113,6 +126,14 @@ def direct_input(root, inventory, body):
     if not inventory.get('inventory_complete') or len(inventory['bodies']) != 1:
         return False
     if body.get('errors') or (root / body['ini']).parent != root:
+        return False
+    # One authored line may now describe several canonical draw identities.
+    # Route that resource layout through the existing prepared-body adapter.
+    if body.get('unreachable_draws') or any('conditional_binding' in draw or 'per_draw_uv' in draw for draw in body.get('draws', ())):
+        return False
+    # The legacy direct cache/original-pair contract requires these names.
+    # An otherwise valid arbitrary-name body uses the existing canonical route.
+    if not all((root / 'Meshes' / name).is_file() for name in ('Position.buf', 'Vector.buf')):
         return False
     try:
         ini = find_multibuffer_ini(root) or find_ini(str(root))

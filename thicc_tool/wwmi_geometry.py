@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 import numpy as np
-from wwmi_draw_resources import analyze, read_sections
+from wwmi_draw_resources import analyze, read_sections, normalize_dxgi_format, geometry_draws, proven_unreachable
 
 
 def _unique_resource(report, draw, slot, stride=None):
@@ -29,7 +29,7 @@ def canonical_resource_layout(report):
     blocks = set()
     total = 0
     layout = []
-    for draw in report['draws']:
+    for draw in geometry_draws(report):
         if not draw.get('position'):
             raise ValueError('Unresolved Position resource')
         position = Path(draw['position'])
@@ -154,6 +154,7 @@ class Geometry:
     local_conflict: bool
     origins: dict
     report: dict
+    uv_bank: object = None
 
     def split(self, positions, vectors):
         """Return physical buffer arrays, without performing file writes."""
@@ -175,27 +176,35 @@ def named_draws(report):
     """The existing canonical draw identity, in canonical allocation order."""
     seen = set()
     for draw in report['draws']:
+        label = draw['label'] or draw['source_section']
+        variant = draw.get('conditional_binding', {}).get('label')
+        if variant:
+            label += ' | Binding: ' + variant
         base = 'Component %d.%s [%s:%d]' % (
-            draw['component'], draw['label'] or draw['source_section'],
+            draw['component'], label,
             Path(draw['source_file']).name, draw['source_line'])
         name, i = base, 2
         while name in seen:
             name = '%s (%d)' % (base, i)
             i += 1
         seen.add(name)
-        yield name, draw
+        if not proven_unreachable(draw):
+            yield name, draw
 
 
 def load(ini, *, original=False, report=None):
     if report is None:
         report = analyze(ini)
-    if any(d['validation'] not in ('valid', 'size_validated') for d in report['draws']):
+    if any(d['validation'] not in ('valid', 'size_validated') for d in geometry_draws(report)):
         raise ValueError('Unresolved or invalid DrawIndexed resource bindings')
     palettes = _palettes(report)
     positions, vectors, parts, faces, draws, metadata, origins = [], [], [], {}, {}, {}, {}
     bone_ids, bone_weights, bone_verified, local_ids_out, texcoords, local_verified = [], [], [], [], [], []
     local_conflict = False
     index_cache, buffer_cache, ranges, uv_sources = {}, {}, {}, {}
+    from wwmi_draw_uv import DrawUVBank
+    bank = DrawUVBank(Path(report.get('source_root',Path(ini).resolve().parent)))
+    global_uv = True
     blocks = {}
     offset = index_offset = 0
     for name, d in named_draws(report):
@@ -204,10 +213,6 @@ def load(ini, *, original=False, report=None):
         if vp is None:
             raise ValueError('Unresolved Vector resource: ' + str(pp))
         key = (pp, vp)
-        uv = _unique_resource(report, d, 'vb2')
-        if key in uv_sources and uv_sources[key] != uv:
-            raise ValueError('Conflicting TEXCOORD sources for shared geometry: ' + str(pp))
-        uv_sources[key] = uv
         if key not in blocks:
             p = _read(pp, '<f4', 3, original)
             v = _read(vp, 'i1', 8, original)
@@ -219,40 +224,17 @@ def load(ini, *, original=False, report=None):
             origins[key] = start, n
             positions.append(p); vectors.append(v)
             local_ids_out.append(np.zeros((n, 8), np.uint8))
-            if uv is None:
-                texcoords.append(np.zeros((n, 2), np.float32))
-            else:
-                layouts = {(report['resources'][r].get('format', '').upper(), report['resources'][r].get('stride')) for r, path in report['resource_paths'].items() if Path(path) == uv}
-                layouts = {(fmt, stride) for fmt, stride in layouts if stride and fmt in ('DXGI_FORMAT_R16G16_FLOAT','DXGI_FORMAT_R32G32_FLOAT')}
-                if not layouts:
-                    # Unformatted WWMI interleaved streams inherit the declared
-                    # TEXCOORD0 layout of the canonical stream with the same stride.
-                    strides = {report['resources'][r].get('stride') for r, path in report['resource_paths'].items() if Path(path) == uv}
-                    layouts = {(r.get('format','').upper(), r.get('stride')) for r in report['resources'].values()
-                               if Path(r.get('filename','').replace('\\','/')).name.casefold() == 'texcoord.buf'
-                               and r.get('stride') in strides and r.get('format','').upper() in ('DXGI_FORMAT_R16G16_FLOAT','DXGI_FORMAT_R32G32_FLOAT')}
-                if len(layouts) != 1:
-                    raise ValueError('Ambiguous TEXCOORD layout: ' + str(uv))
-                fmt, stride = next(iter(layouts)); dtype = '<f2' if fmt == 'DXGI_FORMAT_R16G16_FLOAT' else '<f4'
-                item = np.dtype(dtype).itemsize
-                stride = int(stride)
-                if stride < 2*item or stride % item:
-                    raise ValueError('Invalid TEXCOORD stride: ' + str(uv))
-                a = _read(uv, dtype, stride//item)
-                if len(a) != n or not np.isfinite(a[:,:2]).all():
-                    raise ValueError('Invalid TEXCOORD0: ' + str(uv))
-                texcoords.append(a[:,:2].astype(np.float32))
             bone_ids.append(np.zeros((n, 8), np.int64))
             bone_weights.append(np.zeros((n, 8), np.float64))
             bone_verified.append(np.zeros(n, bool))
             local_verified.append(np.zeros(n, bool))
         start, n = blocks[key]
         if ip not in index_cache:
-            fmt = {report['resources'][k].get('format', '').upper() for k,p in report['resource_paths'].items() if Path(p) == ip}
-            fmt &= {'DXGI_FORMAT_R16_UINT', 'DXGI_FORMAT_R32_UINT'}
+            fmt = {normalize_dxgi_format(report['resources'][k].get('format', '')) for k,p in report['resource_paths'].items() if Path(p) == ip}
+            fmt &= {'R16_UINT', 'R32_UINT'}
             if len(fmt) != 1:
                 raise ValueError('Ambiguous index format: ' + str(ip))
-            dtype = '<u2' if 'DXGI_FORMAT_R16_UINT' in fmt else '<u4'
+            dtype = '<u2' if 'R16_UINT' in fmt else '<u4'
             if ip.stat().st_size % np.dtype(dtype).itemsize:
                 raise ValueError('Invalid index buffer size: ' + str(ip))
             index_cache[ip] = np.fromfile(ip, dtype)
@@ -270,6 +252,14 @@ def load(ini, *, original=False, report=None):
         draws[name] = ranges[range_key]
         faces[name] = global_index.reshape(-1, 3)
         metadata[name] = dict(d, virtual_start=draws[name][0])
+        runtime = d.get('per_draw_uv',{}).get('runtime_selection_unknown',False)
+        bank.add(report,name,d,start,n,draws[name],runtime=runtime)
+        alternatives = bank.draws[name]['alternatives']
+        streams = tuple(dict.fromkeys(e['stream'] for e in alternatives))
+        if runtime or len(streams)>1 or (key in uv_sources and uv_sources[key] != streams):
+            global_uv = False
+        uv_sources[key] = streams
+
         # Positions sharing storage are not duplicated just because a draw uses
         # another runtime palette. Verify the effective global weights per vertex.
         ids = np.unique(local)
@@ -313,4 +303,8 @@ def load(ini, *, original=False, report=None):
         ids = ids[valid]; dst[ids,:k] = b[valid]; weights[ids,:k] = w[valid]; verified[ids] = True
     if not positions:
         raise ValueError('No valid WWMI geometry')
-    return Geometry(np.concatenate(positions).astype(np.float64),np.concatenate(vectors),np.concatenate(parts),faces,draws,metadata,np.concatenate(local_ids_out),np.concatenate(texcoords),np.concatenate(bone_ids),np.concatenate(bone_weights),np.concatenate(bone_verified),np.concatenate(local_verified),local_conflict,origins,report)
+    if global_uv:
+        for key, (_, n) in blocks.items():
+            streams = uv_sources[key]
+            texcoords.append(bank.arrays[streams[0]] if streams else np.zeros((n,2),np.float32))
+    return Geometry(np.concatenate(positions).astype(np.float64),np.concatenate(vectors),np.concatenate(parts),faces,draws,metadata,np.concatenate(local_ids_out),np.concatenate(texcoords) if global_uv else None,np.concatenate(bone_ids),np.concatenate(bone_weights),np.concatenate(bone_verified),np.concatenate(local_verified),local_conflict,origins,report,bank)

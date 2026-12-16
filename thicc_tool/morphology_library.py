@@ -26,7 +26,7 @@ def locations(mod):
     from wwmi_body_resources import scope_for_model
     if scope_for_model(mod) is not None:
         raise ValueError('Body morphology library requires the coordinated output stage.')
-    instance = storage.mod_cache_dir(mod)
+    instance = storage.existing_cache_dir(mod)
     universal = storage._universal_directory(instance)
     if universal is None: raise ValueError('64B universal storage required.')
     root = universal/'morphology_library'
@@ -265,11 +265,17 @@ def capture_session(mod, row, gen, data, *, entry=None, retain_models=None):
     """Retain verified outputs for the active group, otherwise one result."""
     if _bytes_records(data) != gen['buffers']:
         raise ValueError('Generated session bytes do not match their manifest.')
-    instance = storage.mod_cache_dir(mod)
+    instance = storage.existing_cache_dir(mod)
     if retain_models is None:
         _SESSION_RESULTS.clear()
     else:
-        keep={_session_key(storage.mod_cache_dir(model)) for model in retain_models}
+        keep=set()
+        for model in retain_models:
+            # A prepared but unapproved sibling must not acquire a cache as
+            # a side effect of retaining a completed morphology result.
+            try: directory=storage.existing_cache_dir(model)
+            except (OSError, ValueError): continue
+            keep.add(_session_key(directory))
         for key in list(_SESSION_RESULTS):
             if key not in keep: _SESSION_RESULTS.pop(key,None)
     _SESSION_RESULTS[_session_key(instance)] = {
@@ -280,13 +286,11 @@ def capture_session(mod, row, gen, data, *, entry=None, retain_models=None):
 
 def temporary_result(mod,expected):
     """Use a session result only with all original computational dependencies."""
-    instance=storage.mod_cache_dir(mod)
+    instance=storage.existing_cache_dir(mod)
     item=_SESSION_RESULTS.get(_session_key(instance))
     if not item:return None
     gen=item['generation']
-    if (gen.get('identity')!=expected.get('identity') or gen.get('key')!=expected.get('key') or
-        gen.get('settings_hash')!=expected.get('settings_hash') or
-        gen.get('application_hash')!=expected.get('application_hash')):return None
+    if (gen.get('identity')!=expected.get('identity') or gen.get('key')!=expected.get('key')):return None
     try:
         if (buffers.source_geometry_hash(gen['source']) != gen['identity']['source_geometry_hash']
                 or buffers.source_geometry_hash(expected['source']) != gen['identity']['source_geometry_hash']):
@@ -478,8 +482,11 @@ def save_generated(mod,name=''):
 # from Morphology Library, but never silently substitute a current generation.
 def _original_smart_match(entry, expected, version, geom):
     try:
-        if not version or version==UNKNOWN or entry.get('tool_version')!=version:
-            return False
+        origin=entry.get('tool_version')
+        if not origin or origin==UNKNOWN: return False
+        # Older tuples lack numerical proof. Preserve the historical policy
+        # for those tuples; new ones match on effective computational identity.
+        if not expected['identity'].get('anatomy_content_hash') and origin!=version: return False
         if entry.get('settings_verified') is not True or entry.get('geometry')!=geom:
             return False
         if entry.get('settings_provenance')!='Verified generation': return False
@@ -488,9 +495,9 @@ def _original_smart_match(entry, expected, version, geom):
         identity=expected['identity']
         if not identity.get('engine_hash') or identity.get('engine_hash')==UNKNOWN: return False
         if entry.get('engine')!=identity.get('engine') or entry.get('engine_hash')!=identity['engine_hash']: return False
-        if gen.get('tool_version')!=version or gen.get('identity')!=identity or gen.get('key')!=expected.get('key'):
+        if gen.get('tool_version')!=origin or gen.get('identity')!=identity or gen.get('key')!=expected.get('key'):
             return False
-        if gen.get('key')!=digest(identity) or gen.get('source')!=expected.get('source'):
+        if gen.get('key')!=digest(identity) or not buffers.same_source(gen.get('source'),expected.get('source')):
             return False
         if identity.get('source_geometry_hash')!=buffers.source_geometry_hash(gen['source']): return False
         if gen.get('configuration_uid')!=row.get('uid') or gen.get('engine')!=identity.get('engine'):
@@ -635,13 +642,14 @@ def _diagnostic(entry, expected, version, geom, uid):
     for i,view in enumerate(_validated_views(entry)):
         gen=view.get('legacy_generation') or {}; ident=gen.get('identity') or {}; want=expected['identity']
         fields={'Universal Mod ID':compare(view.get('universal_mod_id'),uid),
-                'Tool version':compare(view.get('tool_version'),version),
+                'Tool version (provenance)':str(view.get('tool_version') or UNKNOWN),
                 'Engine':compare(view.get('engine'),want.get('engine')),
                 'Engine hash':compare(view.get('engine_hash'),want.get('engine_hash')),
                 'Settings':compare(ident.get('configuration_hash'),want.get('configuration_hash')),
                 'Original geometry':compare(view.get('geometry'),geom),
-                'Anatomy':compare(ident.get('anatomy_settings_hash'),want.get('anatomy_settings_hash')),
-                'Source/INI':compare(gen.get('source'),expected.get('source')),
+                'Anatomy settings':compare(ident.get('anatomy_settings_hash'),want.get('anatomy_settings_hash')),
+                'Anatomy content':compare(ident.get('anatomy_content_hash'),want.get('anatomy_content_hash')),
+                'Source/INI':'MATCH' if buffers.same_source(gen.get('source'),expected.get('source')) else 'MISMATCH',
                 'Verified settings':'MATCH' if view.get('settings_verified') is True else 'UNKNOWN'}
         out.append('[Library 065] Candidate '+repr(entry.get('name') or 'Unnamed')+' | '+entry['uid'][:12]+' | '+('creation' if i==0 else 'validation '+str(i))+' | '+' | '.join(k+': '+v for k,v in fields.items()))
     return out

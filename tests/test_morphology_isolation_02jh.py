@@ -49,7 +49,7 @@ class DirectEngineTests(unittest.TestCase):
     def seed_context(self):
         d=fixture(stickman=False,available=False)
         d.update(N=self.n,DRAWS=self.draws,tris=lambda name:self.faces,skin_v=np.unique(self.faces),skin_core=np.unique(self.faces),skin_tri=self.faces,
-                 armw=np.zeros(self.n),L=dict(te.REF,hip_z=80.,apex_y=-13.),H=150.,natural={},
+                 armw=np.zeros(self.n),L=dict(te.REF,hip_z=80.,apex_y=-13.),H=150.,natural=dict(te.REF,hip_z=80.,apex_y=-13.),
                  child_parent={self.name:self.name},SKIN=[self.name],morphology_refs=[self.name],reference={'active':[self.name],'uncertain':[]},
                  anatomy_names=[self.name],cfg=self.cfg,ini=str(self.ini),context_input_cfg=self.cfg)
         expected=mc.normalized_key(self.mod,self.ini,self.cfg,AnalysisOptions())

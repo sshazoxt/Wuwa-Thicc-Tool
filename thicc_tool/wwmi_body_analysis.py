@@ -60,7 +60,55 @@ def _migrate_root_settings(root, inventory, body, report, model):
     print('[02D-B] Existing root Wardrobe mapped to '+body['ini']+'; source cache retained.', flush=True)
 
 
-def prepare_body(data, key):
+def _recover_group_records(root, data, selected, model, previous):
+    """Prove legacy relocation using canonical geometry, not Detection.
+
+    Sibling exports are temporary evidence only; no context is published.
+    """
+    groups = [g for g in data['inventory']['morphology_groups'] if selected['body_key'] in g['body_keys']]
+    if len(groups) != 1 or not groups[0]['linked']:
+        return
+    group = groups[0]
+    identity = storage.group_record_identity(root, group)
+    target = storage.group_record_directory(identity)
+    if (target/'settings.json').exists() or (target/'fallback.json').exists():
+        return
+    proven = []
+    bodies = {b['body_key']: b for b in data['inventory']['bodies']}
+    for _, old in storage.legacy_group_records(identity):
+        old_path = old['source_path']
+        if old_path == identity['source_path']:
+            continue
+        try:
+            if Path(old_path).is_dir() and storage.source_scope_key(old_path) == identity['source_key']:
+                proven.append(old_path)
+                continue
+            with tempfile.TemporaryDirectory(prefix='.relocation-', dir=Path(model).parent) as tmp:
+                for key in [selected['body_key']] + [k for k in group['body_keys'] if k != selected['body_key']]:
+                    old_model = body_directory(old_path, key)/'model'
+                    old_marker = storage.read_json(old_model/MARKER, {})
+                    if (old_marker.get('body_key') != key or not isinstance(old_marker.get('source'), str)
+                            or storage.canonical_path(old_marker['source']) != old_path):
+                        break
+                    evidence = storage._prepared_evidence(old_model, old_marker)
+                    if evidence is None:
+                        break
+                    if key == selected['body_key']:
+                        actual = storage._prepared_evidence(model, storage.read_json(Path(model)/MARKER, {}))
+                    else:
+                        body = deepcopy(bodies[key]); fresh = Path(tmp)/key
+                        export_body(root, body, data['reports'][body['id']], fresh)
+                        actual = storage._prepared_evidence(fresh, {'body':body, 'canonical_stamps':_canonical_stamps(fresh)})
+                    if actual != evidence:
+                        break
+                else:
+                    proven.append(old_path)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    storage.migrate_group_records(identity, proven_legacy=proven, previous_source_uid=previous.get('source_uid'))
+
+
+def _prepare_body_input(data, key):
     """Return stable detector input and body metadata; never mutate live buffers."""
     root = Path(data['source']).resolve()
     inv = data['inventory']
@@ -72,6 +120,7 @@ def prepare_body(data, key):
     if _ini_stamps(root) != data['ini_stamps']:
         raise ValueError('Mod INIs changed after discovery; Analyze again')
     report = data['reports'][b['id']]
+    source_uid = storage.source_scope_key(root)
     folder = body_directory(root, key)
     folder.mkdir(parents=True, exist_ok=True)
     if folder.resolve().is_relative_to(root):
@@ -80,7 +129,12 @@ def prepare_body(data, key):
     with storage.lock(folder / '.body.lock'):
         stamps = _source_stamps(root, inv, report)
         old = storage.read_json(model / MARKER, {})
-        if (old.get('schema') == SCHEMA and old.get('body_key') == key
+        old_draws = old.get('body', {}).get('draws') or []
+        current_draws = b['draws']
+        conditional_changed = ((old.get('body', {}).get('unreachable_draws') or []) != (b.get('unreachable_draws') or [])
+                               or (any('conditional_binding' in d or 'per_draw_uv' in d for d in old_draws + current_draws)
+                                   and old_draws != current_draws))
+        if (not conditional_changed and old.get('schema') == SCHEMA and old.get('body_key') == key
                 and old.get('preparation_revision') == PREPARATION_REVISION
                 and old.get('source') == str(root)
                 and old.get('ini_stamps') == data['ini_stamps']
@@ -90,7 +144,11 @@ def prepare_body(data, key):
                 and all((old['source_stamps'].get(p) is None) == (stamp is None)
                         for p, stamp in stamps.items() if p.endswith('.orig'))
                 and _original_sources_match(model, old, stamps)):
-            # Reuse the prepared geometry, not a second analysis cache.
+            # Upgrade the identity metadata without re-exporting unchanged
+            # canonical geometry, including a legacy prepared input.
+            if old.get('source_uid') != source_uid:
+                previous = storage._body_storage_identity(storage.body_scope_record(root, old['body'], source_uid=old['source_uid']))['uid'] if old.get('source_uid') else storage._digest({'schema':storage.IDENTITY_SCHEMA,'kind':'logical_body','source_key':storage.source_location_key(root),'body_key':key})
+                storage.atomic_json(model/MARKER, dict(old, source_uid=source_uid, previous_body_uid=previous))
             assert_current(model)
             b = old['body']
         else:
@@ -108,17 +166,77 @@ def prepare_body(data, key):
                 try:
                     os.replace(candidate, model)
                     meta = dict(schema=SCHEMA, preparation_revision=PREPARATION_REVISION,
-                                source=str(root), body_key=key, body=b,
+                                source=str(root), source_uid=source_uid, body_key=key, body=b,
+                                previous_body_uid=(storage._body_storage_identity(storage.body_scope_record(root, old['body'], source_uid=old['source_uid']))['uid']
+                                                   if old.get('source_uid') and old.get('body') else None),
                                 source_stamps=stamps, ini_stamps=data['ini_stamps'],
                                 canonical_stamps=_canonical_stamps(model))
+                    if storage.source_scope_key(root) != source_uid:
+                        raise ValueError('Original source identity changed during preparation')
                     storage.atomic_json(model / MARKER, meta)
                     assert_current(model)
                 except BaseException:
                     if model.exists(): shutil.rmtree(model)
                     if rollback.exists(): os.replace(rollback, model)
                     raise
+        _recover_group_records(root, data, b, model, old)
         _migrate_root_settings(root, inv, b, report, model)
     return str(model), b
+
+
+def prepare_body(data, key):
+    """Explicit Analyze preparation also relocates previously known siblings.
+
+    Morphology remains a read-only consumer. No anatomical calculation is
+    launched for siblings; 067 verifies their restored data before use.
+    """
+    selected = _prepare_body_input(data, key)
+    if data['direct']:
+        return selected
+    root = Path(data['source']).resolve()
+    registry = storage.read_json(storage.CACHE_ROOT/'registry.json', {})
+    known = {info.get('body_scope', {}).get('body_key')
+             for entry in registry.get('body_scopes', {}).values()
+             for info in entry.get('instances', {}).values()}
+    source_uid = storage.source_scope_key(root)
+    for body in data['inventory']['bodies']:
+        sibling = body['body_key']
+        if sibling == key or sibling not in known or body.get('errors'):
+            continue
+        scope = storage.body_scope_record(root, body, source_uid=source_uid)
+        sibling_model = body_directory(root, sibling)/'model'
+        try:
+            if sibling_model.is_dir():
+                marker = scope_for_model(sibling_model)
+                if marker.get('source_uid') == source_uid:
+                    assert_current(sibling_model)
+                    storage.existing_cache_dir(sibling_model)
+                    continue
+        except (ValueError, OSError, KeyError, TypeError):
+            pass
+        # Restrict preparation to bodies with either a matching content UID
+        # or a historical canonical input of the same logical body.
+        uid = storage._body_storage_identity(scope)['uid']
+        matching = uid in registry.get('body_scopes', {}) or any(
+            info.get('body_scope', {}).get('body_key') == sibling
+            and (body_directory(info['body_scope']['source_path'], sibling)/'model'/MARKER).is_file()
+            for entry in registry.get('body_scopes', {}).values()
+            for info in entry.get('instances', {}).values()
+            if isinstance(info.get('body_scope', {}).get('source_path'), str))
+        if not matching:
+            continue
+        try:
+            candidate, _ = _prepare_body_input(data, sibling)
+            # Do not initialize an empty index for a different mod with the
+            # same body key. Only adopt a verifiable old or content peer.
+            if uid in registry.get('body_scopes', {}) or storage.legacy_body_candidates(candidate, scope):
+                storage.mod_cache_dir(candidate)
+                from accepted_context import read_accepted, read_settings
+                if read_accepted(candidate, read_settings(candidate)).get('result', {}).get('ready'):
+                    print('[02J-I-G1] Accepted sibling context recovered: '+body['ini'], flush=True)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            print('[02J-I-G1] Sibling cache retained; recovery unavailable: '+body['ini']+' | '+str(exc), flush=True)
+    return selected
 
 
 from wwmi_body_resources import validate_result

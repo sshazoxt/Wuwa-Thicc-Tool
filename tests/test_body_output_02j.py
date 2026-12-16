@@ -32,6 +32,18 @@ class BodyOutputTests(unittest.TestCase):
         self.real_mobility=output._mobility
         protection=patch.object(output,'_mobility',side_effect=lambda model,cfg,original:np.ones(len(original)))
         protection.start(); self.addCleanup(protection.stop)
+        # This coordinator fixture substitutes the numerical anatomy/engine.
+        # Derive the new identity from the same mocked context, not a constant.
+        def fingerprint(model,cfg,n):
+            from test_unified_body_02jc import ctx,u
+            from context_fingerprint import content_hash
+            value=u._context(model,cfg,n)
+            if value is None:
+                tri=np.fromfile(Path(model)/'Meshes'/'Index.buf',dtype='<u4').reshape(-1,3)
+                value=ctx(n,tri)
+            return content_hash(value)
+        fp=patch('context_fingerprint.accepted_fingerprint',side_effect=fingerprint)
+        fp.start(); self.addCleanup(fp.stop)
     def snapshot(self):
         return {str(p.relative_to(self.root)):p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
     def accepted(self,model):

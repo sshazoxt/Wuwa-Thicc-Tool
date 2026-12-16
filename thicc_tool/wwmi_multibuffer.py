@@ -15,7 +15,7 @@ import numpy as np
 _SECTION = re.compile(r'^\s*\[([^]]+)\]', re.M)
 _FILENAME = re.compile(r'^\s*filename\s*=\s*([^;\r\n]+)', re.I | re.M)
 _POSITION = re.compile(r'^\s*stride\s*=\s*12\s*(?:;.*)?$', re.I | re.M)
-_INDEX = re.compile(r'^\s*format\s*=\s*DXGI_FORMAT_R(?:16|32)_UINT\s*(?:;.*)?$', re.I | re.M)
+_INDEX = re.compile(r'^\s*format\s*=\s*(?:DXGI_FORMAT_)?R(?:16|32)_UINT\s*(?:;.*)?$', re.I | re.M)
 _DRAW_NAME = re.compile(r'^Component\s+(\d+)\..*\[([^\]]+):(\d+)\](?: \(\d+\))?$')
 
 
@@ -33,12 +33,13 @@ def _candidate(path):
         if filename is None:
             continue
         resource = filename[1].strip().strip('"').replace('\\', '/').casefold()
-        if resource.endswith('.buf') and (
+        if (
             (_POSITION.search(body) and resource not in ('meshes/position.buf', './meshes/position.buf'))
             or (_INDEX.search(body) and resource not in ('meshes/index.buf', './meshes/index.buf'))
         ):
             return True
-    return False
+    from wwmi_draw_resources import conditional_geometry_candidate
+    return conditional_geometry_candidate(text)
 
 
 @lru_cache(maxsize=64)
@@ -90,8 +91,10 @@ def _buffer_sizes(report):
     # original contents and validate full indices before using numerical data.
     paths = {Path(p) for d in report['draws']
              for p in (d.get('position'), d.get('index')) if p}
-    return {p: stamp[0] if stamp is not None else None
-            for p, stamp in _input_stamps(paths).items()}
+    uv_paths = {Path(report['resource_paths'][r]) for d in report['draws']
+                for r in d['bindings'].get('vb2',()) if r in report['resource_paths']}
+    return {**{p: stamp[0] if stamp is not None else None
+               for p, stamp in _input_stamps(paths).items()}, **_input_stamps(uv_paths)}
 
 
 def resource_report(ini):
@@ -252,10 +255,11 @@ def canonical_model(ini, cfg, *, owner=None):
             'Blend.buf': np.concatenate(
                 (geometry.local_ids, np.rint(geometry.bone_weights * 255).astype('u1')), axis=1),
             'BlendRemapVertexVG.buf': geometry.bone_ids.astype('<u2'),
-            'TexCoord.buf': geometry.texcoords.astype('<f4', copy=False),
         }
         for name, data in buffers.items():
             data.tofile(mesh / name)
+        from wwmi_draw_uv import write_canonical_uv
+        write_canonical_uv(geometry,root)
         target = root / 'mod.ini'
         target.write_bytes(authored)
         if set(parse_draws(str(target))) != geometry.faces.keys():
@@ -275,26 +279,24 @@ def analysis_inputs(ini, *, report=None):
         report = resource_report(ini)
     inputs = {Path(path) for path in report.get('included_files', report['source_files'])}
     inputs.update(p for folder in (ini.parent, _mod_boundary(ini)) for p in folder.glob('*.ini'))
-    buffers = {Path(p) for p in report['resource_paths'].values() if Path(p).suffix.casefold() == '.buf'}
+    from wwmi_draw_resources import report_buffer_paths
+    buffers = report_buffer_paths(report)
     mutable = {Path(d['position']) for d in report['draws'] if d.get('position')}
     mutable.update(p for d in report['draws'] if (p := _unique_resource(report, d, 'vb1', 8)) is not None)
     buffers.update(mutable)
-    for draw in report['draws']:
-        for slot in ('ib', 'vb0', 'vb1', 'vb2', 'vb4'):
-            buffers.update(Path(report['resource_paths'][key])
-                           for key in draw['bindings'].get(slot, [])
-                           if key in report['resource_paths'])
-    for values in report['palette_specs'].values():
-        buffers.update(Path(path) for path, _, _ in values)
     return inputs, buffers, mutable, report
 
 
-def legacy_geometry_signature(inputs):
-    """Exact 02A key, only for proof-based migration of old 067 records."""
+def legacy_geometry_signature(inputs, *, experiment=False):
+    """Exact 02A migration key; research retains its strict INI hashing.
+
+    Research uses the current dependency inventory, including non-.buf files.
+    The default remains the exact historical migration algorithm.
+    """
     from cache_storage import _identity_record
     from context_keys import digest
-    _, _, mutable, report = inputs
-    buffers = {Path(p) for p in report['resource_paths'].values() if Path(p).suffix.casefold() == '.buf'}
+    _, current_buffers, mutable, report = inputs
+    buffers = current_buffers if experiment else {Path(p) for p in report['resource_paths'].values() if Path(p).suffix.casefold() == '.buf'}
     ini = Path(report['ini'])
     inis = {Path(path) for path in report['source_files']}
     inis.update(p for folder in (ini.parent, ini.parent.parent) for p in folder.glob('*.ini'))

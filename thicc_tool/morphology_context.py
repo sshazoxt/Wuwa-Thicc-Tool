@@ -220,7 +220,7 @@ def normalized_key(mod, ini, cfg, options, *, geometry_hash=None):
         # The source key uses saved authored settings, not temporary draw
         # aliases. The adapter maps them before executing the common engine.
         if geometry_hash is None:
-            signature = legacy_geometry_signature if active(mod) else geometry_signature
+            signature = (lambda data: legacy_geometry_signature(data, experiment=True)) if active(mod) else geometry_signature
             geometry_hash = signature(analysis_inputs(authored))
         return key(mod, authored, normalized, options, geometry_hash=geometry_hash)
     normalize_legacy_part_names(normalized,parse_draws(str(ini),{},{}))
@@ -458,7 +458,10 @@ def viewer_faces(mod, ini, names, N):
     try:
         with storage.lock(directory/'.mod.lock'):
             meta=_manifest(directory)
-            if meta is None or any(meta['key'].get(k)!=expected[k] for k in ('mesh_hash','analysis_hash')): return {}
+            if meta is None or meta['key'].get('mesh_hash')!=expected['mesh_hash']: return {}
+            index=storage.read_json(directory/'cache.json',{})
+            cutoff=index.get('shared_cache_invalidated',{}).get(FIELD,0)
+            if cutoff and storage._record_stamp(FIELD,meta)<=cutoff: return {}
             data=meta['data']
             if data['vertices']!=N: return {}
             path=directory/meta['file']
@@ -510,6 +513,12 @@ def _frame_parent(directory, expected):
     return None
 
 
+def _frame_data_hash(parent):
+    # Numerical metadata (landmarks, role sets etc.) lives outside the NPZ.
+    # The existing parent SHA checks arrays; this binds the other input data.
+    return hashlib.sha256(_canonical(parent['data'])).hexdigest()
+
+
 def load_frame(owner, expected):
     directory=_read_context_directory(owner,expected)
     if directory is None: return None
@@ -521,6 +530,8 @@ def load_frame(owner, expected):
             index=storage.read_json(directory/'cache.json',{})
             m=index.get('morphology_frame')
             if not isinstance(m,dict) or m.get('integrity')!=_seal(m) or m.get('parent_sha256')!=parent['sha256'] or m.get('file')!='context/frame.npz': return None
+            from source_versions import assert_unchanged
+            if m.get('frame_code_hash')!=assert_unchanged()['frame_hash'] or m.get('parent_data_hash')!=_frame_data_hash(parent): return None
             cutoff=index.get('shared_cache_invalidated',{}).get('morphology_frame',0)
             if cutoff and storage._record_stamp('morphology_frame',m)<=cutoff: return None
             if m.get('key')!=expected and not storage._compatible_record('morphology_frame',m,expected): return None
@@ -548,7 +559,8 @@ def save_frame(mod, expected, axis, roots, virtual):
             with tempfile.NamedTemporaryFile(dir=path.parent,prefix='.frame-',suffix='.tmp',delete=False) as f:
                 tmp=Path(f.name); np.savez(f,**arrays); f.flush(); os.fsync(f.fileno())
             record=dict(schema=SCHEMA,key=expected,source_application_hash=version['application_hash'],parent_sha256=parent['sha256'],file='context/frame.npz',
-                        groups=groups,sha256=storage.sha256(tmp),size=tmp.stat().st_size,created_at=storage.now())
+                        groups=groups,sha256=storage.sha256(tmp),size=tmp.stat().st_size,created_at=storage.now(),
+                        frame_code_hash=version['frame_hash'],parent_data_hash=_frame_data_hash(parent))
             record['integrity']=_seal(record)
             index=storage.read_json(directory/'cache.json',{}); index['morphology_frame']=record
             os.replace(tmp,path); storage.atomic_json(directory/'cache.json',index)

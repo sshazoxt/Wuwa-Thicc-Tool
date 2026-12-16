@@ -99,13 +99,15 @@ def canonical_ini(g, family, *, selected_body=False, activation=None):
         ('ResourceBlendBuffer','Blend.buf','R8_UINT',16),
         ('ResourceBlendRemapVertexVGBuffer','BlendRemapVertexVG.buf','R16_UINT',None),
         ('ResourceTexCoordBuffer','TexCoord.buf','R32G32_FLOAT',8)):
+        if resource == 'ResourceTexCoordBuffer' and g.texcoords is None:
+            continue
         lines.extend(['['+resource+']','type = Buffer','format = DXGI_FORMAT_'+fmt])
         if stride is not None: lines.append('stride = '+str(stride))
         lines.extend(['filename = Meshes/'+filename,''])
     by_component=defaultdict(list)
     for name,d in g.metadata.items(): by_component[d['component']].append(name)
     for comp,names in sorted(by_component.items()):
-        lines.extend(['[TextureOverrideComponent%d]'%comp,'vb0 = ResourcePositionBuffer','vb1 = ResourceVectorBuffer','vb2 = ResourceTexCoordBuffer','vb4 = ResourceBlendBuffer','ib = ResourceIndexBuffer'])
+        lines.extend(['[TextureOverrideComponent%d]'%comp,'vb0 = ResourcePositionBuffer','vb1 = ResourceVectorBuffer', *(['vb2 = ResourceTexCoordBuffer'] if g.texcoords is not None else []), 'vb4 = ResourceBlendBuffer','ib = ResourceIndexBuffer'])
         for name in names:
             d=g.metadata[name]; offset,count=g.draws[name]
             if state[name] != 'active':

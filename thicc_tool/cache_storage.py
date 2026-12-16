@@ -77,21 +77,36 @@ def _identity_record(path):
     return {'size': before[0], 'sha256': digest}
 
 
+def _source_buffer_files(root, legacy_root):
+    """Declared buffers plus the historic untyped .buf inventory.
+
+    The compatibility fallback keeps existing UIDs for ordinary mods and
+    canonical snapshots, including legacy INIs with incomplete declarations.
+    Explicitly non-buffer resources do not enter the UID just by extension.
+    """
+    from wwmi_body_discovery import source_buffer_declarations
+    declared, excluded = source_buffer_declarations(root)
+    candidates = set(declared)
+    def walk_error(exc):
+        raise exc
+    for folder, dirs, names in os.walk(legacy_root, followlinks=False, onerror=walk_error):
+        dirs[:] = sorted(d for d in dirs if not (Path(folder)/d).is_symlink())
+        candidates.update(Path(folder)/name for name in names if Path(name).suffix.casefold() == '.buf')
+    return sorted((p for p in candidates - excluded if p.is_file()),
+                  key=lambda p: p.relative_to(root).as_posix().casefold())
+
+
 def mod_identity(mod):
-    """Identity of original .buf content; relative names, not absolute paths."""
+    """Identity of original buffer content; relative names, not absolute paths."""
     mod = Path(mod).resolve()
     mesh = mod / 'Meshes'
     if not mesh.is_dir():
         raise ValueError('Not a mod folder: ' + str(mod))
-    if is_private(mod):
-        return {'uid': _digest(['private', canonical_path(mod)]), 'private': True}
     flags = [(mesh / (n + '.orig')).is_file() for n in ORIGINAL_FILES]
     records = {}
     multibuffer = None
-    for p in sorted(mesh.rglob('*'), key=lambda x: x.relative_to(mesh).as_posix().casefold()):
-        if not p.is_file() or p.suffix.lower() != '.buf':
-            continue
-        name = p.relative_to(mesh).as_posix().casefold()
+    for p in _source_buffer_files(mod, mesh):
+        name = Path(os.path.relpath(p, mesh)).as_posix().casefold()
         if name in records:
             raise ValueError('Ambiguous buffer name: ' + name)
         source = p
@@ -112,7 +127,7 @@ def mod_identity(mod):
     manifest = {'schema': IDENTITY_SCHEMA, 'buffers': records}
     # A half-original pair is not a proven shared identity. Keep it isolated.
     if incomplete:
-        manifest['incomplete_original_pair'] = canonical_path(mod)
+        manifest['incomplete_original_pair'] = True
     return {'uid': _digest(manifest), 'manifest': manifest,
             'original_pair': 'incomplete' if incomplete else ('orig' if all(flags) else 'baseline')}
 
@@ -446,7 +461,7 @@ def _initial_instance(universal, directory, identity, canonical, mod, candidates
     source = exact[0][2] if len(exact) == 1 else None
     prior = []
     provenance = exact[0][3] if source else None
-    if source is None and body_scope is None and identity['original_pair'] != 'incomplete':
+    if source is None and identity['original_pair'] != 'incomplete':
         prior = []
         for p in sorted((universal/'instances').glob('*/cache.json')):
             if p.parent == directory:
@@ -457,7 +472,12 @@ def _initial_instance(universal, directory, identity, canonical, mod, candidates
                     prior.append((p.parent, m))
             except (OSError, ValueError):
                 continue
-        if len(prior) == 1:
+        superseded = {old for _, m in prior for old in m.get('relocation_chain', [])}
+        prior = [(p, m) for p, m in prior if str(p) not in superseded]
+        missing = [(p, m) for p, m in prior if m.get('canonical_path') and not Path(m['canonical_path']).exists()]
+        if len(missing) == 1:
+            source, provenance = missing[0][0], 'relocated-universal-identity'
+        elif len(prior) == 1:
             source, provenance = prior[0][0], 'same-universal-identity'
         elif prior and all(isinstance(m.get('settings'), dict) and m.get('settings') == prior[0][1].get('settings') for _, m in prior):
             # Multiple copies with identical settings are unambiguous.
@@ -475,7 +495,8 @@ def _initial_instance(universal, directory, identity, canonical, mod, candidates
                 if body_scope is not None:
                     if meta.get('index_schema', INDEX_SCHEMA) != INDEX_SCHEMA:
                         raise ValueError('Unsupported legacy body cache schema')
-                    if 'body_scope' in meta and meta['body_scope'] != body_scope:
+                    old_scope = meta.get('body_scope')
+                    if old_scope is not None and (old_scope.get('body_key') != body_scope['body_key'] or old_scope.get('ini') != body_scope['ini']):
                         raise ValueError('Legacy body cache ownership mismatch')
                 # Copy payload before publishing cache.json, so interruption is
                 # resumable without exposing references to missing files.
@@ -500,7 +521,7 @@ def _initial_instance(universal, directory, identity, canonical, mod, candidates
             settings_only = [r for r in old_history if isinstance(r, dict) and not r.get('generations')] if isinstance(old_history, list) else []
             meta = {k: v for k, v in meta.items() if k == 'settings'}
             meta['morphology_history'] = settings_only
-    if source is None and body_scope is None and identity['original_pair'] != 'incomplete' and prior:
+    if source is None and identity['original_pair'] != 'incomplete' and prior:
         anatomical_keys = ('skin', 'freeze', 'move', 'anatomy', 'virtual_subparts', 'landmarks')
         common = []
         for _, prior_meta in prior:
@@ -512,7 +533,11 @@ def _initial_instance(universal, directory, identity, canonical, mod, candidates
             meta['settings'] = common[0]
             print('[Migration 064B] Common anatomical settings recovered; conflicting morphology settings preserved in source instances.', flush=True)
     instance_uid = directory.name
-    meta.update(schema=SCHEMA, mod_uid=instance_uid, universal_mod_id=identity['uid'],
+    prior_path = meta.get('canonical_path')
+    chain = meta.pop('relocation_chain', [])
+    if source is not None and prior_path and prior_path != canonical and not Path(prior_path).exists():
+        meta['relocation_chain'] = list(dict.fromkeys([*chain, str(source)]))
+    meta.update(schema=SCHEMA, mod_uid=identity['uid'], instance_id=instance_uid, universal_mod_id=identity['uid'],
                 mod_path=str(mod), canonical_path=canonical, display_name=mod.name,
                 identity_schema=IDENTITY_SCHEMA)
     # Scope metadata belongs to the current instance, never to a peer.
@@ -534,28 +559,64 @@ def _initial_instance(universal, directory, identity, canonical, mod, candidates
                   '| configurations:', len(meta.get('morphology_history', [])), flush=True)
 
 
-def source_scope_key(source):
+def source_location_key(source):
+    """Physical workspace/lock locator only; never a mod UID."""
     return hashlib.sha256(canonical_path(source).encode('utf-8')).hexdigest()
 
 
-def body_scope_record(source, body):
-    """Logical body ownership, independent of geometry revision or input route."""
+def source_content_identity(source):
+    """Original buffer content of a complete mod, including sibling folders.
+
+    Relative resource names disambiguate layouts. Absolute locations, INI
+    visibility edits, current deformed bytes and timestamps are not identity.
+    Output and 067 still independently validate originals and geometry.
+    """
+    root = Path(source).resolve()
+    if not root.is_dir():
+        raise ValueError('Source mod is unavailable: ' + str(root))
+    records = {}
+    for p in _source_buffer_files(root, root):
+        rel = p.relative_to(root).as_posix().casefold()
+        if rel in records:
+            raise ValueError('Ambiguous source buffer: ' + rel)
+        if p.is_symlink():
+            raise ValueError('Symlink source buffer is not supported: ' + str(p))
+        original = p.with_name(p.name+'.orig')
+        if original.is_file() and original.stat().st_size == p.stat().st_size:
+            p = original
+        records[rel] = _identity_record(p)
+    if not records:
+        raise ValueError('Source mod has no original buffers')
+    # Preserve the existing 064A monobuffer UID when the complete inventory
+    # is its Meshes directory and the conventional pair is present.
+    if (all(n.startswith('meshes/') for n in records)
+            and all('meshes/'+n.casefold() in records for n in ORIGINAL_FILES)):
+        return mod_identity(root)
+    manifest = {'schema': IDENTITY_SCHEMA, 'kind': 'source_buffers', 'buffers': records}
+    return {'uid': _digest(manifest), 'manifest': manifest, 'original_pair': 'source'}
+
+
+def source_scope_key(source):
+    return source_content_identity(source)['uid']
+
+
+def body_scope_record(source, body, *, source_uid=None):
+    """Content-owned body identity with a separate physical source locator."""
     key = body['body_key']
     ini = body['ini']
     if not _hex64(key) or not isinstance(ini, str) or not ini:
         raise ValueError('Invalid body cache identity')
     canonical = canonical_path(source)
     return {'schema': 1, 'source_path': canonical,
-            'source_key': source_scope_key(canonical),
+            'source_key': source_uid or source_scope_key(canonical),
             'body_key': key, 'ini': ini}
 
 
 def _body_storage_identity(scope):
-    # A logical, source-instance/body identity is deliberately NOT a claim
-    # that two prepared geometries have identical original buffer content.
-    # The unchanged 067 keys validate each numerical revision independently.
+    # Original source content + logical body key. The physical instance path
+    # never enters this manifest; 067 still verifies the actual canonical input.
     manifest = {'schema': IDENTITY_SCHEMA, 'kind': 'logical_body',
-                'source_key': scope['source_key'], 'body_key': scope['body_key']}
+                'source_uid': scope['source_key'], 'body_key': scope['body_key']}
     return {'uid': _digest(manifest), 'manifest': manifest,
             'original_pair': 'prepared'}
 
@@ -593,6 +654,192 @@ def _body_legacy_candidate(model, canonical, body_scope):
     return [(body_scope['body_key'], canonical, legacy, '02D-B exact body scope')]
 
 
+def _prepared_evidence(model, marker):
+    """Proof from immutable canonical inputs, not an old absolute source path."""
+    from context_keys import ini_geometry_signature
+    from wwmi_body_resources import _canonical_stamps
+    model = Path(model)
+    if not marker or _canonical_stamps(model) != marker.get('canonical_stamps'):
+        return None
+    identity = mod_identity(model)
+    evidence = [identity['manifest'], ini_geometry_signature(model/'mod.ini'),
+                marker['body'].get('layout'), marker['body'].get('default_states'),
+                marker['body'].get('virtual_activation')]
+    from wwmi_draw_uv import read_canonical_uv
+    bank = read_canonical_uv(model,marker['body']['draw_ranges'],marker['body']['vertices']) if (model/'uv_manifest.json').exists() or (model/'uv0_streams.npz').exists() else None
+    if bank is not None:
+        evidence.append(bank.manifest())
+    return _digest(evidence)
+
+
+def legacy_body_candidates(model, scope):
+    """Find old 02E (path-owned) or prior-revision indexes. Keep originals intact.
+
+    A relocated old index needs matching canonical evidence. At the exact
+    physical location, retain prior settings/history even across revisions;
+    the existing 067 checks determine whether its numerical data still fits.
+    """
+    root = CACHE_ROOT.resolve()
+    registry = read_json(root/'registry.json', {})
+    current = read_json(Path(model)/'.thicc-body-input.json', {})
+    evidence = _prepared_evidence(model, current)
+    current_uid = _body_storage_identity(scope)['uid']
+    result = []
+    for uid, entry in registry.get('body_scopes', {}).items():
+        if uid == current_uid or not _hex64(uid) or not isinstance(entry, dict):
+            continue
+        old_manifest = entry.get('manifest', {})
+        if old_manifest.get('kind') != 'logical_body' or _digest(old_manifest) != uid:
+            continue
+        for instance, info in entry.get('instances', {}).items():
+            old = info.get('body_scope', {})
+            if old.get('body_key') != scope['body_key'] or old.get('ini') != scope['ini']:
+                continue
+            path = old.get('source_path'); stored = info.get('storage_uid')
+            # Direct-root locators must not seed a prepared body's numerical
+            # context. The existing direct-to-body role mapping owns that case.
+            if (not isinstance(path, str) or stored != uid or not _valid_legacy_uid(instance)
+                    or source_location_key(path)[:32] != instance
+                    or old_manifest.get('body_key') != scope['body_key']
+                    or old_manifest.get('source_uid', old_manifest.get('source_key')) != old.get('source_key')):
+                continue
+            directory = root/'mods'/stored/'instances'/instance
+            try:
+                meta = read_json(directory/'cache.json', {})
+                if (directory.is_symlink() or (directory/'cache.json').is_symlink()
+                        or read_json(directory.parent.parent/'identity.json', {}).get('manifest') != old_manifest
+                        or not meta or meta.get('body_scope') != old or meta.get('universal_mod_id') != stored
+                        or meta.get('canonical_path') != path):
+                    continue
+                if path == scope['source_path']:
+                    proof = 'same-location prior logical body'
+                else:
+                    old_model = root/'body_sources'/source_location_key(path)/'bodies'/scope['body_key']/'model'
+                    marker = read_json(old_model/'.thicc-body-input.json', {})
+                    if marker.get('body_key') != scope['body_key'] or marker.get('source') is None or canonical_path(marker['source']) != path:
+                        continue
+                    if ('source_uid' in old_manifest and marker.get('source_uid') != old_manifest['source_uid']):
+                        continue
+                    if evidence is None or _prepared_evidence(old_model, marker) != evidence:
+                        continue
+                    proof = 'relocated canonical original content'
+                result.append((uid, path, directory, proof))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    # Existing current-location data wins. Otherwise prefer a uniquely moved
+    # instance; never select between different saved Wardrobe configurations.
+    exact = [r for r in result if r[1] == scope['source_path']]
+    if len(exact) > 1:
+        # Registry may include multiple source revisions. Prefer last committed
+        # scope only when the prepared marker records its prior source UID.
+        exact = [r for r in exact if r[0] == current.get('previous_body_uid')]
+        if not exact:
+            print('[02J-I-G1] Conflicting prior body revisions retained.', flush=True)
+            return []
+    if exact:
+        if any(r[1] != scope['source_path'] for r in result):
+            print('[02J-I-G1] Current instance settings retained; other proven copies remain archived.', flush=True)
+        return exact
+    missing = [r for r in result if not Path(r[1]).exists()]
+    candidates = missing or result
+    if len(candidates) > 1:
+        print('[02J-I-G1] Multiple prior body instances retained; no arbitrary migration.', flush=True)
+        return []
+    return candidates
+
+
+def group_record_directory(identity):
+    """Permanent content UID plus a separate physical instance locator."""
+    return (CACHE_ROOT.resolve()/'morphology_groups'/identity['source_key']/'instances'/
+            source_location_key(identity['source_path'])/identity['group_key'])
+
+
+def group_record_identity(source, group):
+    keys = sorted(set(group['body_keys']))
+    if not keys or len(keys) != len(group['body_keys']) or any(not _hex64(k) for k in keys):
+        raise ValueError('Invalid morphology group membership')
+    key = hashlib.sha256(json.dumps(keys, separators=(',', ':')).encode()).hexdigest()
+    if key != group['group_key'] or bool(group['linked']) != (len(keys) > 1):
+        raise ValueError('Invalid morphology group identity')
+    return {'schema': 1, 'source_path': canonical_path(source),
+            'source_key': source_scope_key(source), 'group_key': key, 'body_keys': keys}
+
+
+def legacy_group_records(identity):
+    base = CACHE_ROOT.resolve()/'morphology_groups'
+    for folder in sorted(base.glob('*/'+identity['group_key'])):
+        if not _hex64(folder.parent.name) or folder.is_symlink():
+            continue
+        record = read_json(folder/'settings.json', None) or read_json(folder/'fallback.json', None)
+        old = record.get('identity', {}) if record else {}
+        path = old.get('source_path')
+        if (old.get('schema') == 1 and isinstance(path, str) and old.get('source_key') == folder.parent.name == source_location_key(path)
+                and old.get('body_keys') == identity['body_keys'] and old.get('group_key') == identity['group_key']):
+            yield folder, old
+
+
+def migrate_group_records(identity, *, proven_legacy=(), previous_source_uid=None):
+    """Recover settings and fallback ownership during explicit preparation."""
+    if len(identity['body_keys']) < 2:
+        return
+    target = group_record_directory(identity)
+    base = CACHE_ROOT.resolve()/'morphology_groups'
+    with lock(target/'.settings.lock'):
+        if (target/'settings.json').exists() or (target/'fallback.json').exists():
+            return
+        candidates = [(folder, old) for folder, old in legacy_group_records(identity)
+                      if old['source_path'] == identity['source_path'] or old['source_path'] in proven_legacy]
+        for uid in {identity['source_key'], previous_source_uid} - {None}:
+            if not _hex64(uid):
+                continue
+            for folder in sorted((base/uid/'instances').glob('*/'+identity['group_key'])):
+                if folder == target or folder.is_symlink():
+                    continue
+                rec = read_json(folder/'settings.json', None) or read_json(folder/'fallback.json', None)
+                old = rec.get('identity', {}) if rec else {}
+                if (old.get('schema') == 1 and old.get('source_key') == uid and old.get('group_key') == identity['group_key']
+                        and old.get('body_keys') == identity['body_keys'] and isinstance(old.get('source_path'), str)
+                        and folder.parent.name == source_location_key(old['source_path'])
+                        and (uid == identity['source_key'] or old['source_path'] == identity['source_path'])):
+                    candidates.append((folder, old))
+        superseded = set()
+        for folder, _ in candidates:
+            for filename in ('settings.json','fallback.json'):
+                rec = read_json(folder/filename, {})
+                superseded.update(rec.get('relocation_chain', []))
+        candidates = [r for r in candidates if str(r[0]) not in superseded]
+        exact = [r for r in candidates if r[1]['source_path'] == identity['source_path']]
+        missing = [r for r in candidates if not Path(r[1]['source_path']).exists()]
+        candidates = exact or missing or candidates
+        if not candidates:
+            return
+        snapshots = []
+        for folder, old in candidates:
+            values = {}
+            for name in ('settings.json', 'fallback.json'):
+                rec = read_json(folder/name, None)
+                if rec is None:
+                    continue
+                if rec.get('identity') != old:
+                    raise ValueError('Invalid legacy morphology group ownership; existing files retained')
+                if name == 'settings.json' and not isinstance(rec.get('parameters'), dict):
+                    raise ValueError('Invalid legacy group parameters')
+                if name == 'fallback.json' and rec.get('body_key') not in identity['body_keys']:
+                    raise ValueError('Invalid legacy fallback owner; Restore required')
+                values[name] = dict(rec, identity=identity)
+                if old['source_path'] == identity['source_path'] or not Path(old['source_path']).exists():
+                    values[name]['relocation_chain'] = list(dict.fromkeys([*rec.get('relocation_chain', []), str(folder)]))
+            snapshots.append(values)
+        def effective(values):
+            return (values.get('settings.json', {}).get('parameters'), values.get('fallback.json', {}).get('body_key'))
+        if any(effective(v) != effective(snapshots[0]) for v in snapshots[1:]):
+            raise ValueError('Conflicting prior morphology group settings or fallback; old records retained, no arbitrary migration')
+        for name in ('fallback.json', 'settings.json'):
+            if name in snapshots[0]:
+                atomic_json(target/name, snapshots[0][name])
+        print('[02J-I-G1] Linked morphology settings and output ownership recovered by UID.', flush=True)
+
+
 def existing_cache_dir(mod):
     """Locate the established 067 instance without initializing or migrating it."""
     mod = Path(mod).resolve()
@@ -600,7 +847,7 @@ def existing_cache_dir(mod):
         raise ValueError('Production accepted context requires a production model')
     from wwmi_body_resources import scope_for_model
     prepared = scope_for_model(mod)
-    scope = body_scope_record(prepared['source'], prepared['body']) if prepared else None
+    scope = body_scope_record(prepared['source'], prepared['body'], source_uid=prepared.get('source_uid')) if prepared else None
     owner = Path(prepared['source']).resolve() if prepared else mod
     canonical = canonical_path(owner)
     identity = _body_storage_identity(scope) if scope else mod_identity(mod)
@@ -626,7 +873,7 @@ def mod_cache_dir(mod):
         return mod
     from wwmi_body_resources import scope_for_model
     prepared = scope_for_model(mod)
-    scope = body_scope_record(prepared['source'], prepared['body']) if prepared else None
+    scope = body_scope_record(prepared['source'], prepared['body'], source_uid=prepared.get('source_uid')) if prepared else None
     if scope is not None and scope['body_key'] != prepared['body_key']:
         raise ValueError('Prepared body marker identity mismatch')
     owner = Path(prepared['source']).resolve() if prepared else mod
@@ -656,11 +903,12 @@ def mod_cache_dir(mod):
         if (directory/'cache.json').is_file():
             candidates = []
         elif scope:
-            candidates = _body_legacy_candidate(mod, canonical, scope)
+            candidates = legacy_body_candidates(mod, scope) or _body_legacy_candidate(mod, canonical, scope)
         else:
             candidates = _archive_legacy(root, universal, uid, identity, canonical)
         directory.mkdir(parents=True, exist_ok=True)
         with lock(directory/'.mod.lock'):
+            new_instance = not (directory/'cache.json').is_file()
             _initial_instance(universal, directory, identity, canonical, owner, candidates, body_scope=scope)
             meta = read_json(directory/'cache.json', {})
             if meta.get('universal_mod_id') != uid or meta.get('canonical_path') != canonical:
@@ -669,6 +917,9 @@ def mod_cache_dir(mod):
                 raise ValueError('Cache body ownership mismatch: ' + str(directory))
             for name in ('original', 'buffers', 'context', 'temp'):
                 (directory/name).mkdir(exist_ok=True)
+            if meta.get('mod_uid') != uid or meta.get('instance_id') != instance_uid:
+                meta.update(mod_uid=uid, instance_id=instance_uid)
+                atomic_json(directory/'cache.json', meta)
             _merge_legacy(directory, meta)
             if not scope:
                 # Root-level legacy JSON is not evidence for every sibling.
@@ -695,11 +946,17 @@ def mod_cache_dir(mod):
             print('[02E] Body cache ready: '+owner.name+' — '+scope['ini'], flush=True)
             if candidates:
                 print('[02E] Existing body settings, analysis and sidecars migrated; legacy cache retained.', flush=True)
+            migrated = read_json(directory/'cache.json', {}).get('migration_02e')
+            if new_instance and migrated:
+                print('[Patch 02J-I-G1] UID-Based Cache Relocation completed | '+owner.name+' — '+scope['ini']+' | '+migrated['evidence'], flush=True)
         else:
             print('[Identity 064A] Universal Mod ID:', uid, '| originals:', identity['original_pair'], flush=True)
             print('[Patch 064A] Universal Mod Identity & Safe Migration completed.', flush=True)
             print('[Patch 064B] Shared Cache & Instance Management completed.', flush=True)
             print('[Patch 067] Consumer Contract Analysis & Context Cache completed.', flush=True)
+            migrated = read_json(directory/'cache.json', {}).get('migration_064a')
+            if new_instance and migrated and migrated.get('evidence') == 'relocated-universal-identity':
+                print('[Patch 02J-I-G1] UID-Based Cache Relocation completed | '+owner.name, flush=True)
         _READY.add(key)
     return directory
 
@@ -1085,7 +1342,8 @@ def _import_shared_peers(directory):
     universal = _universal_directory(directory)
     if universal is None:
         return
-    if read_json(universal / 'identity.json', {}).get('manifest', {}).get('kind') == 'logical_body':
+    identity = read_json(universal / 'identity.json', {}).get('manifest', {})
+    if identity.get('kind') == 'logical_body' or 'incomplete_original_pair' in identity:
         return
     for parent in ('instances', 'legacy'):
         for path in sorted((universal / parent).glob('*/cache.json')):
@@ -1126,7 +1384,8 @@ def _shared_records(directory, section, keys, *, legacy=False):
     universal = _universal_directory(directory)
     if universal is None:
         return []
-    if read_json(universal / 'identity.json', {}).get('manifest', {}).get('kind') == 'logical_body':
+    identity = read_json(universal / 'identity.json', {}).get('manifest', {})
+    if identity.get('kind') == 'logical_body' or 'incomplete_original_pair' in identity:
         return []
     bucket = _shared_bucket(universal, section, keys)
     if legacy:

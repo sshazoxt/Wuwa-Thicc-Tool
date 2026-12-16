@@ -25,7 +25,7 @@ def choose_saved(parent, entries, operation):
     from morphology_history_dialog import date
     dlg=QDialog(parent); dlg.setWindowTitle('Saved Morphology Result'); dlg.resize(700,320)
     layout=QVBoxLayout(dlg)
-    text=QLabel('Saved buffers match the current tool version, morphology engine, geometry, Anatomy and settings. Reuse the exact saved result or generate a new one.')
+    text=QLabel('Saved buffers match the current morphology engine, original geometry, accepted Anatomy and settings. Reuse the exact saved result or generate a new one.')
     text.setWordWrap(True); layout.addWidget(text)
     items=QListWidget(dlg)
     for e in entries:
@@ -114,12 +114,12 @@ def use_selected(engine,mod,mode,cfg,expected,uid,read_cfg):
 def install(app_class,engine):
     if app_class.__dict__.get('_thicc_064e_installed'): return
     # Refuse an incompatible GUI instead of silently changing its behavior.
-    for name,required in [('launch',('self','m','mode','done','force','operation_started','config')),
+    for name,required in [('launch_morphology',('self','m','mode','done','operation_started','config')),
                           ('select_historical_generation',('self','m','mode','cfg','expected')),
                           ('_build',('self',)),('say',('self','s'))]:
         method=getattr(app_class,name,None)
         if not callable(method) or tuple(inspect.signature(method).parameters)!=required:
-            raise RuntimeError('064E requires the compatible 2.2.12 Qt GUI: '+name)
+            raise RuntimeError('064E requires the compatible 02J-I-F Qt GUI: '+name)
     original_build=app_class._build; original_say=app_class.say
 
     @wraps(original_build)

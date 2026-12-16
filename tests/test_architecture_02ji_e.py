@@ -69,8 +69,8 @@ for engine in ('Legacy','Direct Section'):
     cfg=dict(read_settings(mod),morphology_engine=engine)
     storage.write_section(mod,'thicc.json',cfg)
     output=root/'result.pkl'
-    sys.argv=['analysis_worker.py',str(mod),str(output),'dry']
-    runpy.run_path('thicc_tool/analysis_worker.py',run_name='__main__')
+    sys.argv=['morphology_worker.py',str(mod),str(output),'dry']
+    runpy.run_path('thicc_tool/morphology_worker.py',run_name='__main__')
     result=pickle.loads(output.read_bytes())
     assert np.isfinite(result['preview_positions']).all()
     assert result['preview_positions'].tobytes()!=original['Position.buf']

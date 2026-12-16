@@ -113,7 +113,8 @@ class BodyCacheTests(unittest.TestCase):
         data=catalog(self.root)
         fresh,_=prepare_body(data,marker['body_key'])
         self.assertEqual(Path(fresh),model)
-        self.assertEqual(storage.mod_cache_dir(fresh),directory)
+        self.assertNotEqual(storage.mod_cache_dir(fresh),directory)
+        self.assertTrue((directory/'cache.json').is_file())
         self.assertEqual(storage.read_section(fresh,'thicc.json'),{'skin':['manual']})
         self.assertNotEqual(before,dc.hashes(fresh,ini)['mesh_hash'])
 

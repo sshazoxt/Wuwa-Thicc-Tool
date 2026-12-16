@@ -30,6 +30,9 @@ class PhysicalUnionTests(unittest.TestCase):
         self.before=self.snapshot();self.configs={n:storage.read_section(m,'thicc.json') for n,m in self.models.items()}
         lib._SESSION_RESULTS.clear();self.addCleanup(lib._SESSION_RESULTS.clear)
         p=patch.object(output,'accepted',side_effect=lambda m:storage.read_section(m,'thicc.json',{}));p.start();self.addCleanup(p.stop)
+        # Explicit synthetic context fixture, independent from production seal tests.
+        fp=patch('context_fingerprint.accepted_fingerprint',side_effect=lambda m,c,n:u._signature(self.context(m,c,n)))
+        fp.start();self.addCleanup(fp.stop)
     def snapshot(self):return {str(p.relative_to(self.root)):p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
     def context(self,model,cfg,n):
         t=np.fromfile(Path(model)/'Meshes/Index.buf',dtype='<u4').reshape(-1,3)

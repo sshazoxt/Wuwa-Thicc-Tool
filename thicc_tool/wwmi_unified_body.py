@@ -8,7 +8,7 @@ roles/masks, while physical resources retain reversible per-state mappings.
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from hashlib import sha256
+from context_fingerprint import content_hash as _signature
 from time import perf_counter
 import numpy as np
 
@@ -31,19 +31,6 @@ def _context(model, cfg, n):
     from morphology_context import normalized_key, load
     from wwmi_ini import find_ini
     return load(model, normalized_key(model, find_ini(model), cfg, AnalysisOptions()), n)
-
-
-def _signature(ctx):
-    """Content fingerprint, independent of temporary paths and context timestamps."""
-    from generated_buffers import digest
-    def item(x):
-        if isinstance(x, np.ndarray):
-            return [str(x.dtype), list(x.shape), sha256(np.ascontiguousarray(x)).hexdigest()]
-        if isinstance(x, dict): return {k:item(v) for k,v in x.items()}
-        if isinstance(x, (list,tuple)): return [item(v) for v in x]
-        if isinstance(x, np.generic): return x.item()
-        return x
-    return digest(item(ctx))
 
 
 def _role_mask(ctx,n):
@@ -252,8 +239,11 @@ def _try_generate(jobs,layouts,valid,retain_models):
         keys=sorted(contexts)
         # Group-wide inputs are also part of the session-generation identity.
         base={k:gb.dependencies(by_key[k][1],te.find_ini(by_key[k][1]),by_key[k][4],te.DEFAULT_CFG,te.PRESETS) for k in keys}
-        group=gb.digest({'policy':'02J-G-v1','anchor':anchor,'members':[
-            [k,layouts[k],_signature(contexts[k]),base[k]] for k in keys]})
+        from context_fingerprint import content_hash
+        if not all(content_hash(contexts[k])==base[k]['identity']['anatomy_content_hash'] for k in keys):
+            raise ValueError('Accepted context changed during group preparation')
+        group=gb.digest({'policy':'02J-I-G-v2','anchor':anchor,'members':[
+            [k,layouts[k],base[k]['identity']] for k in keys]})
         expected={k:gb.group_dependencies(base[k],group) for k in keys}
         cached={k:temporary_result(by_key[k][1],expected[k]) for k in keys}
         if all(x is not None for x in cached.values()):

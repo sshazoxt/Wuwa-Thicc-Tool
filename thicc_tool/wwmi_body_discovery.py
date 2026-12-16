@@ -11,7 +11,7 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from wwmi_draw_resources import analyze, SEC, COMP, section_values
+from wwmi_draw_resources import analyze, SEC, COMP, section_values, declared_buffer, geometry_draws, proven_unreachable
 
 def iter_ini_files(root, *, on_error=None):
     """Enumerate enabled INIs without following directory/file symlinks."""
@@ -37,6 +37,65 @@ def files(root, *, on_error=None):
     return sorted(iter_ini_files(root, on_error=on_error))
 
 
+def include_children(path, directive, target, root):
+    """Shared enabled-entry/explicit-dependency policy (02K-A)."""
+    directive = directive.casefold()
+    children = [target] if directive == 'include' else files(target) if directive == 'include_recursive' else []
+    for child in children:
+        if child.is_relative_to(root) and any(
+                'disabled' in x.casefold() for x in child.relative_to(root).parts[:-1]):
+            continue
+        if 'disabled' in child.name.casefold() and not (
+                directive == 'include' and 'disabled' not in path.name.casefold()
+                and child.suffix.casefold() == '.ini'):
+            continue
+        yield child
+
+
+def source_buffer_declarations(root):
+    """Inventory physical buffer declarations without executing render commands.
+
+    Scan individual INI sections (legacy duplicate names are allowed here),
+    including explicitly enabled dependencies. Only local files can become
+    part of a relocatable UID. Geometry bindings also establish buffer intent.
+    """
+    from wwmi_ini import sections as local_sections
+    root = Path(root).resolve()
+    pending = list(files(root)); seen = set(); positive = set(); negative = set()
+    while pending:
+        ini = pending.pop().resolve()
+        if ini in seen or not ini.is_relative_to(root) or not ini.is_file():
+            continue
+        seen.add(ini)
+        rows = local_sections(ini)
+        bound = set()
+        for _, lines in rows:
+            for _, line in lines:
+                m = re.fullmatch(r'(?:ib|vb[0-9]+)\s*=\s*(?:(?:ref|copy)\s+)?(resource\S+)', line, re.I)
+                if m:
+                    bound.add(m[1].casefold())
+        for name, lines in rows:
+            values = section_values([(n, line, str(ini)) for n, line in lines])
+            if name == 'include':
+                for _, line in lines:
+                    if '=' not in line:
+                        continue
+                    directive, value = map(str.strip, line.split('=', 1))
+                    target = (ini.parent / value.strip('"').replace('\\', '/')).resolve()
+                    pending.extend(include_children(ini, directive, target, root))
+            if not name.startswith('resource') or 'filename' not in values:
+                continue
+            # Preserve the lexical filename for symlink checks at the UID boundary.
+            path = Path(os.path.abspath(ini.parent / values['filename'].strip('"').replace('\\', '/')))
+            if not path.is_relative_to(root) or not path.resolve().is_relative_to(root):
+                continue
+            if declared_buffer(values) or name in bound:
+                positive.add(path)
+            elif values.get('type'):
+                negative.add(path)
+    return positive, negative - positive
+
+
 def sections(path, seen=None, stack=None, *, root=None):
     # Repeatable control sections may occur more than once. Never merge
     # competing resource declarations or override hooks by guesswork.
@@ -60,10 +119,7 @@ def sections(path, seen=None, stack=None, *, root=None):
     for _,line,_ in out.pop('include',[]):
         if line.startswith(';') or '=' not in line: continue
         k,v=map(str.strip,line.split('=',1)); target=(path.parent/v.strip('"').replace('\\','/')).resolve()
-        children=[target] if k.lower()=='include' else files(target) if k.lower()=='include_recursive' else []
-        for child in children:
-            if child.is_relative_to(root) and any('disabled' in x.casefold() for x in child.relative_to(root).parts):
-                continue
+        for child in include_children(path, k, target, root):
             for name,rows in sections(child,seen,stack,root=root).items():
                 if name in out and name not in ('constants','present'): raise ValueError('Duplicate included section: '+name)
                 out.setdefault(name,[]).extend(rows)
@@ -188,6 +244,7 @@ def discover_bodies(root, *, validate=True):
                 subset = {k: v for k, v in sec.items() if not COMP.fullmatch(k) or k in hooks}
                 report = analyze(ini, validate=validate, parsed_sections=subset)
                 reports[b['id']] = report
+                report['source_root'] = str(root)
                 report['included_files'] = sorted(str(p) for p in seen)
                 report['palette_specs'] = _palette_specs(report, subset)
                 report['default_environment'] = {**env, **{'$'+k: float(v) for k,v in report['variables'].items()},
@@ -197,6 +254,11 @@ def discover_bodies(root, *, validate=True):
                     if re.fullmatch(r'\$merge_status_id(?:_\d+)?', key):
                         report['default_environment'][key] = 2
                 b['warnings'] = report['warnings']
+                unreachable = [dict(d, source_file=rel(d['source_file']),
+                                    position=rel(d['position']), index=rel(d['index']))
+                               for d in report['draws'] if proven_unreachable(d)]
+                if unreachable:
+                    b['unreachable_draws'] = unreachable
                 b['resources'] = {k: rel(p) for k,p in report['resource_paths'].items()}
                 for name, draw in named_draws(report):
                     b['draws'].append({**draw, 'name': name, 'source_file': rel(draw['source_file']),
@@ -210,7 +272,7 @@ def discover_bodies(root, *, validate=True):
                                 physical[rel(path)].add(b['id'])
                 if not b['draws']:
                     raise ValueError('No indexed draws resolved from component hooks')
-                if any(d['validation'] not in ('valid', 'size_validated') for d in report['draws']):
+                if any(d['validation'] not in ('valid', 'size_validated') for d in geometry_draws(report)):
                     raise ValueError('Unresolved or invalid DrawIndexed resource bindings')
                 layout = canonical_resource_layout(report)
                 b['layout'] = [{'position': rel(p), 'vector': rel(v), 'offset': s, 'count': n,

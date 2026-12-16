@@ -190,7 +190,9 @@ class ResourceTests(FixtureTestCase):
         gen = {'identity':identity, 'key':gb.digest(identity),'source':old,'settings_hash':'same',
                'application_hash':'same','buffers':library._bytes_records(data)}
         expected = dict(gen, source=current)
-        with patch.object(storage,'mod_cache_dir',return_value=self.root/'instance'), patch.dict(library._SESSION_RESULTS,clear=True):
+        with patch.object(storage,'CACHE_ROOT',self.root/'cache'), patch.dict(library._SESSION_RESULTS,clear=True):
+            # The session store must already belong to this physical instance.
+            storage.mod_cache_dir(self.ini.parent)
             library.capture_session(self.ini.parent,{},gen,data)
             self.assertIsNotNone(library.temporary_result(self.ini.parent,expected))
             current['resource_layout']='changed'

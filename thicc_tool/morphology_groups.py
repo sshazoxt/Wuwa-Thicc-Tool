@@ -71,21 +71,11 @@ def group_for(inventory, body_key):
 
 
 def _identity(source, group):
-    keys = sorted(set(group['body_keys']))
-    if (not keys or len(keys) != len(group['body_keys'])
-            or any(not storage._hex64(k) for k in keys)):
-        raise ValueError('Invalid morphology group membership')
-    key = hashlib.sha256(json.dumps(keys, separators=(',', ':')).encode()).hexdigest()
-    if key != group['group_key'] or bool(group['linked']) != (len(keys) > 1):
-        raise ValueError('Invalid morphology group identity')
-    return {'schema': SCHEMA, 'source_path': storage.canonical_path(source),
-            'source_key': storage.source_scope_key(source), 'group_key': key,
-            'body_keys': keys}
+    return storage.group_record_identity(source, group)
 
 
 def _record_path(identity):
-    return (storage.CACHE_ROOT.resolve() / 'morphology_groups' /
-            identity['source_key'] / identity['group_key'] / 'settings.json')
+    return storage.group_record_directory(identity) / 'settings.json'
 
 
 def _read(path, identity):
@@ -132,6 +122,7 @@ def load(source, inventory, body_key, model, cfg):
     parameters. Conflicts are reported; no body-local record is rewritten.
     """
     from wwmi_body_resources import scope_for_model
+    from accepted_context import read_settings
     if storage.is_private(model):
         raise ValueError('Private snapshots do not own persistent morphology groups')
     group = group_for(inventory, body_key)
@@ -144,7 +135,7 @@ def load(source, inventory, body_key, model, cfg):
           storage.canonical_path(scope['source']) != identity['source_path']):
         raise ValueError('Morphology body input ownership mismatch')
     if not group['linked']:
-        current = morphology_values(storage.read_section(model, 'thicc.json', {}) or {})
+        current = morphology_values(read_settings(model))
         return {'identity': identity, 'linked': False, 'parameters': current,
                 'model': str(model), 'body_key': body_key, 'messages': []}
     if not group.get('inventory_complete'):
@@ -156,7 +147,7 @@ def load(source, inventory, body_key, model, cfg):
         if record is None:
             bodies = {b['body_key']: b for b in inventory['bodies']}
             # Read only persisted settings (not detector defaults in cfg).
-            selected = morphology_values(storage.read_section(model, 'thicc.json', {}) or {})
+            selected = morphology_values(read_settings(model))
             candidates = {body_key: selected}
             for key in identity['body_keys']:
                 if key != body_key:
@@ -201,8 +192,9 @@ def save(binding, values):
             record['updated_at'] = storage.now()
             storage.atomic_json(path, record)
     else:
+        from accepted_context import read_settings
         model = binding['model']
-        cfg = storage.read_section(model, 'thicc.json', {}) or {}
+        cfg = read_settings(model)
         if morphology_values(cfg) != expected:
             raise ValueError('Body morphology settings changed elsewhere. Reopen the body before editing.')
         storage.write_sections(model, {'thicc.json': replace_morphology(cfg, values)},

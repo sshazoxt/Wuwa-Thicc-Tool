@@ -16,7 +16,7 @@ def source_key(root):
 
 
 def source_directory(root):
-    return storage.CACHE_ROOT.resolve() / 'body_sources' / source_key(root)
+    return storage.CACHE_ROOT.resolve() / 'body_sources' / storage.source_location_key(root)
 
 
 def body_directory(root, key):
@@ -37,7 +37,8 @@ def scope_for_model(model):
     meta = storage.read_json(model / MARKER, {})
     if (meta.get('schema') != SCHEMA or meta.get('body_key') != rel[2]
             or not HEX.fullmatch(rel[2]) or not isinstance(meta.get('source'), str)
-            or source_key(meta['source']) != rel[0]
+            or storage.source_location_key(meta['source']) != rel[0]
+            or ('source_uid' in meta and not storage._hex64(meta['source_uid']))
             or not isinstance(meta.get('body'), dict)
             or meta['body'].get('body_key') != rel[2]
             or not isinstance(meta['body'].get('ini'), str)):
@@ -68,7 +69,9 @@ def _source_stamps(root, inventory, report):
 
 def _canonical_stamps(model):
     model = Path(model)
-    paths = [model / 'mod.ini', *sorted((model / 'Meshes').glob('*.buf'))]
+    from wwmi_draw_uv import UV_FILES
+    paths = [model / 'mod.ini', *sorted((model / 'Meshes').glob('*.buf')),
+             *(model/name for name in UV_FILES if (model/name).exists())]
     return {Path(p).relative_to(model).as_posix(): s for p, s in _stamps(paths).items()}
 
 
@@ -125,7 +128,8 @@ def assert_current(model):
     meta = scope_for_model(model)
     if meta is None:
         return
-    if (_ini_stamps(Path(meta['source'])) != meta['ini_stamps']
+    if ((meta.get('source_uid') is not None and source_key(meta['source']) != meta['source_uid'])
+            or _ini_stamps(Path(meta['source'])) != meta['ini_stamps']
             or _canonical_stamps(model) != meta['canonical_stamps']
             or not _original_sources_match(model, meta, _stamps(Path(p) for p in meta['source_stamps']))):
         raise ValueError('Body source or prepared input changed. Analyze the source mod again.')
@@ -193,9 +197,11 @@ def catalog(root):
     if direct and find_multibuffer_ini(root) is None:
         # Do not let the conventional reader silently drop discovered draws.
         direct = len(parse_draws(str(root / bodies[0]['ini']))) == len(bodies[0]['draws'])
-    if not direct and len(bodies) <= 1 and not inventory['inventory_complete']:
+    if (not direct and len(bodies) <= 1 and not inventory['inventory_complete']
+            and not any(b.get('unreachable_draws') or any('conditional_binding' in draw or 'per_draw_uv' in draw for draw in b.get('draws', ())) for b in bodies)):
         # Legacy conventional INIs sometimes cannot be resolved by the newer
-        # resource interpreter. Preserve the established path ONLY if there is
+        # resource interpreter. Known conditional stream ambiguity cannot be
+        # represented by that fallback. Preserve the established path ONLY if there is
         # exactly one authored indexed-draw source at the root, not multiple.
         candidates = [row for row in inventory['inis'] if row['textual_indexed_draws']
                       and row['classification'] != 'included_dependency']

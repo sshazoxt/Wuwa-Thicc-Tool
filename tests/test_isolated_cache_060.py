@@ -60,7 +60,7 @@ class IsolatedCache(unittest.TestCase):
         with self.assertRaises(ValueError):ec.directory(self.one,self.expected,'analysis')
 
     def test_real_diagnose_router(self):
-        source=types.SimpleNamespace(session=lambda **kw:None,assert_unchanged=lambda:{'application_hash':'test'})
+        source=types.SimpleNamespace(session=lambda **kw:None,assert_unchanged=lambda:{'application_hash':'test','frame_hash':'test-frame'})
         engine=types.SimpleNamespace(DEFAULT_CFG={},normalize_legacy_part_names=lambda *a:None)
         fusion=types.SimpleNamespace(DeferredARFEvidence=type('DeferredARFEvidence',(dict,),{}))
         calls=[]
@@ -91,7 +91,7 @@ class IsolatedCache(unittest.TestCase):
         N=6;tri=np.arange(N).reshape(-1,3); axis=np.array([[1.,0.,30.],[1.,0.,70.]])
         graph={'central_axis_available':True,'axis_anchors':[{'xyz':r.tolist()} for r in axis], 'height':100.,'search_seed_x':1.,'nodes':[{'xyz':r.tolist()} for r in axis], 'stickman_complete':True,'local_centroids':[], 'edges':[]}
         d=dict(options=AnalysisOptions(analysis_profile='research'),DRAWS={'body':(0,N)},tris=lambda n:tri,skin_v=np.arange(N),skin_core=np.arange(N),skin_tri=tri,armw=np.ones(N),rw={n:np.ones(N) for n in mc.REGIONS},child_parent={'body':'body'},SKIN=['body'],GARMENTS=[],freeze=set(),auto_frozen=[],morphology_refs=['body'],reference={'active':['body'],'uncertain':[]},H=100.,L={'waist':70.},natural={'waist':70.},arm_note='test',anatomy_names=['body'],cfg={'anatomy':['body'],'virtual_subparts':{}},context=types.SimpleNamespace(blend_bone_graph=graph),central_axis=axis,N=N,ini=str(self.one/'mod.ini'),context_input_cfg={})
-        source=types.SimpleNamespace(assert_unchanged=lambda:{'application_hash':'test'})
+        source=types.SimpleNamespace(assert_unchanged=lambda:{'application_hash':'test','frame_hash':'test-frame'})
         with patch.dict(sys.modules,{'source_versions':source}),patch.object(mc,'key',return_value=self.expected),contextlib.redirect_stdout(io.StringIO()):
             self.assertFalse(mc.save(self.one,self.expected,d))
             with ec.activate(self.one): self.assertTrue(mc.save(self.one,self.expected,d))

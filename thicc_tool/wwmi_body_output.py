@@ -393,7 +393,7 @@ def _restore_plan(root, layouts, physical, stamps):
 def run(source, key, mode, parameters, *, known_catalog=None, fallback_key=None):
     # Serialize group choices and restore/output across worker processes. No
     # new anatomy or generation cache, just durable output ownership.
-    lock=storage.CACHE_ROOT.resolve()/'morphology_groups'/storage.source_scope_key(source)/'.output.lock'
+    lock=storage.CACHE_ROOT.resolve()/'morphology_groups'/storage.source_location_key(source)/'.output.lock'
     with storage.lock(lock):
         return _run(source,key,mode,parameters,known_catalog=known_catalog,fallback_key=fallback_key)
 
@@ -461,11 +461,12 @@ def _run(source, key, mode, parameters, *, known_catalog=None, fallback_key=None
     from wwmi_body_discovery import iter_ini_files
     paths.update(iter_ini_files(root))
     ini_stamps=data['ini_stamps']
+    from wwmi_draw_resources import report_buffer_paths
     for k in keys:
         report = data['reports'][bodies[k]['id']]
-        paths.update(Path(p) for p in report['resource_paths'].values() if Path(p).suffix.casefold()=='.buf')
+        buffers = report_buffer_paths(report)
+        paths.update(buffers | {Path(str(p)+'.orig') for p in buffers})
         paths.update(Path(p) for p in report.get('included_files', []))
-    paths.update(Path(str(p)+'.orig') for p in list(paths) if p.suffix.casefold()=='.buf')
     stamps = input_stamps(paths)
     def same_inis():
         return _ini_stamps(root)==ini_stamps
@@ -513,7 +514,8 @@ def _run(source, key, mode, parameters, *, known_catalog=None, fallback_key=None
         assert_unchanged()
         if not same_inis(): return False
         for k,model,cfg,binding,_ in jobs:
-            current = storage.read_section(model,'thicc.json',{}) or {}
+            from accepted_context import read_settings
+            current = read_settings(model)
             if current != cfg: return False
             if binding['linked']:
                 identity=binding['identity']; path=_record_path(identity)

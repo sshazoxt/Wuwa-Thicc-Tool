@@ -22,21 +22,23 @@ _STAMPS = None
 
 # ADS uses residual Legacy glutes/calves and shared postprocessing.
 # The independent morphology pipeline is hashed in full only for generated morphology.
-UI_ONLY = {'thicc_tool_gui.pyw', 'viewer3d.py', 'viewer_request.py', 'morphology_help.py',
+UI_ONLY = {'viewer_diagnostics.py', 'viewer_full_body.py', 'workspace72.py',
+           'morphology_body_selection.py', 'mod_library_sources.py', 'experiment_analysis.py',
+           'thicc_tool_gui.pyw', 'viewer3d.py', 'viewer_request.py', 'wardrobe_geometry.py', 'morphology_help.py',
            'environment_check.py', 'experiment_parameters.py', 'experiment_runner.py',
            'experiment_worker.py', 'experiment_workspace.py', 'library_experiment_analysis.py',
            'test_runner.py', 'morphology_defaults.py', 'morphology/__init__.py', 'morphology/engine.py', 'morphology/regional.py', 'morphology/viewer.py',
-           'live_preview.py', 'analysis_worker.py', 'morphology_history.py', 'morphology_history_dialog.py', 'generated_buffers.py', 'morphology_library.py', 'morphology_reuse_ui.py'}
+           'live_preview.py', 'analysis_worker.py', 'morphology_worker.py', 'worker_process.py', 'morphology_history.py', 'morphology_history_dialog.py', 'generated_buffers.py', 'morphology_library.py', 'morphology_reuse_ui.py'}
 # Input preparation only; its outputs are validated before any detector or
 # engine sees them. Not an engine algorithm or common numeric dependency.
-INPUT_BOUNDARY = {'wwmi_body_input.py', 'wwmi_body_analysis.py', 'wwmi_body_resources.py'}
+INPUT_BOUNDARY = {'wwmi_body_input.py', 'wwmi_body_analysis.py', 'wwmi_body_resources.py', 'wwmi_body_discovery.py', 'wwmi_geometry_inventory.py'}
 DETECTION = {'wwmi_ini.py', 'analysis_context.py', 'wwmi_role_evidence.py', 'wwmi_structure.py',
-             'wwmi_draw_resources.py', 'wwmi_geometry.py', 'wwmi_canonical.py', 'wwmi_multibuffer.py',
+             'wwmi_draw_resources.py', 'wwmi_geometry.py', 'wwmi_canonical.py', 'wwmi_multibuffer.py', 'wwmi_draw_uv.py',
              'wwmi_buffer_install.py',
              'skeleton.py', 'shape_recognition.py', 'surface_classifier.py',
              'surface_evidence.py', 'surface_profile.py', 'surface_relations.py',
-             'torso_profile.py'}
-CACHE_INFRA = {'detection_cache.py', 'cache_storage.py', 'source_versions.py', 'context_keys.py', 'accepted_context.py'}
+             'torso_profile.py', 'island_recovery.py'}
+CACHE_INFRA = {'detection_cache.py', 'cache_storage.py', 'source_versions.py', 'context_keys.py', 'accepted_context.py', 'experiment_cache.py', 'context_fingerprint.py'}
 ANATOMY = {'detection_pipeline.py', 'engine_input.py', 'anatomy_geometry.py', 'context_config.py', 'wwmi_ini.py', 'anatomical_reconstruction.py', 'virtual_subparts.py', 'joint_profile.py', 'morphology_context.py', 'central_bone_axis.py'}
 MEASURE = {'anatomy_geometry.py'}
 ADS = {'morphology/ads.py', 'morphology/ads_curves.py', 'morphology/ads_profiles.json',
@@ -48,7 +50,7 @@ FIELD_SHARED = {'morphology/geometry.py', 'morphology/calibration.py', 'continuo
 POST = {'anatomical_transition.py', 'arm_protection.py', 'clothing_adaptation.py',
         'displacement_smoothing.py', 'final_regularization.py', 'inner_thigh.py',
         'seam_guard.py', 'waist_morphology.py', 'morphology/belly.py'}
-EXPORT = {'wwmi_body_output.py', 'wwmi_unified_body.py', 'adaptive_normals.py', 'morphology/experimental_apply.py'}
+EXPORT = {'morphology_groups.py', 'wwmi_body_output.py', 'wwmi_unified_body.py', 'adaptive_normals.py', 'morphology/experimental_apply.py'}
 RUNTIME_FILES = {'requirements.txt', 'Launch_direct.bat', 'Setup_environment.bat',
                  'bootstrap.ps1', 'launcher.ps1'}
 
@@ -184,7 +186,8 @@ def inventory(root=ROOT):
     detection = digest({'code': code_group(raw, detector_files), 'fusion': det, 'loader': loader,
                         'dispatch': selected_functions(raw['detection_cache.py'], {'detection'}) + selected_functions(raw['context_keys.py'], {'hashes','ini_geometry_signature','digest','canonical','plain'})})
     classifier = digest(cls)
-    anatomy = digest({'code': code_group(raw, anatomy_files - {'morphology/calibration.py', 'morphology_context.py'}),
+    anatomy = digest({'code': code_group(raw, anatomy_files - {'morphology/calibration.py', 'morphology_context.py','central_bone_axis.py'}),
+                      'axis_producer': [ast.dump(n,include_attributes=False) for n in ast.parse(raw['central_bone_axis.py']).body if not isinstance(n,ast.FunctionDef) or n.name not in ('center_x','to_local','to_world')],
                       'measurement_helpers': selected_functions(raw['anatomy_geometry.py'], {'torso_half', 'measure', 'band_stats', 'vnormals', 'contour'}),
                       'context_constants': [ast.dump(n, include_attributes=False) for n in ast.parse(raw['morphology_context.py']).body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ('SCHEMA', 'FIELD', 'ANATOMICAL_SETTINGS', 'REGIONS') for t in n.targets)],
                       'context_protocol': selected_functions(raw['morphology_context.py'], {'key', '_canonical', '_seal', '_pack', '_indices', '_weights', '_unpack', '_manifest', 'load', 'save'}),
@@ -194,18 +197,37 @@ def inventory(root=ROOT):
     measurements = digest({'code': code_group(raw, MEASURE - {'morphology/calibration.py'}), 'anatomy': anatomy})
     analysis = digest([anatomy, measurements])
     post = key(POST | common)
-    export = key(EXPORT | common)
-    shared = key(FIELD_SHARED | common | {'morphology_pipeline.py', 'engine_input.py', 'anatomy_geometry.py', 'morphology/geometry.py', 'morphology/calibration.py', 'morphology_context.py'}, analysis=analysis, postprocessing=post)
+    export = key(EXPORT | common | {'wwmi_buffer_install.py'})
+    # Hash consumers, not the origin of their already accepted numerical input.
+    # Mixed modules contribute only the production consumer operations where
+    # practical; genuinely shared parsing/input code remains a dependency.
+    consumer = {
+        'axis': selected_functions(raw['central_bone_axis.py'], {'center_x','to_local','to_world'}),
+        'virtual_mapping': selected_functions(raw['virtual_subparts.py'], {'islands','tolerance','identity','partition'}),
+        'virtual_constants': [ast.dump(n,include_attributes=False) for n in ast.parse(raw['virtual_subparts.py']).body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='PREFIX' for t in n.targets)],
+        'geometry_helpers': selected_functions(raw['anatomy_geometry.py'], {'contour','torso_half','vnormals','load_bones'}),
+        'context_constants': [ast.dump(n,include_attributes=False) for n in ast.parse(raw['morphology_context.py']).body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in ('SCHEMA','REGIONS','PRODUCTION_REGIONS') for t in n.targets)],
+        'context': selected_functions(raw['morphology_context.py'], {'_indices','_weights','_unpack','restore_axis','load','_manifest','_read_context_directory'}),
+        'multibuffer': selected_functions(raw['wwmi_multibuffer.py'], {
+            '_candidate','_candidate_version','_resource_candidates','resource_report','find_multibuffer_ini',
+            '_ini_members','_watch_current','_buffer_sizes','_mod_boundary',
+            '_mapped_config','_geometry_snapshot','canonical_model','analysis_inputs','geometry_signature','preview','apply'}),
+    }
+    shared = key(FIELD_SHARED | common | {'morphology_pipeline.py', 'engine_input.py',
+                 'context_config.py', 'analysis_context.py', 'wwmi_ini.py', 'wwmi_geometry.py',
+                 'wwmi_draw_resources.py', 'wwmi_canonical.py',
+                 'wwmi_body_resources.py', 'wwmi_body_discovery.py'}, consumer=consumer, postprocessing=post)
     # Legacy imports ENGINES from direct_hips, but not the DirectHipField.
     direct = ast.parse(raw['morphology/direct_hips.py']) if 'morphology/direct_hips.py' in raw else None
     engines = [ast.dump(n, include_attributes=False) for n in direct.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='ENGINES' for t in n.targets)] if direct else []
     legacy = key(LEGACY, shared=shared, engines=engines)
     ads = key(ADS, shared=shared)
+    frame = key({'morphology_pipeline.py','anatomy_geometry.py'}, axis=consumer['axis'])
     application = digest({'env':env,'files':hashes})
     return {'schema':VERSION_SCHEMA,'application_hash':application,'detection_hash':detection,
             'classification_hash':classifier,'anatomy_hash':anatomy,'measurements_hash':measurements,
             'analysis_hash':analysis,'legacy_hash':legacy,'ads_hash':ads,
-            'postprocessing_hash':post,'export_hash':export,'environment':env,
+            'postprocessing_hash':post,'export_hash':export,'frame_hash':frame,'environment':env,
             'files':hashes}, before
 
 
@@ -246,6 +268,7 @@ def session(*, publish=False, pin=False):
             install(main.App,main.te)
 
     if publish: register(_SESSION)
+    if pin: print('[Patch 02J-I-G] Independent Hashes & Cache Dependencies completed | source inventory pinned',flush=True)
     return _SESSION
 
 
@@ -272,7 +295,12 @@ def detection_keys(mode, debug):
 def morphology_key(engine=None):
     v = session()
     # Unknown engine is used by the Live signature: conservatively include both.
-    keys = ['analysis_hash','export_hash','postprocessing_hash']
+    keys = ['export_hash','postprocessing_hash']
     keys += ['ads_hash'] if engine in ('ADS','Direct Section') else ['legacy_hash'] if engine=='Legacy' else ['ads_hash','legacy_hash']
     return digest({'dependencies':{k:v[k] for k in keys},
-                   'baseline_protocol':{n:v['files'].get(n) for n in ('live_preview.py','analysis_worker.py')}})
+                   'worker_protocol':v['files'].get('morphology_worker.py')})
+
+
+def live_key(engine=None):
+    v=session()
+    return digest({'engine':morphology_key(engine),'baseline_protocol':v['files'].get('live_preview.py')})
