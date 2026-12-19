@@ -14,7 +14,7 @@ from wwmi_ini import find_ini
 from engine_input import load_input
 
 
-def build_anatomy(inputs):
+def build_anatomy(inputs, *, manual_roles=False):
     """Build anatomy using original algorithms; diagnose returns the existing diagnostic contract."""
     mod = inputs['mod']
     mode = inputs['mode']
@@ -39,31 +39,48 @@ def build_anatomy(inputs):
     faces = inputs['faces']
     info = inputs['info']
     M = inputs['M']
-    from detection_cache import detection
-    automatic_evidence = detection(P0, faces, COMP,
-                                  ini, draw_meta, M, load_bones, context=context)
-    suggested = [n for n in DRAWS if automatic_evidence[n]['role'] == 'skin']
-    explicit_skin = set(cfg.get('skin', []))
-    explicit_roles = explicit_skin | set(cfg.get('freeze', [])) | set(cfg.get('move', []))
-    reference = dict(active=[], uncertain=[], notes=[])
-    recovered = []
-    arf_ok = True
-    try:
-        from anatomical_reconstruction import reconstruct, diagnose as arf_diagnose
-        reference = reconstruct(ini, draw_meta)
-        if mode == 'diagnose':
-            print('[Full Body] Default reference: %d active, %d unresolved draws' % (len(reference['active']), len(reference['uncertain'])))
-            for note in reference['notes']: print('[Full Body]', note)
-        effective_skin = [n for n in DRAWS if n in explicit_skin or (n not in explicit_roles and n in suggested)]
-        base_anatomy = [n for n in cfg.get('anatomy',[]) if n in DRAWS] or effective_skin + [n for n in DRAWS if COMP[n]==2]
-        candidates = arf_diagnose(P0, faces, COMP, ini, draw_meta, automatic_evidence, M, load_bones, reference, blocked=explicit_roles | {n for n in DRAWS if FREEZE_RE.search(n)}, anatomy=base_anatomy, effective_skin=effective_skin, context=context) or []
-        recovered = [n for n in candidates if n not in explicit_roles and not FREEZE_RE.search(n)]
-        suggested.extend(recovered)
-        print('[ARF] Effective Skin recovery:', recovered)
-        if set(candidates)-set(recovered): print('[ARF] Protected by saved roles or Frozen rule:', sorted(set(candidates)-set(recovered)))
-    except Exception as exc:
-        arf_ok = False
-        print('[ARF] Recovery unavailable (original classification retained):', repr(exc))
+    if manual_roles:
+        from physical_input_validation import validate_input, validate_manual_vertices
+        if mode!='diagnose':raise ValueError('Explicit Wardrobe is a Detection-only entry')
+        validate_input(inputs)
+        roles=validate_manual_vertices(cfg,DRAWS,verts,N)
+        if cfg.get('virtual_subparts'):
+            raise ValueError('Existing island assignments require the analyzed Wardrobe')
+        # Explicit roles are authoritative. No automatic Surface/Stickman
+        # classification or ARF role proposals on this path. Anatomical
+        # reconstruction, measurements, context staging and 067 are unchanged.
+        from anatomical_reconstruction import reconstruct
+        reference=reconstruct(ini,draw_meta)
+        automatic_evidence={}  # no automatic evidence was computed
+        suggested=[]; explicit_skin=set(cfg['skin']); explicit_roles=set(roles)
+        recovered=[]; arf_ok=True
+        print('[02L-F] Explicit Wardrobe | automatic classification and ARF skipped',flush=True)
+    else:
+        from detection_cache import detection
+        automatic_evidence = detection(P0, faces, COMP,
+                                      ini, draw_meta, M, load_bones, context=context)
+        suggested = [n for n in DRAWS if automatic_evidence[n]['role'] == 'skin']
+        explicit_skin = set(cfg.get('skin', []))
+        explicit_roles = explicit_skin | set(cfg.get('freeze', [])) | set(cfg.get('move', []))
+        reference = dict(active=[], uncertain=[], notes=[])
+        recovered = []
+        arf_ok = True
+        try:
+            from anatomical_reconstruction import reconstruct, diagnose as arf_diagnose
+            reference = reconstruct(ini, draw_meta)
+            if mode == 'diagnose':
+                print('[Full Body] Default reference: %d active, %d unresolved draws' % (len(reference['active']), len(reference['uncertain'])))
+                for note in reference['notes']: print('[Full Body]', note)
+            effective_skin = [n for n in DRAWS if n in explicit_skin or (n not in explicit_roles and n in suggested)]
+            base_anatomy = [n for n in cfg.get('anatomy',[]) if n in DRAWS] or effective_skin + [n for n in DRAWS if COMP[n]==2]
+            candidates = arf_diagnose(P0, faces, COMP, ini, draw_meta, automatic_evidence, M, load_bones, reference, blocked=explicit_roles | {n for n in DRAWS if FREEZE_RE.search(n)}, anatomy=base_anatomy, effective_skin=effective_skin, context=context) or []
+            recovered = [n for n in candidates if n not in explicit_roles and not FREEZE_RE.search(n)]
+            suggested.extend(recovered)
+            print('[ARF] Effective Skin recovery:', recovered)
+            if set(candidates)-set(recovered): print('[ARF] Protected by saved roles or Frozen rule:', sorted(set(candidates)-set(recovered)))
+        except Exception as exc:
+            arf_ok = False
+            print('[ARF] Recovery unavailable (original classification retained):', repr(exc))
     def role_for(n):
         if n in explicit_skin: return 'skin'
         if n in cfg.get('freeze', []): return 'frozen'
@@ -95,6 +112,13 @@ def build_anatomy(inputs):
         sub_unified = False
     subparts = subpart_plan(P0, physical_faces, COMP, parent_roles, anatomy_names,
                             reference['active'], cfg, sub_bi, sub_bw, sub_unified, measure)
+    if manual_roles:
+        # Whole-draw assignments must not silently become different island
+        # policies. Keep the existing analyzed Wardrobe for mixed islands.
+        for leaf,parent in subparts['parent'].items():
+            if (subparts['roles'][leaf]!=parent_roles[parent] or
+                    (leaf in subparts['anatomy'])!=(parent in parent_anatomy)):
+                raise ValueError('Explicit whole-draw assignment needs island reconciliation: '+parent)
     child_parent = subparts['parent']
     split_parents = set(subparts['policies'])
     cfg['virtual_subparts'] = subparts['policies']
@@ -129,9 +153,13 @@ def build_anatomy(inputs):
     rw = None
     print('\n===== WEIGHTED AUTO VS EFFECTIVE ROLES =====')
     for n in DRAWS:
-        f = automatic_evidence[child_parent[n]]
-        print('%s | auto=%s score=%s | effective=%s | manual=%s | anatomy=%s' %
-              (n,f['role'],f['score'],role_for(n),n in explicit_roles,n in anatomy_names))
+        if manual_roles:
+            print('%s | auto=not_requested | effective=%s | manual=%s | anatomy=%s' %
+                  (n,role_for(n),n in explicit_roles,n in anatomy_names))
+        else:
+            f = automatic_evidence[child_parent[n]]
+            print('%s | auto=%s score=%s | effective=%s | manual=%s | anatomy=%s' %
+                  (n,f['role'],f['score'],role_for(n),n in explicit_roles,n in anatomy_names))
     print('===== END WEIGHTED AUTO VS EFFECTIVE ROLES =====\n')
     def result(warnings, landmarks=None, roles=None, regions=None, ready=False, natural=None):
         assert_unchanged()
@@ -559,12 +587,15 @@ def build_anatomy(inputs):
     )
 
 
-def run_detection(mod, mode='diagnose', bounce=None, automatic_proposal=False, *, prepared_geometry=None):
+def run_detection(mod, mode='diagnose', bounce=None, automatic_proposal=False, *, prepared_geometry=None, manual_roles=False):
     """Analyze-only entry compatible with the existing cache/adapter callback."""
     if mode != 'diagnose':
         raise ValueError('Detection only supports diagnose')
+    if manual_roles and automatic_proposal:
+        raise ValueError('Explicit Wardrobe cannot be an automatic proposal')
     from wwmi_multibuffer import find_multibuffer_ini
     if find_multibuffer_ini(mod) is not None:
+        if manual_roles:raise ValueError('Explicit roles require the verified canonical input')
         from detection_cache import diagnose
         return diagnose(mod, run_detection, find_ini, automatic_proposal=automatic_proposal)
     session(publish=not is_private(mod))
@@ -573,4 +604,4 @@ def run_detection(mod, mode='diagnose', bounce=None, automatic_proposal=False, *
         backup_originals(mod, required=False)
     inputs = load_input(mod, mode, bounce=bounce, automatic_proposal=automatic_proposal,
                         prepared_geometry=prepared_geometry)
-    return build_anatomy(inputs)
+    return build_anatomy(inputs,manual_roles=True) if manual_roles else build_anatomy(inputs)

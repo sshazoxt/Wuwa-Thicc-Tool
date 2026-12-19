@@ -10,6 +10,7 @@ def diagnose(model, argv):
     from analysis_context import AnalysisOptions, default_detection_mode
     parser=argparse.ArgumentParser(description='Thicc Tool analysis worker')
     parser.add_argument('--force',action='store_true')
+    parser.add_argument('--manual-roles',action='store_true')
     parser.add_argument('--wardrobe',choices=('preserve','automatic'),default=None)
     parser.add_argument('--analysis-profile',choices=('production','research'),default='production')
     parser.add_argument('--detection-mode',choices=('fast','full'),default=default_detection_mode())
@@ -17,6 +18,11 @@ def diagnose(model, argv):
     args=parser.parse_args(argv)
     opts=AnalysisOptions(debug=args.debug,detection_mode=args.detection_mode,analysis_profile=args.analysis_profile)
     proposal=None if args.wardrobe is None else args.wardrobe=='automatic'
+    if args.manual_roles:
+        if not args.force or proposal is not False:
+            parser.error('Explicit Wardrobe requires --force --wardrobe preserve')
+        from functools import partial
+        run_detection=partial(run_detection,manual_roles=True)
     result=diagnose_prepared(model,run_detection,find_ini,force=args.force,automatic_proposal=proposal,options=opts)
     print('[Patch 02J-I-D] Independent Detection Pipeline completed | source=%s | ready=%s' %
           (result.get('_cache', {}).get('source', 'unknown'), bool(result.get('ready'))), flush=True)

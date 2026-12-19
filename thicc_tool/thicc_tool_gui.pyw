@@ -155,7 +155,7 @@ Geometry editor for Wuthering Waves mods.
 Automatic classification is experimental; manual corrections take priority."""
 MANUAL = """THICC TOOL — USER MANUAL
 
-Select a mod folder containing its INI and Meshes. Click Analyze.
+Open a mod folder to inspect its physical meshes and islands. Click Analyze to classify with the existing tools. Physical previews are hypotheses, not the active game assembly.
 Skin deforms; Clothing follows the body; Frozen remains unchanged.
 Anatomy is independent of role and visibility. Correct roles manually, then Save and analyze.
 Double-click Part to view its geometry; double-click Label to rename a part. Show / hide changes the INI; refresh the game with F10.
@@ -172,6 +172,8 @@ class App(QMainWindow):
         self.preview_positions=None; self.busy=False; self.job=None; self.analysis=None; self.analyzed_mod=None; self.anatomy=set(); self.auto_lm={}; self.pending_mod=None; self.plot=None; self._populate_viewer=None; self._viewer_has_geometry=False; self._closing=False; self.library=[]; self.batch=None; self.library_last_dir=""
         self._body_catalog=None; self._body_source=None; self._body_key=None; self._body_model=None; self._wardrobe_dirty=False
         self._geometry_inspection=None; self._geometry_drafts={}
+        self._physical_view=None; self._physical_presented=False; self._physical_failed_body=None
+        self._physical_open_analysis=None  # one ordinary Analyze after an actual open
         self._wardrobe_presented=None; self._measurement_draft=None
         self._morphology_binding=None; self._morphology_loaded=None
         try: self._distribution_version=(Path(HERE).parent/'VERSION').read_text(encoding='utf-8-sig').strip()
@@ -191,7 +193,9 @@ class App(QMainWindow):
         def check(text,value=False):
             w=QCheckBox(text); w.setChecked(value); return Var(w)
         bar=QHBoxLayout(); l.addLayout(bar)
-        self.mod=Var(QLineEdit()); self.mod.w.setPlaceholderText('Mod folder'); self.mod.w.setToolTip('Path to the current WWMI mod folder.'); bar.addWidget(self.mod.w,1)
+        self.mod=Var(QLineEdit()); self.mod.w.setPlaceholderText('Mod folder'); self.mod.w.setToolTip('Path to the current WWMI mod folder. Press Enter to inspect its buffers.'); bar.addWidget(self.mod.w,1)
+        self.mod.w.returnPressed.connect(lambda:self.load_mod_folder(self.mod.get()))
+        self.mod.w.textChanged.connect(self._physical_path_changed)
         button(bar,'Browse…',self.pick).setToolTip('Select a WWMI mod folder.')
         self.home_actions=QHBoxLayout(); self.home_actions.setSpacing(8)
         self.analyze_btn=QToolButton(); self.analyze_btn.setText('Analyze'); self.analyze_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -212,7 +216,10 @@ class App(QMainWindow):
         self.home_actions.setStretch(1,1); self.home_actions.setStretch(2,1)
         vertical=QSplitter(Qt.Orientation.Vertical); l.addWidget(vertical,1); split=QSplitter(Qt.Orientation.Horizontal)
         left=QWidget(); left.setObjectName("workspacePanel"); ll=QVBoxLayout(left); ll.setContentsMargins(12,12,12,12); ll.setSpacing(8); wardrobe_title=QLabel("Wardrobe"); wardrobe_title.setObjectName("sectionHeading"); wardrobe_header=QHBoxLayout(); wardrobe_header.addWidget(wardrobe_title); wardrobe_header.addStretch(); ll.addLayout(wardrobe_header)
-        warning=QLabel('Weighted automatic classification (002). Hover over Role for score and evidence; review in 3D.'); warning.setWordWrap(True); warning.setObjectName('warning'); ll.addWidget(warning)
+        warning=QLabel('Weighted automatic classification (002). Hover over Role for score and evidence; review in 3D.'); warning.setWordWrap(True); warning.setObjectName('warning'); ll.addWidget(warning); self.wardrobe_warning=warning
+        self.physical_refresh_button=button(wardrobe_header,'Inspect buffers',self._inspect_buffers_clicked); self.physical_refresh_button.setToolTip('Open physical geometry independently of Analyze. Refresh if buffers changed.'); self.physical_analyze_button=button(wardrobe_header,'Analyze',self.analyze); self.physical_analyze_button.hide(); self.physical_authored_button=button(wardrobe_header,'Authored draws',self._physical_authored_draws); self.physical_authored_button.hide()
+        self.physical_scope_row=QWidget(); physical_scope_layout=QHBoxLayout(self.physical_scope_row); physical_scope_layout.setContentsMargins(0,0,0,0); physical_scope_layout.addWidget(QLabel('Geometry group')); self.physical_scope=FocusWheelCombo(); physical_scope_layout.addWidget(self.physical_scope,1); self.physical_scope.currentIndexChanged.connect(self._physical_scope_changed); self.physical_scope_row.hide(); ll.addWidget(self.physical_scope_row)
+        self.physical_ini_body_row=QWidget(); ini_body_layout=QHBoxLayout(self.physical_ini_body_row); ini_body_layout.setContentsMargins(0,0,0,0); ini_body_layout.addWidget(QLabel('Body / variant')); self.physical_ini_body=FocusWheelCombo(); ini_body_layout.addWidget(self.physical_ini_body,1); self.physical_ini_body.currentIndexChanged.connect(self._physical_ini_body_changed); self.physical_ini_body_row.hide(); ll.addWidget(self.physical_ini_body_row)
         self.cache_note=QLabel(''); self.cache_note.setWordWrap(True); self.cache_note.hide(); ll.addWidget(self.cache_note); self.mod.w.textChanged.connect(lambda _:self.cache_note.hide())
         self._virtual_groups={}; self._virtual_parent={}; self._virtual_active=set(); self._virtual_hidden=set(); self._virtual_base_roles={}; self._virtual_specs={}; self._virtual_roles={}; self._virtual_labels={}
         self.body_selector_row=QWidget(); body_row=QHBoxLayout(self.body_selector_row); body_row.setContentsMargins(0,0,0,0)
@@ -221,13 +228,13 @@ class App(QMainWindow):
         self.body_notice=QLabel(''); self.body_notice.setWordWrap(True); self.body_notice.hide(); ll.addWidget(self.body_notice)
         self.tree=Table(); ll.addWidget(self.tree,1); self.tree.cellDoubleClicked.connect(self.part_double_clicked); self.tree.cellClicked.connect(self.visibility_clicked); self.tree.horizontalHeaderItem(0).setToolTip("Double-click a Part to view its geometry"); self.tree.horizontalHeaderItem(1).setToolTip("Double-click a Label to rename it")
         row=QHBoxLayout(); ll.addLayout(row)
-        for k in ROLES: button(row,ROLES[k],lambda k=k:self.set_role(k))
+        self._physical_edit_controls=[button(row,ROLES[k],lambda k=k:self.set_role(k)) for k in ROLES]
         self.wardrobe_visibility_button=button(row,'Show / hide',self.toggle_visibility); self.wardrobe_visibility_button.setToolTip("Immediately save selected DrawIndexed visibility to the INI")
-        row=QHBoxLayout(); ll.addLayout(row); button(row,'+ Anatomy',lambda:self.set_anatomy(True)); button(row,'− Anatomy',lambda:self.set_anatomy(False)); self.wardrobe_save_button=button(row,'Save and analyze',self.save_anatomy); self.wardrobe_reset_button=button(row,'Reset automatic',self.reset_auto)
+        row=QHBoxLayout(); ll.addLayout(row); self._physical_edit_controls.extend([button(row,'+ Anatomy',lambda:self.set_anatomy(True)),button(row,'− Anatomy',lambda:self.set_anatomy(False))]); self.wardrobe_save_button=button(row,'Save and analyze',self.save_anatomy); self.wardrobe_reset_button=button(row,'Reset automatic',self.reset_auto); self._physical_assignment_buttons=tuple(self._physical_edit_controls); self._physical_edit_controls.extend([self.wardrobe_visibility_button,self.wardrobe_save_button,self.wardrobe_reset_button]); self.tree.itemSelectionChanged.connect(self._physical_selection_changed)
         center=QWidget(); center.setObjectName("workspacePanel"); cl=QVBoxLayout(center); cl.setContentsMargins(12,12,12,12); viewer_title=QLabel("3D Viewer · Selected parts"); viewer_title.setObjectName("sectionHeading"); cl.addWidget(viewer_title)
         row=QHBoxLayout(); cl.addLayout(row); self.viewer_mode=combo(['Current','Original','Preview','Comparison','Displacement']); row.addWidget(self.viewer_mode.w); self.wire=check('Wireframe'); row.addWidget(self.wire.w); button(row,'View 3D geometry',self.view3d).setObjectName('primary')
         self.viewer_status=QLabel("3D engine: starting…"); self.viewer_status.setWordWrap(True); cl.addWidget(self.viewer_status)
-        self.viewhost=QFrame(); self.viewhost.setObjectName("viewerHost"); self.viewlayout=QVBoxLayout(self.viewhost); self.viewlayout.setContentsMargins(0,0,0,0); self.placeholder=QLabel('Analyze a mod and select one or more parts.'); self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter); self.placeholder.setWordWrap(True); self.viewlayout.addWidget(self.placeholder,1); cl.addWidget(self.viewhost,1)
+        self.viewhost=QFrame(); self.viewhost.setObjectName("viewerHost"); self.viewlayout=QVBoxLayout(self.viewhost); self.viewlayout.setContentsMargins(0,0,0,0); self.placeholder=QLabel('Open a mod to inspect its physical geometry. Analyze when ready to classify.'); self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter); self.placeholder.setWordWrap(True); self.viewlayout.addWidget(self.placeholder,1); cl.addWidget(self.viewhost,1)
         row=QHBoxLayout(); cl.addLayout(row); button(row,'Front',lambda:self.camera('xz')); button(row,'Side',lambda:self.camera('yz')); button(row,'Perspective',lambda:self.camera('iso')); button(row,'Fit',lambda:self.camera('fit')); button(row,'Screenshot',self.viewer_screenshot).setToolTip('Save a high-resolution PNG of the current 3D view.')
         right=QStackedWidget(); right.setObjectName("inspector"); self.workspace_tabs=right; split.addWidget(right); split.addWidget(center); right.addWidget(left); shape=QWidget(); shape.setObjectName("workspacePanel"); sh=QVBoxLayout(shape); sh.setContentsMargins(12,12,12,12); sh.setSpacing(8); scroll=QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame); scroll.setWidget(shape); right.addWidget(scroll); self.morph_engine=combo(['Legacy','Direct Section']); self.morph_engine.w.hide(); self.engine_tabs=QTabBar(); self.engine_tabs.addTab('Legacy'); self.engine_tabs.addTab('ADS'); sh.addWidget(self.engine_tabs); self.morph_body_row=QWidget(); morph_body_layout=QHBoxLayout(self.morph_body_row); morph_body_layout.setContentsMargins(0,0,0,0); morph_body_layout.addWidget(QLabel('Body / variant')); self.morph_body_selector=FocusWheelCombo(); morph_body_layout.addWidget(self.morph_body_selector,1); self.morph_body_selector.currentIndexChanged.connect(self._morph_body_changed); self.morph_body_row.hide(); sh.addWidget(self.morph_body_row); self.morphology_group_notice=QLabel(''); self.morphology_group_notice.setWordWrap(True); self.morphology_group_notice.hide(); sh.addWidget(self.morphology_group_notice); button(sh,'Configuration History',self.configuration_history); button(sh,'Manage Buffers',self.manage_buffers)
         self.direct_warning=QWidget(); warning_layout=QHBoxLayout(self.direct_warning); warning_layout.setContentsMargins(0,0,0,0); warning_layout.setSpacing(8)
@@ -311,7 +318,7 @@ class App(QMainWindow):
             rl.addRow(help_label(label,key)[0],spin); self.final_reg_controls[key]=Var(spin)
         rl.addRow(help_label('Regularization help','regularization')[0]); advanced_layout.addWidget(self.final_reg_group); sh.addStretch(); actions=QWidget(); al=QHBoxLayout(actions); al.setContentsMargins(0,0,0,0); al.setSpacing(5); self.body_preview_button=button(al,'Preview (no buffer writes)',self.preview); self.body_apply_button=button(al,'Apply to mod',self.apply); self.body_apply_button.setObjectName('primary'); button(al,'Restore original',self.restore);
         for b in actions.findChildren(QPushButton): b.setMinimumHeight(32); b.setStyleSheet('font-size: 12px; padding: 4px 6px;')
-        measures=QDialog(self); measures.setWindowTitle('Measurements'); measures.resize(480,360); ml=QFormLayout(measures); self.measurements=measures; self.lm={}; button(wardrobe_header,'Measurements',measures.exec).setToolTip('View or edit the existing anatomical landmark measurements.')
+        measures=QDialog(self); measures.setWindowTitle('Measurements'); measures.resize(480,360); ml=QFormLayout(measures); self.measurements=measures; self.lm={}; self.wardrobe_measurements_button=button(wardrobe_header,'Measurements',measures.exec); self.wardrobe_measurements_button.setToolTip('View or edit the existing anatomical landmark measurements.'); self._physical_edit_controls.append(self.wardrobe_measurements_button)
         for k,t in LANDMARKS: self.lm[k]=Var(QLineEdit()); self.lm[k].w.setPlaceholderText('Automatic'); ml.addRow(t,self.lm[k].w)
         close_measure=QPushButton('Close'); close_measure.clicked.connect(measures.accept); ml.addRow(close_measure); split.setSizes([940,470]); right.setMinimumWidth(350); split.setStretchFactor(0,2); split.setStretchFactor(1,1); self.workspace_split=split; self.vertical_split=vertical
         logbox=QWidget(); logbox.setObjectName("workspacePanel"); logl=QVBoxLayout(logbox); logl.setContentsMargins(12,8,12,10); row=QHBoxLayout(); logl.addLayout(row); log_title=QLabel('Diagnostic log'); log_title.setObjectName('sectionHeading'); row.addWidget(log_title); row.addStretch(); button(row,'Copy',lambda:QApplication.clipboard().setText(self.log.toPlainText())); button(row,'Clear',lambda:self.log.clear()); self.log=DiagnosticLog(); self.log.setOpenLinks(False); self.log.setOpenExternalLinks(False); self.log.anchorClicked.connect(lambda url:self.show_assignment_guide() if url.toString()=='thicc:anatomy' else None); self.log.setObjectName('diagnosticLog'); self.log.setReadOnly(True); logl.addWidget(self.log); self.logbox=logbox; logbox.setMinimumHeight(110); self.status=Label('Select a WWMI mod folder.'); self.status.setObjectName('footer'); footer=QHBoxLayout(); l.addLayout(footer); footer.addWidget(self.status,1); brand=QLabel('Thicc Tool · Morphology editor · WWMI'); brand.setObjectName('footerBrand'); self.update_notice=QPushButton('Update available'); self.update_notice.setObjectName('updateNotice'); self.update_notice.setStyleSheet('QPushButton {color:#e8bc75; font-weight:600; padding:3px 8px;}'); self.update_notice.setToolTip('Check the new stable release in About.'); self.update_notice.clicked.connect(lambda checked=False:self.about()); self.update_notice.hide(); footer.addWidget(self.update_notice); footer.addWidget(brand,0,Qt.AlignmentFlag.AlignRight)
@@ -513,7 +520,10 @@ class App(QMainWindow):
         if not self.analysis: return
         name=self.tree.item(row,'text')
         ev=self.analysis.get('role_evidence',{}).get(name,{})
-        if not ev: return
+        if not ev:
+            if name in {n for k in ('skin','move','freeze') for n in self.analysis.get('cfg',{}).get(k,[])}:
+                self.tree.item(row,3).setToolTip('Explicit Wardrobe assignment; no automatic score available.')
+            return
         dark=self.tree.dark
         fg='#eeeeee' if dark else '#24262a'
         muted='#b7b7b7' if dark else '#666b73'
@@ -597,6 +607,13 @@ class App(QMainWindow):
 
     def part_double_clicked(self,row,col):
         if self.busy: return
+        physical=self._active_physical_view()
+        if physical is not None:
+            if col==0 and 0<=row<self.tree.rowCount():
+                key=self.tree.item(row,'text')
+                self.tree.clearSelection(); self.tree.selectRow(row)
+                self._physical_show(physical,(key,))
+            return
         if col == 1:
             self.edit_label(row,col)
         elif col == 0 and 0 <= row < self.tree.rowCount():
@@ -707,7 +724,9 @@ class App(QMainWindow):
 
     def _viewer_pick_part(self, widget, point):
         picker=getattr(self,'_viewer_picker',None)
-        if not picker or self.busy or not self._viewer_has_geometry or self.analyzed_mod!=self._active_model():
+        if not picker or self.busy or not self._viewer_has_geometry:
+            return
+        if self._active_physical_view() is None and self.analyzed_mod!=self._active_model():
             return
         width,height=self.plot.render_window.GetSize()
         if not width or not height or not widget.width() or not widget.height():
@@ -724,7 +743,17 @@ class App(QMainWindow):
         return hit[1]
 
     def _select_wardrobe_part(self,name):
-        row=self._virtual_parent_row(self._virtual_parent.get(name,name))
+        physical=self._active_physical_view()
+        if physical is not None:
+            visible={self.tree.item(i,'text'):i for i in self.tree.get_children()}
+            row=visible.get(name)
+            if row is None and name.startswith('@physical:mesh:'):
+                row=visible.get(physical.by_hypothesis.get(name[len('@physical:mesh:'):]))
+            if row is None and name.startswith('@physical:island:'):
+                h=name[len('@physical:island:'):].rsplit(':',1)[0]
+                row=visible.get(physical.hypothesis_key(h),visible.get(physical.by_hypothesis.get(h)))
+            if row is None:return
+        else: row=self._virtual_parent_row(self._virtual_parent.get(name,name))
         if row is not None:
             self.tree.setCurrentCell(row,0,QItemSelectionModel.SelectionFlag.ClearAndSelect |
                                           QItemSelectionModel.SelectionFlag.Rows)
@@ -758,6 +787,9 @@ class App(QMainWindow):
         """UI View action: translate an explicit Wardrobe selection, if any."""
         if names is None:
             names=tuple(self.tree.item(i,'text') for i in self.tree.selection()) if self._workspace72_current==1 else (FULL_BODY,)
+        if self._workspace72_current==1 and not live and operation_started is None:
+            physical=self._active_physical_view()
+            if physical is not None: return self._physical_show(physical,names)
         return self._render_view(live=live,live_started=live_started,operation_started=operation_started,
                                  _viewer_started=_viewer_started,names=names)
 
@@ -903,9 +935,10 @@ class App(QMainWindow):
         # Cancel pending live results; a completed baseline is reusable only
         # if the effective accepted context and original geometry still match.
         self._stop_live()
+        from physical_wardrobe import ManualAssignment
         self._operation_preflight('Preparing analysis…',
             lambda: self._prepare_detection(m,config),
-            lambda _: self._start_detection_worker(m,done,force),
+            lambda _: self._start_detection_worker(m,done,force,manual=True) if isinstance(config,ManualAssignment) else self._start_detection_worker(m,done,force),
             self._detection_preflight_failed)
     def _morphology_elapsed(self,started,rendered):
         elapsed=time.monotonic()-started
@@ -1046,6 +1079,9 @@ class App(QMainWindow):
     def _prepare_detection(self,m,config):
         from source_versions import assert_unchanged
         assert_unchanged()
+        from physical_wardrobe import ManualAssignment
+        if isinstance(config,ManualAssignment):
+            config.install_settings(m); return
         if config is not None:
             cfg=self.read_cfg(m)
             candidate={**cfg,**config}
@@ -1153,9 +1189,9 @@ class App(QMainWindow):
             self.say('[Buffers 049G] MORPHOLOGY MISS: no compatible verified generation. Starting worker.\n')
         self._start_morphology_worker(m,mode,done,operation_started,history_cfg,generation_inputs)
 
-    def _start_detection_worker(self,m,done,force):
+    def _start_detection_worker(self,m,done,force,manual=False):
         self._start_worker(m,'analysis_worker.py','diagnose',
-            ['--force'] if force else [], 'Analyzing mod…',
+            ['--force','--wardrobe','preserve','--manual-roles'] if manual else ['--force'] if force else [], 'Analyzing mod…',
             self._detection_worker_done,self._detection_worker_error,
             output=self._display_analysis_output, cancel=self.cancel_analysis,
             finalize=self._detection_worker_finalized,done=done,
@@ -1255,6 +1291,7 @@ class App(QMainWindow):
     def _detection_worker_finalized(self,j,launch_failed=False):
         if j['cancelled']:
             self.say('\nAnalysis cancelled by user.\n'); self.status.setText('Analysis cancelled.')
+            if self.batch is None and self.analysis is None: self._restore_physical_view('Analysis cancelled.')
         if self.batch is not None:
             if j['cancelled']: self.finish_batch(True)
             elif launch_failed: QTimer.singleShot(0,self.next_library)
@@ -1359,8 +1396,8 @@ class App(QMainWindow):
             if i>=0:self.library.pop(i); w.takeItem(i); self._save_settings()
         def load():
             i=w.currentRow()
-            if i>=0: self.mod.set(self.library[i]); d.accept(); self.navigate72(1); self.analyze(False)
-        for name,fn in [('Add folder',lambda:add()),('Add current',lambda:add(self.mod.get())),('Remove',remove),('Open and analyze',load),('Close',d.accept)]:
+            if i>=0: folder=self.library[i]; d.accept(); self.load_mod_folder(folder)
+        for name,fn in [('Add folder',lambda:add()),('Add current',lambda:add(self.mod.get())),('Remove',remove),('Open',load),('Close',d.accept)]:
             b=QPushButton(name); b.clicked.connect(fn); row.addWidget(b)
         w.itemDoubleClicked.connect(lambda _:load()); d.exec()
     def valid_folder(self,m):
@@ -1530,7 +1567,7 @@ class App(QMainWindow):
             self.set_theme(s.get("theme","Dark"))
         except Exception:
             pass
-        self.navigate72(1 if self.mod.get().strip() and self.valid_folder(self.mod.get().strip()) else 0)
+        self.navigate72(1 if self.mod.get().strip() and os.path.isdir(self.mod.get().strip()) else 0)
         self.apply_preset()
 
     def startup_auto_analysis(self):
@@ -1539,13 +1576,11 @@ class App(QMainWindow):
         mod=self.mod.get().strip()
         if not mod:
             return
-        if not self.valid_folder(mod):
-            self.say('[Startup 074] Saved mod unavailable; automatic analysis skipped.\n')
+        if not os.path.isdir(mod):
+            self.say('[02L-B] Saved mod unavailable; physical inspection skipped.\n')
             return
-        self.say('[Startup 074] Restoring last mod through normal Analyze (cache preferred).\n')
-        self.say('[Patch 074] Startup Auto-Analysis & Proposal Optimization completed.\n')
-        self.navigate72(1)
-        self.analyze(save_current=False,force=False)
+        self.say('[02L-H2] Restoring last mod: physical inspection, then normal Analyze (cache preferred).\n')
+        self.load_mod_folder(mod)
 
     def _save_settings(self):
         try:
@@ -1565,14 +1600,402 @@ class App(QMainWindow):
         if d:
             self.load_mod_folder(d)
 
-    def load_mod_folder(self, folder):
-        if self.busy: return False
-        folder=os.path.normpath(folder)
-        if not self.valid_folder(folder):
-            messagebox.showwarning("Thicc Tool", "Select a WWMI mod folder containing geometry or enabled indexed-draw INIs.")
+    def load_mod_folder(self, folder, *, refresh=False):
+        """Show physical geometry first; normal opens then restore the original Analyze flow."""
+        if self.busy or self.batch is not None: return False
+        folder=str(folder).strip()
+        if not folder or not os.path.isdir(folder):
+            messagebox.showwarning('Thicc Tool','Select an existing mod folder.')
             return False
-        self.mod.set(folder); self.navigate72(1); self.analyze()
+        try: source=str(Path(folder).resolve(strict=True))
+        except OSError as exc:
+            messagebox.showwarning('Thicc Tool',str(exc)); return False
+        if not refresh and self._active_physical_view() is not None and self._physical_view.source==source:
+            self.navigate72(1)
+            view=self._physical_view
+            # Explicitly opening an already inspected folder reuses its
+            # physical snapshot. Do not discard an unsaved manual draft.
+            if not (view.manual_roles or view.manual_anatomy):
+                self._physical_open_analysis=source
+                self._physical_scene_finished(view)
+            return True
+        if self.analysis and self.analyzed_mod and self._wardrobe_dirty:
+            if not messagebox.askyesno('Wardrobe','Discard unsaved Wardrobe changes? To keep them, cancel and use Save and analyze first.'):
+                return False
+        if not self._save_body_morphology_safe(): return False
+        self._stop_live()
+        self._clear_body_view()
+        self._body_catalog=None; self._body_source=None; self._body_key=None; self._body_model=None
+        self._physical_failed_body=None
+        self.mod.set(source); self.body_selector_row.hide(); self.navigate72(1)
+        # Inspect/Refresh buffers is an explicit inspection-only action.
+        # Browse, startup, library Open and Enter continue through ordinary Analyze.
+        self._physical_open_analysis=None if refresh else source
+        self._start_physical_inventory(source)
         return True
+
+    def _physical_source_matches(self,source):
+        text=self.mod.get().strip()
+        if not text:return False
+        try: return os.path.normcase(str(Path(text).resolve()))==os.path.normcase(source)
+        except (OSError,ValueError,RuntimeError):return False
+
+    def _active_physical_view(self):
+        view=self._physical_view
+        if not self._physical_presented or view is None or self._closing: return None
+        return view if self._physical_source_matches(view.source) else None
+
+    def _physical_mode(self,active):
+        was_physical=self._physical_presented
+        self._physical_presented=active
+        self.physical_scope_row.setVisible(active)
+        self.physical_ini_body_row.setVisible(active and self._physical_view is not None and self._physical_view.enrichment is not None and len(self._physical_view.enrichment.bodies)>1)
+        self.physical_analyze_button.setVisible(active)
+        self.physical_authored_button.setVisible(active and self._physical_failed_body is not None)
+        self.physical_refresh_button.setText('Refresh buffers' if active else 'Inspect buffers')
+        for button in self._physical_edit_controls: button.setEnabled(not active)
+        editable=active and self._physical_view is not None and self._physical_view.enrichment is not None
+        if editable:
+            for button in self._physical_edit_controls:
+                if button not in (self.wardrobe_visibility_button,self.wardrobe_measurements_button):button.setEnabled(True)
+        # Anatomy and role apply only to named character components.
+        self.tree.setColumnHidden(4,active and not editable)
+        for column in (5,6,7): self.tree.setColumnHidden(column,active)
+        self.tree.horizontalHeaderItem(1).setText('Label')
+        self.tree.horizontalHeaderItem(2).setText('Status')
+        self.tree.horizontalHeaderItem(1).setToolTip('Original component label' if active else 'Double-click a Label to rename it')
+        self.tree.setColumnHidden(9,active)
+        if active and not was_physical:
+            self._physical_column_widths=(self.tree.columnWidth(0),self.tree.columnWidth(3))
+            self.tree.setColumnWidth(3,132)
+        if active!=was_physical:
+            self.tree.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch if active else QHeaderView.ResizeMode.Interactive)
+        if not active and was_physical:
+            for col,width in zip((0,3),getattr(self,'_physical_column_widths',(230,92))):
+                self.tree.setColumnWidth(col,width)
+        if active and self._physical_open_analysis is not None:
+            self.wardrobe_warning.setText('Local geometry first — restoring saved analysis or classifying next.')
+        else:
+            self.wardrobe_warning.setText(('Assign Skin or Clothing to the relevant parts, or Analyze for suggestions.' if editable else 'Geometry inspection — Analyze to classify.') if active else 'Weighted automatic classification (002). Hover over Role for score and evidence; review in 3D.')
+        if active:
+            self.viewer_mode.set('Current'); self.viewer_mode.w.setEnabled(False)
+            self.workspace_tabs.widget(1).setEnabled(False)
+            self.body_preview_button.setEnabled(False); self.body_apply_button.setEnabled(False)
+            self.live_check.setChecked(False)
+            self._physical_selection_changed()
+        else:
+            self.viewer_mode.w.setEnabled(True)
+
+    def _physical_path_changed(self,*_):
+        if self._physical_open_analysis is not None and not self._physical_source_matches(self._physical_open_analysis):
+            self._physical_open_analysis=None
+        view=self._physical_view
+        if view is None or self._physical_source_matches(view.source):return
+        # Release the previous source snapshot even when its analyzed table is active.
+        self._physical_view=None; self._physical_failed_body=None
+        if not self._physical_presented:return
+        # Typed text no longer identifies the displayed snapshot. Do not render old rows.
+        self._physical_mode(False); self.tree.setRowCount(0)
+        self._viewer_has_geometry=False; self._viewer_picker=None; self._viewer_part_actors={}; self._physical_scene_key=None
+        if self.plot is not None: self.plot.clear(); self.plot.render()
+        self.viewer_status.setText('Open folder or press Enter to inspect physical geometry.')
+
+    def _inspect_buffers_clicked(self):
+        if self.busy:return
+        # Returning from the authored E3 fallback reuses the original physical
+        # inventory. Refresh is explicit and required after external edits.
+        if (not self._physical_presented and self.analysis is None and self._physical_view is not None
+                and self._physical_source_matches(self._physical_view.source)):
+            self._remember_geometry_draft()
+            self._restore_physical_view('Returned to physical inspection.',self._physical_failed_body[0] if self._physical_failed_body else None)
+            return
+        self.load_mod_folder(self.mod.get(),refresh=True)
+
+    def _start_physical_inventory(self,source):
+        from physical_inventory import load_physical_inventory
+        from physical_wardrobe import PhysicalWardrobe
+        self._physical_view=None
+        self._physical_mode(True)
+        self.body_notice.setText('Discovering physical geometry…'); self.body_notice.show()
+        self.viewer_status.setText('3D engine: waiting for physical inventory…')
+        begun=time.monotonic()
+        def complete(view):
+            if self._closing or not self._physical_source_matches(source):return
+            self._physical_view=view
+            self._present_physical_view(view)
+            self.say('[02L-B] Physical inventory | %d viable hypotheses | %.3f s | no INI or classification\n'%(len(view.records),time.monotonic()-begun))
+            self._physical_show(view,view.selected)
+        def failed(reason):
+            if not self._physical_source_matches(source):return
+            self.body_notice.setText('Physical inventory unavailable. Analyze can still use the existing INI workflow.'); self.body_notice.show()
+            self.viewer_status.setText('Physical geometry unavailable — see diagnostic log.')
+            self.status.setText('Physical discovery failed — Analyze remains available.')
+            self.say('[02L-B] Physical inventory failed: '+reason+'\n')
+            self._resume_open_analysis(source)
+        self._operation_preflight('Discovering physical buffers…',lambda:PhysicalWardrobe(load_physical_inventory(source)),complete,failed)
+
+    def _resume_open_analysis(self,source):
+        # Opening a mod used to enter ordinary Analyze (074). The physical
+        # viewer is a precursor, not a replacement for that lifecycle.
+        # Consume the one-shot before dispatch: selection, failure fallback,
+        # cancellation and later renders must never start another Analysis.
+        if self._physical_open_analysis!=source:return
+        if self._closing or not self._physical_source_matches(source):
+            self._physical_open_analysis=None; return
+        if self.busy:return
+        self._physical_open_analysis=None
+        if self.batch is not None or not self.valid_folder(source):
+            if self._active_physical_view() is not None:self._physical_mode(True)
+            return
+        self.say('[02L-H2] Physical inspection complete. Continuing normal Analyze (saved settings and cache preferred).\n')
+        # Exactly the previous opening policy: no configuration formed from
+        # provisional rows, no Force, no Save and analyze, no parallel reader.
+        self._discover_for_analysis(source,None,None,False)
+
+    def _physical_scene_finished(self,view):
+        if self._active_physical_view() is not view:return
+        if not view.enrichment_attempted:
+            self._start_ini_enrichment(view)
+        elif view.enrichment is not None or view.enrichment_error is not None:
+            self._resume_open_analysis(view.source)
+
+    def _present_physical_view(self,view):
+        # Single Wardrobe, no shadow table, no accepted roles copied into hypotheses.
+        self._geometry_inspection=None; self._wardrobe_presented=None
+        self._inspection_controls(False)
+        self._physical_mode(True)
+        authored_bodies=self._body_catalog['inventory']['bodies'] if self._body_catalog is not None and self._body_source==view.source and not self._body_catalog['direct'] else []
+        self.body_selector_row.setVisible(len(authored_bodies)>1)
+        self.cache_note.hide()
+        combo=self.physical_scope; old=combo.blockSignals(True)
+        try:
+            combo.clear()
+            for folder in view.folders: combo.addItem('Root folder' if folder=='.' else folder,folder)
+            if len(view.folders)>1: combo.addItem('All resource folders (may overlap)',None)
+            if not view.folders: combo.addItem('No physical meshes',None)
+            idx=combo.findData(view.scope)
+            combo.setCurrentIndex(idx if idx>=0 else 0)
+        finally: combo.blockSignals(old)
+        combo.setEnabled(len(view.folders)>1)
+        self.physical_scope_row.setVisible(len(view.folders)>1 and not view._wardrobe_draws())
+        self._physical_ini_body_options(view)
+        self._physical_rows(view)
+
+    def _physical_ini_body_options(self,view):
+        combo=self.physical_ini_body; old=combo.blockSignals(True)
+        try:
+            combo.clear()
+            if view.enrichment is None or not view.enrichment.bodies:combo.addItem('Physical geometry',None)
+            if view.enrichment is not None:
+                counts={}
+                for b in view.enrichment.bodies:counts[b['ini']]=counts.get(b['ini'],0)+1
+                seen={}
+                for b in view.enrichment.bodies:
+                    ini=b['ini']; seen[ini]=seen.get(ini,0)+1
+                    combo.addItem(ini+(' · variant %d'%seen[ini] if counts[ini]>1 else ''),b['body_key'])
+            idx=combo.findData(view.authored_body); combo.setCurrentIndex(idx if idx>=0 else 0)
+        finally:combo.blockSignals(old)
+        self.physical_ini_body_row.setVisible(view.enrichment is not None and len(view.enrichment.bodies)>1)
+
+    def _physical_ini_body_changed(self,index):
+        view=self._active_physical_view()
+        if self.busy or view is None or index<0:return
+        from physical_wardrobe import OVERVIEW
+        view.set_authored_body(self.physical_ini_body.itemData(index)); view.selected=(OVERVIEW,)
+        self.physical_scope_row.setVisible(len(view.folders)>1 and not view._wardrobe_draws())
+        self._physical_rows(view); self._physical_show(view,view.selected)
+
+    def _start_ini_enrichment(self,view):
+        if self.busy or self._active_physical_view() is not view or view.enrichment_attempted:return
+        from physical_ini_enrichment import IniEnrichment
+        view.enrichment_attempted=True
+        def complete(result):
+            if self._active_physical_view() is not view:return
+            try:previous=view.wardrobe_requests(view.selected)
+            except ValueError:previous=None
+            view.adopt_enrichment(result)
+            if self._physical_open_analysis==view.source and result.bodies:
+                # Preserve the established initial body order on normal Open.
+                view.set_authored_body(result.bodies[0]['body_key'])
+            else:view.select_initial_body()
+            # Same table and source. Switch the virtual view to verified ranges;
+            # no second inventory scan or classifier call.
+            self._present_physical_view(view)
+            summary=result.summary(); states=summary['inspection_status_counts']
+            self.say('[02L-C] INI enrichment | %d bodies | %d draws | %d local ranges | %d runtime-unverified draws | %.3f s | no classification\n'%(summary['bodies'],summary['total_draws'],summary['unique_validated_ranges'],states.get('local_geometry_runtime_unverified',0),summary['timings_seconds']['total']))
+            for issue in result.issues:self.say('[02L-C] '+issue+'\n')
+            self.status.setText('INI enrichment ready — Analyze to classify.' if summary['total_draws'] else 'No authored draws resolved — physical geometry retained.')
+            try: changed=view.wardrobe_requests(view.selected)!=previous
+            except ValueError:changed=False
+            if changed:self._physical_show(view,view.selected)
+            else:self._resume_open_analysis(view.source)
+        def failed(reason):
+            if self._active_physical_view() is not view:return
+            view.enrichment_error=reason
+            self.say('[02L-C] INI enrichment unavailable: '+reason+'\n')
+            self.status.setText('INI enrichment unavailable — physical geometry retained.')
+            self.body_notice.setText(self.body_notice.text()+' INI enrichment unavailable; see log.')
+            self._resume_open_analysis(view.source)
+        self._operation_preflight('Enriching authored INI metadata…',lambda:IniEnrichment(view.inventory),complete,failed)
+
+    def _physical_selection_changed(self):
+        view=self._active_physical_view()
+        if view is None:return
+        # Full Body remains selectable/renderable but its role and Anatomy
+        # buttons are disabled. Save operates on the body, not the selection.
+        editable=False
+        if not self.busy and view.enrichment is not None:
+            try:
+                view._component_selection(self.tree.item(i,'text') for i in self.tree.selection())
+                editable=True
+            except ValueError:pass
+        for button in self._physical_assignment_buttons:button.setEnabled(editable)
+
+    def _physical_rows(self,view):
+        selected=set(view.selected); tree=self.tree
+        tree.setUpdatesEnabled(False); blocked=tree.blockSignals(True)
+        try:
+            tree.setRowCount(0)
+            for r in view.wardrobe_rows():
+                role='View only'; anatomy='—'; tag='frozen'
+                tip='Only a virtual or inspection view; no role or Anatomy assignment.'
+                if r.key.startswith('@physical:draw:'):
+                    d=view.enrichment.draws[r.key[len('@physical:draw:'):]]
+                    if view._renderable(d):
+                        tag,include,origin,default_anatomy=view.assignment_fields(d)
+                        role=ROLES[tag]+(' (default)' if origin=='default' else ' · Suggested' if origin=='suggested' else ' · Saved' if origin=='saved' else '')
+                        anatomy='Yes' if include else 'No'
+                        tip=('Default, confirmed on Save and analyze.' if origin=='default' else
+                             'Unaccepted automatic suggestion.' if origin=='suggested' else
+                             'Saved role from validated cache; inspection only.' if origin=='saved' else 'Explicit manual draft.')
+                        if default_anatomy:tip+=' Anatomy uses the Skin / face default unless you change it.'
+                    else:tip='Component geometry unavailable. See diagnostic log.'
+                tree.insert('', 'end', text=r.name,values=(r.label,r.state,role,anatomy,'—','—','—',r.vertices),tags=(tag,))
+                i=tree.rowCount()-1
+                tree.item(i,0).setData(Qt.ItemDataRole.UserRole,r.key)
+                tree.item(i,0).setToolTip(r.name+'\n'+r.detail)
+                tree.item(i,2).setToolTip(r.detail)
+                tree.item(i,3).setToolTip(tip)
+                tree.item(i,4).setToolTip(tip)
+                if r.key in selected:
+                    tree.selectionModel().select(tree.model().index(i,0),QItemSelectionModel.SelectionFlag.Select|QItemSelectionModel.SelectionFlag.Rows)
+            if not tree.selection() and tree.rowCount():tree.selectRow(0)
+            view.selected=tuple(tree.item(i,'text') for i in tree.selection())
+        finally:
+            tree.blockSignals(blocked); tree.setUpdatesEnabled(True)
+        self._physical_selection_changed()
+        draws=view._wardrobe_draws()
+        if draws:
+            local=sum(view._renderable(d) for d in draws)
+            note='%d components · %d with local geometry. Full Body is an inspection view.'%(len(draws),local)
+            if local<len(draws):note+=' Some components are unavailable.'
+            if view.authored_body in view.review_saved:
+                note+=' Saved roles restored for inspection; output not authorized.'
+                if view.authored_body in view.review_mixed:note+=' Saved island policy preserved; whole-draw save unavailable.'
+            elif view.review_roles:note+=' Suggestions are not accepted anatomy.'
+            if view.manual_roles or view.manual_anatomy:note+=' Manual draft — Save and analyze to confirm.'
+        else:
+            note='Local geometry only; component names and anatomy are not yet available.'
+            if view.enrichment_error is not None:note+=' INI unavailable; see log.'
+        if self._physical_failed_body is not None:note='Analyze could not prepare accepted anatomy. '+note
+        self.body_notice.setText(note); self.body_notice.show()
+        if view.authored_body in view.review_saved:
+            self.cache_note.setText('SAVED WARDROBE — inspection only.')
+            self.cache_note.setStyleSheet('color:#2e9d70'); self.cache_note.show()
+            self.status.setText('Saved Wardrobe restored — output unresolved; physical inspection only.')
+            self.wardrobe_warning.setText('Saved roles restored. Output unresolved — inspection only.')
+        else:
+            self.cache_note.hide()
+            self.status.setText('Physical geometry ready — Analyze to classify.')
+
+    def _physical_scope_changed(self,index):
+        view=self._active_physical_view()
+        if self.busy or view is None or index<0:return
+        view.set_scope(self.physical_scope.itemData(index)); self._physical_rows(view)
+        self._physical_show(view,view.selected)
+
+    def _physical_read_failed(self,reason):
+        self._viewer_has_geometry=False; self._viewer_picker=None; self._viewer_part_actors={}
+        if self.plot is not None: self.plot.clear(); self.plot.render()
+        self.viewer_status.setText('Physical geometry unavailable — refresh buffers if the source changed.')
+        self.status.setText('Physical inspection failed. Check the log.')
+        self.say('[02L-B] '+reason+'\n')
+
+    def _physical_show(self,view,names):
+        if self.busy or self._active_physical_view() is not view:return
+        from physical_wardrobe import OVERVIEW
+        if not names: names=(OVERVIEW,)
+        view.selected=tuple(names)
+        try: request=view.wardrobe_requests(names)
+        except ValueError as exc:
+            if any(n.startswith(('@physical:draw:','@physical:authored-')) for n in names):
+                self.status.setText(str(exc)+' Previous view retained.'); return
+            self._viewer_has_geometry=False; self._viewer_picker=None; self._viewer_part_actors={}; self._physical_scene_key=None
+            if self.plot is not None: self.plot.clear(); self.plot.render()
+            self.viewer_status.setText(str(exc)); self.status.setText(str(exc))
+            self._physical_scene_finished(view); return
+        wire=self.wire.get(); begun=time.monotonic()
+        def complete(scene):
+            if self._active_physical_view() is not view:return
+            meshes,clouds=scene
+            try:
+                self.initialize_viewer()
+                controller=getattr(self.plot,'_thicc_texture_controller',None)
+                if controller is not None: controller.begin(view.source,'','Inspection',True); controller.finish([])
+                self._viewer_has_geometry=False; self._viewer_picker=None; self._viewer_part_actors={}; self._view_meshes=[]; self._view_key=None
+                if not meshes and not clouds:
+                    self.plot.clear(); self.plot.render(); self.viewer_status.setText('No solid local geometry available. Inspect a component or use Analyze.'); self.status.setText('Physical inventory ready.'); self._physical_scene_finished(view); return
+                from wardrobe_geometry import populate_solid
+                key=(view.source,request,wire)
+                same=getattr(self,'_physical_scene_key',None)==key
+                camera=self.plot.camera_position if same else None
+                projection=(self.plot.camera.parallel_projection,self.plot.camera.parallel_scale,self.plot.camera.view_angle) if same else None
+                populate_solid(self.plot,meshes,wire=wire,part_actors=self._viewer_part_actors,caption='Local geometry — game assembly not certified',point_clouds=clouds)
+                if self._viewer_part_actors:
+                    from vtkmodules.vtkRenderingCore import vtkCellPicker
+                    picker=vtkCellPicker(); picker.PickFromListOn()
+                    for actor,_ in self._viewer_part_actors.values(): picker.AddPickList(actor)
+                    self._viewer_picker=picker
+                if camera is not None:
+                    self.plot.camera_position=camera; self.plot.camera.parallel_projection,self.plot.camera.parallel_scale,self.plot.camera.view_angle=projection
+                self._physical_scene_key=key; self._viewer_has_geometry=True; self.plot.render()
+                elapsed=time.monotonic()-begun
+                self.viewer_status.setText('Physical preview | %d meshes, %d point clouds | %.2f s'%(len(meshes),len(clouds),elapsed))
+                self.say('[02L-B] Physical view ready | %d meshes | %d point clouds | %.3f s\n'%(len(meshes),len(clouds),elapsed))
+                self.status.setText('Physical geometry ready — Analyze to classify.')
+            except Exception:self._physical_read_failed(traceback.format_exc())
+            self._physical_scene_finished(view)
+        def failed(reason):
+            if self._active_physical_view() is not view:return
+            self._physical_read_failed(reason)
+            self._physical_scene_finished(view)
+        self._operation_preflight('Loading physical geometry…',lambda:view.scene(request),complete,failed)
+
+    def _restore_physical_view(self,error,body=None):
+        view=self._physical_view
+        if self.batch is not None or view is None or not self._physical_source_matches(view.source):return False
+        if body is not None and not view.records and not view.clouds and not (view.enrichment and view.enrichment.ranges):return False
+        self._physical_failed_body=(body,error) if body is not None else None
+        already_visible=self._active_physical_view() is view and self._viewer_has_geometry
+        if not already_visible: self._present_physical_view(view)
+        else:
+            self._physical_mode(True); self.physical_scope_row.setVisible(len(view.folders)>1 and not view._wardrobe_draws())
+            self._physical_rows(view)
+        self.navigate72(1)
+        self.status.setText('Analyze unavailable — physical geometry retained.')
+        self.say('[02L-B] Retained physical inventory: '+str(error)+'\n')
+        if not already_visible: self._physical_show(view,view.selected)
+        return True
+
+    def _physical_authored_draws(self):
+        if self.busy or self._physical_failed_body is None:return
+        body,error=self._physical_failed_body
+        # Preserve the pre-existing E3 fallback as an explicit action after Analyze.
+        self._physical_mode(False)
+        if self._body_catalog is not None: self.body_selector_row.setVisible(len(self._body_catalog['inventory']['bodies'])>1)
+        self.tree.setRowCount(0); self._viewer_has_geometry=False; self._viewer_picker=None; self._viewer_part_actors={}
+        if self.plot is not None: self.plot.clear(); self.plot.render()
+        self._open_geometry_inspection(body,error)
 
     def open_folder(self):
         if os.path.isdir(self.mod.get()):
@@ -1623,7 +2046,13 @@ class App(QMainWindow):
             return Path(self._body_source).name+' — '+label
         return Path(model).name
 
-    def _clear_body_view(self):
+    def _clear_body_view(self,*,keep_physical=False):
+        # Analyze may clear its previous body state while the same physical
+        # snapshot remains visible. Opening another source always clears it.
+        keep_physical=keep_physical and self._active_physical_view() is not None
+        if not keep_physical:
+            self._physical_mode(False)
+            self._physical_scene_key=None
         self._remember_geometry_draft()
         self._geometry_inspection=None
         self._inspection_controls(False)
@@ -1632,14 +2061,17 @@ class App(QMainWindow):
         self.morphology_group_notice.hide(); self.morph_body_row.hide(); self.workspace_tabs.widget(1).setEnabled(True)
         self.body_preview_button.setEnabled(True); self.body_apply_button.setEnabled(True)
         self.analysis=None; self.analyzed_mod=None; self.pending_mod=None
-        self.preview_positions=None; self._viewer_has_geometry=False
+        self.preview_positions=None
         self._wardrobe_dirty=False; self.anatomy=set(); self.auto_lm={}
         self._wardrobe_presented=None; self._measurement_draft=None; self._virtual_hidden=set()
-        self.tree.setRowCount(0); self.cache_note.hide()
-        self._viewer_picker=None; self._viewer_part_actors={}
+        self.cache_note.hide()
         for field in self.lm.values(): field.set('')
-        if self.plot is not None:
-            self.plot.clear(); self.plot.render()
+        if keep_physical:
+            self._physical_mode(True); self.physical_scope_row.setVisible(len(self._physical_view.folders)>1 and not self._physical_view._wardrobe_draws())
+        else:
+            self._viewer_has_geometry=False; self._viewer_picker=None; self._viewer_part_actors={}
+            self.tree.setRowCount(0)
+            if self.plot is not None: self.plot.clear(); self.plot.render()
 
     def _refresh_morph_body_selector(self, states=None):
         if not self._body_is_complex():
@@ -1887,18 +2319,27 @@ class App(QMainWindow):
         from wwmi_body_resources import catalog
         if not self._save_body_morphology_safe():
             return
-        self._operation_preflight('Discovering body resources…',lambda:catalog(source),
+        from physical_wardrobe import ManualAssignment
+        def discover():
+            data=catalog(source)
+            if isinstance(config,ManualAssignment):config.bind(data)
+            return data
+        self._operation_preflight('Discovering body resources…',discover,
             lambda data:self._catalog_ready(data,key,config,force),
             lambda error:self._body_prepare_failed(error))
 
     def _catalog_ready(self,data,key,config,force):
+        from physical_wardrobe import ManualAssignment
+        manual=isinstance(config,ManualAssignment)
+        if manual:key=config.body_key
         old_source=self._body_source
         previous=self._body_catalog
         if old_source==data['source'] and previous is not None and previous['direct']!=data['direct']:
             # Do not apply settings from a differently named representation.
-            self._clear_body_view(); self._body_model=None; self._body_key=None; config=None
+            self._clear_body_view(keep_physical=True); self._body_model=None; self._body_key=None
+            if not manual:config=None
         if old_source!=data['source']:
-            self._clear_body_view()
+            self._clear_body_view(keep_physical=True)
             self._body_model=None; self._body_key=None
         self._body_catalog=data; self._body_source=data['source']
         inv=data['inventory']; bodies=inv['bodies']
@@ -1930,11 +2371,11 @@ class App(QMainWindow):
         from wwmi_body_input import select_body
         data=self._body_catalog; body=select_body(data['inventory'],key)
         if self._body_key!=key:
-            self._clear_body_view(); self._body_model=None
+            self._clear_body_view(keep_physical=True); self._body_model=None
         elif self._body_model is not None:
             try: assert_current(self._body_model)
             except (ValueError,OSError):
-                self._clear_body_view(); self._body_model=None
+                self._clear_body_view(keep_physical=True); self._body_model=None
         self._body_key=key
         self.body_selector.blockSignals(True)
         self.body_selector.setCurrentIndex(self.body_selector.findData(key))
@@ -1945,32 +2386,135 @@ class App(QMainWindow):
             note+=' Linked morphology settings: %d bodies share %d Position/Vector buffers.'%(len(group['members']),len(group['shared_physical_buffers']))
         self.body_notice.setText(note); self.body_notice.show()
         self.say('[02D-B] Preparing '+body['ini']+' | %d elements\n'%len(body['draws']))
-        self._operation_preflight('Preparing selected body…',lambda:prepare_body(data,key),
-            lambda prepared:self._body_prepared(prepared,force,config),
-            lambda error:self._body_prepare_failed(error,body))
+        physical=self._active_physical_view()
+        enrichment=physical.enrichment if physical is not None else None
+        from physical_wardrobe import ManualAssignment
+        manual=config if isinstance(config,ManualAssignment) else None
+        if ((force or manual is not None) and enrichment is not None and
+                body.get('errors')==['Unresolved or invalid DrawIndexed resource bindings'] and self.batch is None):
+            # A private proposal is an EXPLICIT review (Force or Save and
+            # analyze), never an alternate route for normal Analyze/Open.
+            from wwmi_body_analysis import DetectionReview
+            # Keep the last validated readback/draft visible until an
+            # explicit review actually returns a matching proposal.
+            def prepare_review():
+                lease=DetectionReview(data,key,enrichment)
+                try:
+                    if manual is not None:lease.configure_manual(manual)
+                    return lease
+                except BaseException:
+                    lease.close(); raise
+            self._operation_preflight('Preparing read-only Detection review…',prepare_review,
+                lambda lease:self._start_physical_detection_review(physical,body,lease),
+                lambda error:self._body_prepare_failed(error,body))
+            return
+        def failed(error):
+            if not force and manual is None and enrichment is not None and self.batch is None:
+                self._read_blocked_body_cache(data,body,physical,error)
+            else:
+                self._body_prepare_failed(error,body)
+        # Known catalog errors cannot be repaired by exporting a private
+        # projection. Consult the existing accepted instance without running a
+        # producer (the normal worker could rebuild on a real cache MISS).
+        if not force and manual is None and body.get('errors') and enrichment is not None and self.batch is None:
+            failed('; '.join(body['errors']))
+            return
+        self._operation_preflight('Preparing selected body…',lambda:prepare_body(data,key,enrichment=enrichment),
+            lambda prepared:self._body_prepared(prepared,force,config),failed)
+
+    def _read_blocked_body_cache(self,data,body,view,error):
+        from wwmi_body_analysis import read_inspection_cache
+        from physical_wardrobe import OVERVIEW
+        key=body['body_key']
+        def complete(saved):
+            if self._active_physical_view() is not view or self._body_key!=key:return
+            # Preserve the existing output gate. This is only Wardrobe
+            # readback, not a second accepted-context producer or Morphology.
+            view.clear_detection_review(key)
+            switched=view.authored_body!=key and key in {b['body_key'] for b in view.enrichment.bodies}
+            if switched:
+                view.set_authored_body(key); view.selected=(OVERVIEW,)
+                self._physical_ini_body_options(view)
+            self._body_prepare_failed(error,body)
+            if self._active_physical_view() is not view:return
+            label=Path(data['source']).name+' — '+body['ini']
+            if 'roles' not in saved:
+                self.say('[02L-H2] No compatible accepted cache for inspection | '+label+' | '+saved.get('reason','')+
+                         ' | No automatic Force. Physical geometry retained.\n')
+                self.wardrobe_warning.setText('Assign roles manually, or use Force analyze for an explicit suggestion review.')
+                if switched:self._physical_show(view,view.selected)
+                return
+            view.adopt_detection_review(key,saved['roles'],saved['anatomy'],saved['mixed'],saved=True,labels=saved['labels'])
+            self._physical_rows(view)
+            self.say('[02L-H2] Accepted cache HIT | '+label+' | saved Wardrobe restored for inspection; output unavailable.\n')
+            self.say('[Cache] Historical analysis report (not recalculated):\n'+saved['console'].rstrip()+'\n')
+            self.say('[02L-H2] End cached report | no Detection worker started.\n')
+            self.status.setText('Saved Wardrobe restored — output unresolved; physical inspection only.')
+            self.wardrobe_warning.setText('Saved roles restored. Output unresolved — no analysis or anatomy publication performed.')
+            if switched:self._physical_show(view,view.selected)
+        self._operation_preflight('Recovering saved Wardrobe…',
+            lambda:read_inspection_cache(data,key,view.enrichment),
+            complete,lambda reason:complete({'reason':reason}))
+
+    def _start_physical_detection_review(self,view,body,lease):
+        # Reuse the existing Detection worker and transport. Never invoke
+        # _present_body_analysis, accept_proposal or Morphology for this lease.
+        if self._active_physical_view() is not view:
+            lease.close(); return
+        self._body_model=None
+        self.say(('[02L-F] Read-only explicit Wardrobe review | ' if getattr(lease,'manual',None) is not None else '[02L-E] Read-only automatic Detection proposal | ')+body['ini']+' | no accepted context or export authorization\n')
+        def complete(job,result,finished):
+            if self._active_physical_view() is not view:return
+            manual=getattr(lease,'manual',None)
+            roles=lease.manual_result(result) if manual is not None else lease.roles(result)
+            if manual is None:
+                view.adopt_detection_review(body['body_key'],roles,result.get('cfg',{}).get('anatomy',[]),bool(result.get('split_parents')))
+            self._physical_failed_body=(body,'Authored output bindings remain unresolved')
+            self._physical_mode(True); self._physical_rows(view)
+            if manual is not None:
+                self.status.setText('Manual review '+('ready' if result.get('ready') else 'incomplete')+' — output unresolved; draft retained for this session.')
+                self.say('[02L-F] Manual review | ready=%s | %d draws | no anatomy published\n'%(bool(result.get('ready')),len(roles)))
+            else:
+                self.status.setText('Detection suggestions ready — output bindings unresolved; no accepted context.')
+                self.say('[02L-E] Read-only Detection review | %d suggestions | no anatomy published\n'%len(roles))
+        def failed(job,error):
+            self.say(str(error)+'\n'); self._body_prepare_failed('Read-only Detection review unavailable; see log.',body)
+        def finalize(job,launch_failed=False):
+            lease.close()
+            if job.get('cancelled'):self.status.setText('Detection review cancelled — physical geometry retained.')
+        try:
+            args=['--force','--wardrobe','preserve','--manual-roles'] if getattr(lease,'manual',None) is not None else ['--force','--wardrobe','automatic']
+            self._start_worker(lease.model,'analysis_worker.py','diagnose',args,
+                'Reviewing Detection suggestions…',complete,failed,output=self._display_analysis_output,
+                cancel=self.cancel_analysis,finalize=finalize,display_name=body['ini'])
+        except BaseException:
+            lease.close();raise
 
     def _body_prepared(self,prepared,force,config):
         model,body=prepared; self._body_model=model
         self._analyze_model(model,force=force,config=config)
 
     def _body_prepare_failed(self,error,body=None):
-        self._clear_body_view(); self._body_model=None
+        self._clear_body_view(keep_physical=True); self._body_model=None
         if body is None:
             self._body_catalog=None; self._body_source=None; self._body_key=None
             self.body_selector_row.hide(); self.body_notice.hide(); self.morph_body_row.hide()
         elif self.batch is None:
+            if self._restore_physical_view(error,body) is True:return
             self._open_geometry_inspection(body,error)
             return
-        if self.batch is None: messagebox.showerror('Thicc Tool',error)
+        if self.batch is None:
+            if self._restore_physical_view(error) is not True: messagebox.showerror('Thicc Tool',error)
         else: QTimer.singleShot(0,self.next_library)
 
     def _try_geometry_after_detection_failure(self,error):
-        if self.analysis is not None or not self._body_catalog or self.batch is not None: return False
+        if self.analysis is not None or self.batch is not None: return False
+        if not self._body_catalog: return self._restore_physical_view(error) is True
         if str(Path(self.mod.get()).resolve())!=self._body_source: return False
         bodies=self._body_catalog['inventory']['bodies']
         body=next((b for b in bodies if b['body_key']==self._body_key),None)
         if body is None and len(bodies)==1: body=bodies[0]
-        if body is None: return False
+        if body is None: return self._restore_physical_view(error) is True
         self._body_prepare_failed(error,body)
         return True
 
@@ -2025,6 +2569,7 @@ class App(QMainWindow):
             self.say('[02K-E3] Geometry-only Wardrobe | %d available | %d unavailable | %d unreachable | anatomy not published\n'%(view.counts['available'],view.counts['unavailable'],view.counts['unreachable']))
             if view.notice: self.say('[02K-E3] Draft not loaded: '+view.notice+'\n')
         def failed(reason):
+            if self._restore_physical_view(reason,body) is True:return
             # Keep even the authored draw list visible if geometry loading fails.
             for draw in body['draws']:
                 self.tree.insert('', 'end', text=draw['name'],values=('', 'Visible' if draw['visible'] else 'Hidden','Read only','—','Resources unresolved','—','—','—'),tags=('frozen',))
@@ -2033,6 +2578,8 @@ class App(QMainWindow):
         self._operation_preflight('Loading local geometry inventory…',work,complete,failed)
 
     def _present_geometry_inspection(self,view):
+        self._physical_mode(False)
+        self.viewer_mode.w.setEnabled(False)
         self.tree.setRowCount(0)
         self.tree.setUpdatesEnabled(False)
         try:
@@ -2295,8 +2842,13 @@ class App(QMainWindow):
         if self.busy:return
         source=self._check_source()
         if source is None:return
+        self._physical_open_analysis=None
+        physical=self._active_physical_view()
+        if physical is not None:
+            physical.selected=tuple(self.tree.item(i,'text') for i in self.tree.selection())
         current=self._active_model()
         key=self._body_key if source==self._body_source else None
+        if physical is not None and physical.authored_body is not None:key=physical.authored_body
         config=None
         if not force and save_current and self.analysis and self.analyzed_mod==current:
             try: config=self.write_cfg(current,dry=True,base={})
@@ -2308,6 +2860,10 @@ class App(QMainWindow):
         def done(res):
             if not res:
                 return False
+            from physical_wardrobe import ManualAssignment
+            if isinstance(config,ManualAssignment) and res.get('_cache',{}).get('source')=='inventory_only':
+                reason='Explicit anatomy unavailable: '+'; '.join(res.get('warnings',[]))
+                if self._restore_physical_view(reason):return False
             if self._body_is_complex():
                 from wwmi_body_resources import assert_current
                 from wwmi_body_resources import validate_result
@@ -2464,6 +3020,9 @@ class App(QMainWindow):
 
     def _present_body_analysis(self,m,res):
         """Explicit Analyze completion: publish data and present Wardrobe."""
+        self._physical_failed_body=None; self._physical_mode(False)
+        self._physical_scene_key=None
+        self.body_preview_button.setEnabled(True); self.body_apply_button.setEnabled(True)
         self._remember_geometry_draft()
         self._adopt_body_context(m,res)
         self._inspection_controls(False)
@@ -2505,6 +3064,7 @@ class App(QMainWindow):
         self.toggle_visibility(rows=[row])
 
     def toggle_visibility(self, rows=None):
+        if self._physical_presented is True:return
         view=self._active_geometry_inspection()
         if view is not None:
             if self.busy: return
@@ -2573,6 +3133,7 @@ class App(QMainWindow):
             QTimer.singleShot(0,self.show_full_body)
 
     def edit_label(self, row, col):
+        if self._physical_presented is True:return
         view=self._active_geometry_inspection()
         if view is not None:
             if self.busy or col!=1: return
@@ -2596,6 +3157,14 @@ class App(QMainWindow):
         if name in self._virtual_parent:self._virtual_labels[name]=value.strip()
 
     def set_role(self, role):
+        if self._physical_presented is True:
+            view=self._active_physical_view()
+            if self.busy or view is None:return
+            try:
+                view.selected=tuple(self.tree.item(i,'text') for i in self.tree.selection()); view.assign_manual(view.selected,role)
+                self._physical_rows(view)
+            except ValueError as exc:messagebox.showwarning('Wardrobe',str(exc))
+            return
         view=self._active_geometry_inspection()
         if view is not None:
             if self.busy: return
@@ -2627,6 +3196,14 @@ class App(QMainWindow):
         for parent in affected:self._virtual_summary(parent)
 
     def set_anatomy(self, include):
+        if self._physical_presented is True:
+            view=self._active_physical_view()
+            if self.busy or view is None:return
+            try:
+                view.selected=tuple(self.tree.item(i,'text') for i in self.tree.selection()); view.include_manual(view.selected,include)
+                self._physical_rows(view)
+            except ValueError as exc:messagebox.showwarning('Wardrobe',str(exc))
+            return
         view=self._active_geometry_inspection()
         if view is not None:
             if self.busy: return
@@ -2658,6 +3235,20 @@ class App(QMainWindow):
         for parent in affected:self._virtual_summary(parent)
 
     def save_anatomy(self):
+        if self._physical_presented is True:
+            view=self._active_physical_view()
+            if self.busy or view is None:return
+            try:config=view.manual_request()
+            except ValueError as exc:return messagebox.showwarning('Wardrobe',str(exc))
+            defaults=config.default_roles
+            question='Use these roles and Anatomy for the selected body?'
+            if defaults:
+                question+='\n\n%d unedited components will use Frozen. They are listed as defaults in Wardrobe.'%len(defaults)
+            question+='\nAnatomy defaults to Skin and the face reference unless edited. Full Body is never assigned. Compatible input saves Wardrobe settings; unresolved output is a session-only review. No mod geometry is written.'
+            if not messagebox.askyesno('Save and analyze',question):
+                return
+            self._discover_for_analysis(config.source,config.body_key,config,False)
+            return
         view=self._active_geometry_inspection()
         if view is not None:
             if self.busy: return
@@ -2691,6 +3282,14 @@ class App(QMainWindow):
         self.analyze_saved()
 
     def reset_auto(self):
+        if self._physical_presented is True:
+            view=self._active_physical_view()
+            if self.busy or view is None:return
+            try:
+                if messagebox.askyesno('Wardrobe','Clear manual draft edits for the selected body? Saved Wardrobe is unchanged.'):
+                    view.clear_manual(); self._physical_rows(view)
+            except ValueError as exc:messagebox.showwarning('Wardrobe',str(exc))
+            return
         view=self._active_geometry_inspection()
         if view is not None:
             if self.busy: return

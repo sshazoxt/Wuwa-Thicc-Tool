@@ -129,7 +129,7 @@ def open_wardrobe(root, key):
     return GeometryWardrobe(load_geometry_inventory(root,key,original=False))
 
 
-def populate_solid(plot, data, *, wire=False, part_actors=None):
+def populate_solid(plot, data, *, wire=False, part_actors=None, caption='Local geometry only — not validated anatomy', point_clouds=()):
     """Qt-thread rendering of already compacted geometry. No texture/cache IO."""
     import pyvista as pv
     plot.clear(); plot.set_background('#202733')
@@ -139,5 +139,8 @@ def populate_solid(plot, data, *, wire=False, part_actors=None):
         actor=plot.add_mesh(pv.PolyData(p,faces),render=False,reset_camera=False,
                             color=colors[i%len(colors)],style='wireframe' if wire else 'surface')
         if part_actors is not None: part_actors[actor.GetAddressAsString('')]=(actor,name)
-    plot.add_text('Local geometry only — not validated anatomy',font_size=10)
+    for name,p in point_clouds:
+        actor=plot.add_mesh(pv.PolyData(p),render=False,reset_camera=False,color='#b7c9dd',style='points',point_size=3)
+        if part_actors is not None: part_actors[actor.GetAddressAsString('')]=(actor,name)
+    plot.add_text(caption,font_size=10)
     plot.add_axes(); plot.view_isometric(render=False); plot.reset_camera(render=False)

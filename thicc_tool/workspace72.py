@@ -213,7 +213,7 @@ def setup_workspace(owner, vertical, split, inner, viewer, experiments, logbox, 
 
     def refresh_actions():
         path = owner.mod.get().strip()
-        valid = bool(path) and owner.valid_folder(path)
+        valid = bool(path) and Path(path).is_dir()
         owner.analyze_current_action.setEnabled(valid)
         owner.force_current_action.setEnabled(valid)
         # Keep the library commands available when no current mod is selected.

@@ -24,14 +24,15 @@ _STAMPS = None
 # The independent morphology pipeline is hashed in full only for generated morphology.
 UI_ONLY = {'viewer_diagnostics.py', 'viewer_full_body.py', 'workspace72.py',
            'morphology_body_selection.py', 'mod_library_sources.py', 'experiment_analysis.py',
-           'thicc_tool_gui.pyw', 'viewer3d.py', 'viewer_request.py', 'wardrobe_geometry.py', 'morphology_help.py',
+           'thicc_tool_gui.pyw', 'physical_wardrobe.py', 'viewer3d.py', 'viewer_request.py', 'wardrobe_geometry.py', 'morphology_help.py',
            'environment_check.py', 'experiment_parameters.py', 'experiment_runner.py',
            'experiment_worker.py', 'experiment_workspace.py', 'library_experiment_analysis.py',
            'test_runner.py', 'morphology_defaults.py', 'morphology/__init__.py', 'morphology/engine.py', 'morphology/regional.py', 'morphology/viewer.py',
            'live_preview.py', 'analysis_worker.py', 'morphology_worker.py', 'worker_process.py', 'morphology_history.py', 'morphology_history_dialog.py', 'generated_buffers.py', 'morphology_library.py', 'morphology_reuse_ui.py'}
 # Input preparation only; its outputs are validated before any detector or
 # engine sees them. Not an engine algorithm or common numeric dependency.
-INPUT_BOUNDARY = {'wwmi_body_input.py', 'wwmi_body_analysis.py', 'wwmi_body_resources.py', 'wwmi_body_discovery.py', 'wwmi_geometry_inventory.py'}
+INPUT_BOUNDARY = {'wwmi_body_input.py', 'wwmi_body_analysis.py', 'wwmi_body_resources.py', 'wwmi_body_discovery.py', 'wwmi_geometry_inventory.py',
+                  'physical_buffer_discovery.py', 'physical_mesh_association.py', 'physical_inventory.py', 'physical_ini_enrichment.py', 'physical_ini_ranges.py', 'physical_input_validation.py', 'physical_input_preparation.py'}
 DETECTION = {'wwmi_ini.py', 'analysis_context.py', 'wwmi_role_evidence.py', 'wwmi_structure.py',
              'wwmi_draw_resources.py', 'wwmi_geometry.py', 'wwmi_canonical.py', 'wwmi_multibuffer.py', 'wwmi_draw_uv.py',
              'wwmi_buffer_install.py',
